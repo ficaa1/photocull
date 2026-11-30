@@ -629,6 +629,9 @@ dialog details > summary:hover { color: var(--text); }
 #image-export-dialog .inline-options label { display: inline-flex; align-items: center; gap: 6px; }
 #image-export-dialog .inline-options input[type=number] { width: 82px; }
 #image-export-dialog .inline-options select { width: auto; }
+.image-export-grid > label:has(> #image-export-space) { min-width: 0; }
+#image-export-space, #image-export-icc-intent { text-overflow: ellipsis; }
+#image-export-icc-intent-row label { max-width: 100%; }
 .image-export-check { display: flex; align-items: center; gap: 6px; margin-top: var(--s2); color: var(--text-2); }
 #image-export-preset-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--s4); min-width: 0; margin: 0; padding: 0; border: 0; }
 #image-export-preset-checks label { overflow-wrap: anywhere; }

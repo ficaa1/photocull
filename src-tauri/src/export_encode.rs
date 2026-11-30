@@ -52,6 +52,93 @@ pub fn encode_rendered(
     encode_pixels(&r.image, o, extra, meta)
 }
 
+pub(crate) fn encode_profile(
+    deep: &lightcraft_pipeline::DeepImage,
+    o: &ExportOptions,
+    extra: &ExtraOptions,
+    profile: &crate::export_icc::TargetProfile,
+    meta: Option<&lightcraft_meta::Metadata>,
+) -> Result<Vec<u8>, String> {
+    use lightcraft_codecs::{
+        encode_jpeg, encode_jxl, encode_png, encode_tiff, EncodeImage, EncodeMeta, JxlOptions,
+        Samples,
+    };
+    let mut deep = std::borrow::Cow::Borrowed(deep);
+    if let Some(mark) = &extra.watermark {
+        mark.deep(deep.to_mut());
+    }
+    if o.sharpen != lightcraft_engine::export::SharpenFor::None {
+        lightcraft_engine::export::output_sharpen_deep(deep.to_mut(), o.sharpen, o.sharpen_amount);
+    }
+    let DeepSamples::F32(values) = &deep.samples else {
+        return Err("ICC export needs a full-precision render.".into());
+    };
+    let exif = meta.map(lightcraft_meta::write_exif);
+    let xmp = meta.map(|m| lightcraft_meta::write_xmp(m, None));
+    let meta = EncodeMeta {
+        icc: Some(&profile.bytes),
+        exif: exif.as_deref(),
+        xmp: xmp.as_deref(),
+        ppi: Some(o.ppi),
+    };
+    let encode = |samples: Samples<'_>| {
+        let img = EncodeImage::new(deep.width as u32, deep.height as u32, 3, samples);
+        match o.format {
+            ExportFormat::Jpeg => {
+                return jpeg_in_profile(o, |quality, subsampling| {
+                    encode_jpeg(&img, quality, subsampling, &meta)
+                });
+            }
+            ExportFormat::Tiff => encode_tiff(&img, o.tiff_compression, &meta),
+            ExportFormat::Png => encode_png(&img, &meta),
+            ExportFormat::Jxl => encode_jxl(
+                &img,
+                &JxlOptions {
+                    quality: o.quality,
+                    lossless: o.jxl_lossless,
+                    effort: o.jxl_effort,
+                    progressive: o.jxl_progressive,
+                    ..Default::default()
+                },
+                &meta,
+            ),
+            _ => return Err("This format cannot embed the selected ICC profile.".into()),
+        }
+        .map_err(|e| e.to_string())
+    };
+    if o.effective_depth() == OutputDepth::U8 {
+        let samples = profile.convert(values, |v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)?;
+        encode(Samples::U8(&samples))
+    } else {
+        let samples = profile.convert(values, |v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)?;
+        encode(Samples::U16(&samples))
+    }
+}
+
+fn jpeg_in_profile(
+    o: &ExportOptions,
+    jpeg: impl Fn(u8, lightcraft_codecs::ChromaSubsampling) -> lightcraft_codecs::Result<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    use lightcraft_codecs::ChromaSubsampling;
+    let Some(kb) = o.limit_kb else {
+        return jpeg(o.quality, ChromaSubsampling::S444).map_err(|e| e.to_string());
+    };
+    let limit = u64::from(kb) * 1024;
+    let (mut low, mut high) = (1, o.quality);
+    let mut best = None;
+    while low <= high {
+        let quality = low + (high - low) / 2;
+        let bytes = jpeg(quality, ChromaSubsampling::S420).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 <= limit {
+            best = Some(bytes);
+            low = quality + 1;
+        } else {
+            high = quality - 1;
+        }
+    }
+    best.ok_or_else(|| format!("Cannot fit within {kb} KB."))
+}
+
 pub fn encode_deep(
     deep: &lightcraft_pipeline::DeepImage,
     o: &ExportOptions,

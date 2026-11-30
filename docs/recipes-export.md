@@ -73,6 +73,19 @@ for each preset. **Show in folder** opens the shared destination. When automatic
 hand-off cleanup is enabled, a hand-off qualifies after every selected preset
 has written that photo successfully.
 
+In **Color space**, choose an RGB profile under **Installed profiles** or use
+**Choose profile file…** to open an `.icc` or `.icm` file. This works with
+JPEG, PNG, 8- or 16-bit TIFF, and lossless JPEG XL. The default rendering
+intent is **Relative colorimetric (with black point compensation)**. Choose
+**Perceptual** if your lab recommends it. PhotoCull converts the image and embeds the
+original profile file in the export. AVIF uses sRGB. The selectable profiles
+are RGB display, printer and color space profiles. RGB printer profiles are
+appropriate when a lab asks for an RGB file in its profile.
+
+A preset remembers the profile’s location, its description, and a fingerprint
+of the file. If it moves or changes, choose it again and save the preset.
+PhotoCull checks the profiles for every selected preset before writing files.
+
 WebP offers lossy quality 1–100 and a lossless checkbox. The pinned Lightcraft
 codec only encodes lossless; `webp` 0.3.1 supplies lossy encoding through
 bundled libwebp (`libwebp-sys` 0.9.6). Its default image integration is disabled.

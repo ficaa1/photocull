@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const { createHash } = require('node:crypto');
 const { options, FORMATS, MODES, PRESETS } = require('../src/renderer/export.js');
 const { planExport } = require('../src/develop.cjs');
 const { normalizeSettings } = require('../src/preferences.cjs');
@@ -42,6 +43,50 @@ async function fixture(t) {
   const items = [{ id: 'a', name: 'IMG.ARW', path: path.join(root, 'IMG.ARW') }, { id: 'b', name: 'img.NEF', path: path.join(root, 'img.NEF') }];
   return { root, items, plan: opts => planExport(items, { folder: root, extension: 'jpg', ...opts }) };
 }
+
+test('custom ICC selections and rendering intents survive preset normalization', () => {
+  const iccProfile = { path: '/profiles/Lab.icc', description: 'Lab Gloss', size: 132, sha256: 'a'.repeat(64) };
+  const input = { format: 'tiff', bitDepth: 16, colorSpace: 'custom', iccProfile };
+  const preset = { id: 'lab', name: 'Lab', options: input };
+  const expected = { ...iccProfile, intent: 'relativeColorimetric' };
+  assert.deepEqual(normalizeSettings({ exportOptions: input }).exportOptions.iccProfile, expected);
+  assert.deepEqual(normalizeSettings({ exportPresets: [preset] }).exportPresets[0].options.iccProfile, expected);
+  assert.deepEqual(options({ ...input, iccProfile: { ...iccProfile, intent: 'perceptual' } }).iccProfile, { ...iccProfile, intent: 'perceptual' });
+  for (const patch of [{ path: 'Lab.icc' }, { path: '/profiles/Lab.jpg' }, { size: 131 }, { size: 16 * 1024 * 1024 },
+    { description: '' }, { sha256: 'bad' }, { intent: 'absolute' }]) {
+    assert.throws(() => normalizeSettings({ exportOptions: { ...input, iccProfile: { ...iccProfile, ...patch } } }), /ICC profile|rendering intent/);
+  }
+  assert.throws(() => options({ ...input, iccProfile: undefined }), /ICC profile/);
+  assert.throws(() => options({ ...input, bitDepth: 32 }), /8- or 16-bit TIFF/);
+  assert.throws(() => options({ ...input, format: 'jxl' }), /lossless JPEG XL/);
+  assert.deepEqual(options({ ...input, format: 'avif', bitDepth: 10 }), options({ format: 'avif', bitDepth: 10 }));
+});
+
+test('export preflight rejects a moved or same-size changed ICC profile before any preset can write', async t => {
+  const { root, items } = await fixture(t);
+  const profilePath = path.join(root, 'lab.icm');
+  const folder = path.join(root, 'export');
+  const profile = Buffer.alloc(132);
+  profile.writeUInt32BE(profile.length);
+  profile.write('prtrRGB XYZ ', 12);
+  profile.write('acsp', 36);
+  const iccProfile = { path: profilePath, description: 'Proofing RGB', size: profile.length, sha256: createHash('sha256').update(profile).digest('hex') };
+  const preset = { id: 'proof', name: 'Proof', options: { format: 'png', colorSpace: 'custom', iccProfile } };
+  const batch = { folder, presets: [PRESETS[0], preset] };
+  await fs.writeFile(profilePath, profile);
+  const [web, proof] = await planExport(items, batch);
+  assert.equal(web.rows.length, items.length);
+  assert.deepEqual(proof.options.iccProfile, { ...iccProfile, intent: 'relativeColorimetric' });
+  await fs.rename(profilePath, path.join(root, 'moved.icm'));
+  await assert.rejects(planExport(items, batch), /Proofing RGB.*missing/);
+  await assert.rejects(planExport(items, { folder, preset }), /Proofing RGB.*missing/);
+  profile[84] = 1;
+  await fs.writeFile(profilePath, profile);
+  await assert.rejects(planExport(items, batch), /Proofing RGB.*changed/);
+  await assert.rejects(planExport(items, { folder, preset }), /Proofing RGB.*changed/);
+  await assert.rejects(fs.access(folder), { code: 'ENOENT' });
+});
+
 
 test('export planner allocates unique names around existing files and duplicates case-insensitively', async t => {
   const { root, plan } = await fixture(t);

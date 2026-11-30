@@ -2,11 +2,12 @@
 // Lightcraft's engine); this side stores what to render and plans where exports go.
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { constants } = require('node:fs');
+const { createHash, randomUUID } = require('node:crypto');
 const { atomicWrite } = require('./xmp.cjs');
 const { normalizeSettings } = require('./preferences.cjs');
 const { renderName, needsCapture, validStem } = require('./renderer/naming.js');
-const { FORMATS } = require('./renderer/export.js');
+const { FORMATS, options: exportOptions } = require('./renderer/export.js');
 
 // Recipes hold partial Lightcraft develop settings (crates/develop/src/settings.rs field names), applied over
 // PhotoCull's base: Lightcraft's raw defaults with sharpening and noise reduction off and the lens profile on.
@@ -163,11 +164,40 @@ function presetFolderName(name) {
   return validStem(name.replace(/[{}]/g, '-'), '') ? name : `Export - ${name}`;
 }
 
+async function verifyExportProfile(profile) {
+  const missing = `ICC profile “${profile.description}” is missing or unreadable. Choose it again in Color space.`;
+  const changed = `ICC profile “${profile.description}” has changed. Choose it again in Color space.`;
+  if (!path.isAbsolute(profile.path)) throw new Error(missing);
+  const file = await fs.open(profile.path, constants.O_RDONLY | (constants.O_NONBLOCK || 0)).catch(() => { throw new Error(missing); });
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile()) throw new Error(missing);
+    if (stat.size !== profile.size) throw new Error(changed);
+    const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(64 * 1024);
+    let size = 0;
+    while (size <= profile.size) {
+      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, profile.size + 1 - size));
+      if (!bytesRead) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      size += bytesRead;
+    }
+    if (size !== profile.size || hash.digest('hex') !== profile.sha256) throw new Error(changed);
+  } catch (error) {
+    if (error.code) throw new Error(missing);
+    throw error;
+  } finally { await file.close(); }
+}
+
 async function planExportBatch(items, input) {
   const { folder, presets, captureDate, protectedPaths = [] } = input;
   if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('Choose an export folder.');
   if (!Array.isArray(presets) || presets.length < 2) throw new Error('Choose at least two export presets.');
   const jobs = normalizeSettings({ exportPresets: presets }).exportPresets.slice(0, presets.length);
+  const profiles = new Map();
+  for (const { options: { iccProfile } } of jobs) {
+    if (iccProfile) profiles.set(JSON.stringify([iccProfile.path, iccProfile.size, iccProfile.sha256]), iccProfile);
+  }
+  for (const profile of profiles.values()) await verifyExportProfile(profile);
   const key = name => name.normalize('NFC').toLowerCase();
   const entries = await fs.readdir(folder, { withFileTypes: true }).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
   const existing = new Map();
@@ -196,7 +226,7 @@ async function planExportBatch(items, input) {
     }
   }
   const logos = jobs.map(p => p.options.watermark).filter(w => w.enabled && w.type === 'image' && path.isAbsolute(w.imagePath));
-  const sources = await resolveExportSources(items, [...protectedPaths, ...logos.map(w => w.imagePath)]);
+  const sources = await resolveExportSources(items, [...protectedPaths, ...logos.map(w => w.imagePath), ...Array.from(profiles.values(), p => p.path)]);
   const now = new Date(), plan = [];
   for (const preset of jobs) {
     const subfolder = assigned.get(preset.id), { naming, conflict, options } = preset;
@@ -212,7 +242,12 @@ async function planExport(items, input) {
   if ('presets' in input) return planExportBatch(items, input);
   if (input.preset) {
     const preset = normalizeSettings({ exportPresets: [input.preset] }).exportPresets.find(p => p.id === input.preset.id);
-    input = { naming: preset.naming, subfolder: preset.subfolder, conflict: preset.conflict, extension: FORMATS[preset.options.format].extension, ...input };
+    input = { naming: preset.naming, subfolder: preset.subfolder, conflict: preset.conflict, extension: FORMATS[preset.options.format].extension, ...input, options: preset.options };
+  }
+  const profile = input.options && exportOptions(input.options).iccProfile;
+  if (profile) {
+    await verifyExportProfile(profile);
+    input = { ...input, protectedPaths: [...(input.protectedPaths || []), profile.path] };
   }
   return planExportFiles(items, input);
 }

@@ -13,6 +13,23 @@
     webp: { label: 'WebP', extension: 'webp', depths: [8], quality: true },
   };
   const SPACES = { srgb: 'sRGB', displayP3: 'Display P3', adobeRgb: 'Adobe RGB', proPhoto: 'ProPhoto RGB', rec2020: 'Rec. 2020' };
+  const ICC_MAX_BYTES = 15 * 1024 * 1024;
+  const ICC_INTENTS = ['relativeColorimetric', 'perceptual'];
+  function supportsProfile(format, depth, lossless) {
+    return format === 'jpeg' || format === 'png' || format === 'tiff' && depth !== 32 || format === 'jxl' && lossless;
+  }
+  function profileOptions(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Choose an ICC profile.');
+    const { path, description, size, sha256 } = value;
+    if (typeof path !== 'string' || path.length > 4096 || !/\.(icc|icm)$/i.test(path) || /[\x00-\x1f]/.test(path) ||
+        !(/^[a-z]:[\\/]/i.test(path) || path.startsWith('/') || path.startsWith('\\\\')) ||
+        typeof description !== 'string' || !description.trim() || [...description].length > 256 || /[\x00-\x1f]/.test(description) ||
+        !Number.isInteger(size) || size < 132 || size > ICC_MAX_BYTES || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) {
+      throw new Error('Invalid ICC profile selection. Choose the profile again.');
+    }
+    return { path, description, size, sha256, intent: choice(value.intent, ICC_INTENTS, 'relativeColorimetric', 'rendering intent') };
+  }
+
   const MODES = { none: 'No resizing', longEdge: 'Long edge', shortEdge: 'Short edge', width: 'Width', height: 'Height', widthHeight: 'Width & height', dimensions: 'Dimensions', megapixels: 'Megapixels', percent: 'Percent' };
   const PRESETS = [
     { id: 'web-jpeg', builtin: true, name: 'Web 2048 px JPEG', options: { format: 'jpeg', quality: 85, colorSpace: 'srgb', sharpen: 'screen', resize: { mode: 'longEdge', value: 2048, height: 2048, dontEnlarge: true } } },
@@ -75,7 +92,7 @@
     const format = choice(input.format, Object.keys(FORMATS), 'jpeg', 'format'), spec = FORMATS[format];
     const result = { format, quality: spec.quality ? number(input.quality, 90, 1, 100, 'Quality') : 90,
       bitDepth: number(input.bitDepth, spec.depths[0], 8, 32, 'Bit depth'),
-      colorSpace: choice(input.colorSpace, Object.keys(SPACES), 'srgb', 'color space'),
+      colorSpace: choice(input.colorSpace, [...Object.keys(SPACES), 'custom'], 'srgb', 'color space'),
       ppi: number(input.ppi, 240, 1, 65535, 'Resolution'),
       watermark: watermark(input.watermark), resize: null, sharpen: choice(input.sharpen, ['none', 'screen', 'matte', 'glossy'], 'none', 'sharpening'),
       sharpenAmount: choice(input.sharpenAmount, ['low', 'standard', 'high'], 'standard', 'sharpen amount'),
@@ -89,6 +106,12 @@
       tiffCompression: format === 'tiff' ? ({ none: 'None', deflate: 'Deflate' })[choice(input.tiffCompression?.toLowerCase(), ['none', 'deflate'], 'none', 'TIFF compression')] : 'None' };
     if (!spec.depths.includes(result.bitDepth)) throw new Error(`Invalid bit depth for ${spec.label}.`);
     if (format === 'avif') result.colorSpace = 'srgb';
+    if (result.colorSpace === 'custom') {
+      if (!supportsProfile(format, result.bitDepth, result.jxlLossless)) {
+        throw new Error('Use JPEG, PNG, 8- or 16-bit TIFF, or lossless JPEG XL to use an ICC profile.');
+      }
+      result.iccProfile = profileOptions(input.iccProfile);
+    }
     // The lossy JXL encoder cannot declare Adobe RGB/ProPhoto; match Lightcraft's effective_space.
     if (format === 'jxl' && !result.jxlLossless && ['adobeRgb', 'proPhoto'].includes(result.colorSpace)) result.colorSpace = 'rec2020';
     if (format === 'jpeg' && input.limitKb != null && input.limitKb !== '') result.limitKb = number(input.limitKb, null, 1, 4294967295, 'File size (KB)');
@@ -108,7 +131,69 @@
     const opt = (value, label) => { const node = document.createElement('option'); node.value = value; node.textContent = label; return node; };
     const setChoices = (id, values) => $(id).replaceChildren(...Object.entries(values).map(([v, label]) => opt(v, label)));
     setChoices('format', Object.fromEntries(Object.entries(FORMATS).map(([v, spec]) => [v, spec.label])));
-    setChoices('space', SPACES); setChoices('resize', MODES);
+    setChoices('resize', MODES);
+    let installedProfiles = [], space = 'srgb', profile, profileRequest, profileError = '', profileListRequest;
+    const profileSupported = () => supportsProfile($('format').value, Number($('depth').value), $('lossless').checked);
+    function spaceChoices() {
+      const select = $('space'), choices = Object.entries(SPACES).map(([v, name]) => opt(v, name));
+      let value = space;
+      if (installedProfiles.length) {
+        const group = document.createElement('optgroup');
+        group.label = 'Installed profiles';
+        const descriptions = new Map();
+        for (const { description } of installedProfiles) descriptions.set(description, (descriptions.get(description) || 0) + 1);
+        for (const [index, entry] of installedProfiles.entries()) {
+          const label = descriptions.get(entry.description) > 1 ? `${entry.description} (${entry.path})` : entry.description;
+          const option = opt(`icc-${index}`, label);
+          option.title = entry.path;
+          if (space === 'custom' && entry.path === profile.path && entry.description === profile.description) value = option.value;
+          group.append(option);
+        }
+        choices.push(group);
+      }
+      if (value === 'custom') {
+        const option = opt(value, profile.description);
+        option.title = profile.path;
+        choices.push(option);
+      }
+      if (api.desktop) choices.push(opt('choose-icc', 'Choose profile file…'));
+      select.replaceChildren(...choices);
+      select.value = value;
+    }
+    spaceChoices();
+    $('space').onchange = async () => {
+      const wanted = $('space').value;
+      profileError = '';
+      if (Object.hasOwn(SPACES, wanted)) {
+        space = wanted;
+        refresh();
+        return;
+      }
+      const browse = wanted === 'choose-icc';
+      const entry = wanted.startsWith('icc-') ? installedProfiles[Number(wanted.slice(4))] : null;
+      if ((!browse && !entry) || !profileSupported()) return;
+      const request = profileRequest = {};
+      const restoreFocus = document.activeElement === $('space');
+      spaceChoices();
+      refresh();
+      try {
+        const chosen = browse ? await api.pickExportProfile() : await api.readExportProfile(entry.path);
+        if (chosen && profileRequest === request && dialog.open && profileSupported()) {
+          profile = profileOptions(chosen);
+          space = 'custom';
+          $('icc-intent').value = profile.intent;
+          spaceChoices();
+        }
+      } catch (error) {
+        if (profileRequest === request) profileError = error.message || String(error);
+      } finally {
+        if (profileRequest === request) {
+          profileRequest = null;
+          refresh();
+          if (restoreFocus && dialog.open && (document.activeElement === document.body || document.activeElement === dialog)) $('space').focus();
+        }
+      }
+    };
     setChoices('wm-anchor', ANCHORS);
     let imagePath = '', logoRequest, logo, logoError = '', logoLoading = false, lastText, lettering, sizeRequest;
     function resetLogo() {
@@ -274,7 +359,11 @@
       $('wm-enabled').checked = o.watermark.enabled;
       for (const key of ['type', 'text', 'anchor', 'opacity', 'scale', 'padding']) $('wm-' + key).value = o.watermark[key];
       $('format').value = o.format; depths(o.bitDepth);
-      for (const [id, key] of Object.entries({ quality: 'quality', space: 'colorSpace', ppi: 'ppi', sharpen: 'sharpen', amount: 'sharpenAmount', metadata: 'metadata', compression: 'tiffCompression', effort: 'jxlEffort' })) $(id).value = key === 'tiffCompression' ? o[key].toLowerCase() : o[key];
+      profileRequest = null;
+      space = o.colorSpace; profile = o.iccProfile; profileError = '';
+      $('icc-intent').value = profile?.intent || 'relativeColorimetric';
+      spaceChoices();
+      for (const [id, key] of Object.entries({ quality: 'quality', ppi: 'ppi', sharpen: 'sharpen', amount: 'sharpenAmount', metadata: 'metadata', compression: 'tiffCompression', effort: 'jxlEffort' })) $(id).value = key === 'tiffCompression' ? o[key].toLowerCase() : o[key];
       $('webp-lossless').checked = o.webpLossless; $('avif-speed').value = o.avifSpeed; $('lossless').checked = o.jxlLossless; $('progressive').checked = o.jxlProgressive; $('location').checked = o.removeLocation;
       $('limit').checked = !!o.limitKb; $('limit-kb').value = o.limitKb || 2000;
       $('resize').value = o.resize?.mode || 'none'; $('size').value = o.resize?.value || 2048; $('height').value = o.resize?.height || 2048; $('enlarge').checked = o.resize?.dontEnlarge !== false;
@@ -286,7 +375,8 @@
       $('depth').value = String(values.includes(Number(wanted)) ? wanted : values[0]);
     }
     function read() {
-      return options({ watermark: readMark(), format: $('format').value, quality: $('quality').value, bitDepth: $('depth').value, colorSpace: $('space').value, ppi: $('ppi').value,
+      return options({ watermark: readMark(), format: $('format').value, quality: $('quality').value, bitDepth: $('depth').value, colorSpace: space,
+        iccProfile: space === 'custom' ? { ...profile, intent: $('icc-intent').value } : undefined, ppi: $('ppi').value,
         webpLossless: $('webp-lossless').checked, avifSpeed: $('avif-speed').value, jxlLossless: $('lossless').checked, jxlProgressive: $('progressive').checked, jxlEffort: $('effort').value, tiffCompression: $('compression').value,
         limitKb: $('limit').checked ? $('limit-kb').value : null, sharpen: $('sharpen').value, sharpenAmount: $('amount').value,
         metadata: $('metadata').value, removeLocation: $('location').checked,
@@ -309,10 +399,18 @@
       $('quality-row').hidden = !spec.quality || format === 'jxl' && $('lossless').checked || format === 'webp' && $('webp-lossless').checked;
       $('webp-row').hidden = format !== 'webp'; $('avif-row').hidden = format !== 'avif'; $('jxl-row').hidden = format !== 'jxl'; $('compression-row').hidden = format !== 'tiff'; $('limit-row').hidden = format !== 'jpeg';
       $('limit-kb').disabled = !$('limit').checked || running;
-      $('space').disabled = format === 'avif' || running;
-      if (format === 'avif') $('space').value = 'srgb';
-      const fallback = format === 'jxl' && !$('lossless').checked && ['adobeRgb', 'proPhoto'].includes($('space').value);
-      $('format-note').textContent = format === 'avif' ? 'AVIF exports sRGB. Faster favors speed; Smaller spends more time compressing (no ICC profile).' : format === 'webp' ? 'WebP exports 8-bit images. Choose lossless to preserve every output pixel.' : fallback ? 'Lossy JPEG XL writes this color space as Rec. 2020.' : '';
+      const canUseProfile = profileSupported();
+      if (format === 'avif' || !canUseProfile && space === 'custom') {
+        if (space !== 'srgb') { space = 'srgb'; spaceChoices(); }
+      }
+      for (const option of $('space').querySelectorAll('optgroup, option[value="choose-icc"]')) option.disabled = !canUseProfile;
+      $('space').disabled = format === 'avif' || running || !!profileRequest;
+      $('icc-intent-row').hidden = space !== 'custom';
+      $('icc-intent').disabled = running;
+      $('icc-status').textContent = profileRequest ? 'Checking ICC profile…' : profileError;
+      $('icc-status').hidden = !$('icc-status').textContent;
+      const fallback = format === 'jxl' && !$('lossless').checked && ['adobeRgb', 'proPhoto'].includes(space);
+      $('format-note').textContent = format === 'avif' ? 'AVIF exports sRGB. Faster favors speed; Smaller spends more time compressing (no ICC profile).' : format === 'webp' ? 'WebP exports 8-bit images. Choose lossless to preserve every output pixel.' : fallback ? 'Lossy JPEG XL writes this color space as Rec. 2020.' : format === 'jxl' && !canUseProfile ? 'Choose Lossless to use an ICC profile.' : format === 'tiff' && !canUseProfile ? 'Choose 8-bit or 16-bit TIFF to use an ICC profile.' : '';
       $('size-row').hidden = resize === 'none'; $('height-field').hidden = !['widthHeight', 'dimensions'].includes(resize);
       $('size-unit').textContent = resize === 'percent' ? '%' : resize === 'megapixels' ? 'MP' : 'px';
       $('amount').disabled = $('sharpen').value === 'none' || running;
@@ -329,7 +427,7 @@
       $('destination-summary-path').textContent = destination || 'No folder chosen';
       if (document.activeElement !== $('folder')) $('folder').value = destination;
       const markValid = multiple || drawMark(items);
-      $('start').disabled = !markValid || running || presetSaving || !items.length || !destination || !api.canDevelop || state.pendingSaves > 0 || state.deleting || state.copy.running;
+      $('start').disabled = !markValid || !!profileRequest || running || presetSaving || !items.length || !destination || !api.canDevelop || state.pendingSaves > 0 || state.deleting || state.copy.running;
       $('cancel').hidden = !running; $('close').disabled = running;
       if (!multiple) void preview();
     }
@@ -351,6 +449,15 @@
         buildNaming('image-export', state.settings.naming, preview); fill(lastUsed);
         $('status').textContent = api.canDevelop ? '' : 'Finished-image export needs the desktop app.'; $('results').hidden = true; $('reveal').hidden = true; $('progress').hidden = true;
         dialog.showModal(); refresh();
+        if (api.desktop) {
+          const request = profileListRequest = {};
+          try {
+            const entries = await api.installedExportProfiles();
+            if (profileListRequest === request && dialog.open) { installedProfiles = entries; spaceChoices(); refresh(); }
+          } catch {
+            if (profileListRequest === request && dialog.open) { installedProfiles = []; spaceChoices(); refresh(); }
+          }
+        }
       } catch (e) { toast((e.message || String(e))); }
     }
     $('preset').onchange = () => { const p = selectedPreset(); clearPresetChecks(); updatePresetControls(); applyPreset(p); };
@@ -460,7 +567,7 @@
       let result;
       nativeRunning = awaitingBatchStart = true;
       try { result = await api.exportPhotoBatch(session, sources, requests, state.settings.metadata); }
-      catch (e) { result = { presets: jobs.map(() => ({ error: e.message || String(e) })) }; }
+      catch (e) { $('progress').hidden = true; throw e; }
       batchProgress = null;
       const totals = { exported: 0, skipped: 0, failed: 0 }, details = [];
       let canReveal = false;
@@ -500,11 +607,11 @@
       }
       snapshot = scoped().map(i => ({ ...i })); session = state.session.id; running = true; cancelRequested = false; state.busy = true;
       batchDestination = null;
-      $('results').hidden = true; $('reveal').hidden = true; $('status').textContent = 'Checking names and destinations…'; $('cancel').disabled = false;
+      $('results').hidden = true; $('reveal').hidden = true; $('status').textContent = 'Checking export settings and destinations…'; $('cancel').disabled = false;
       dialog.querySelectorAll('input,select,button').forEach(el => { el.disabled = true; }); $('cancel').disabled = false; refresh();
       try {
         if (selected.length > 1) { cleanupItems = await runBatch(selected); return; }
-        const plan = await api.exportPlan(session, snapshot.map(i => i.id), { folder: destination, naming: readNaming('image-export'), subfolder: $('subfolder').value, extension: FORMATS[o.format].extension, conflict: $('conflict').value });
+        const plan = await api.exportPlan(session, snapshot.map(i => i.id), { folder: destination, naming: readNaming('image-export'), subfolder: $('subfolder').value, extension: FORMATS[o.format].extension, conflict: $('conflict').value, ...(o.iccProfile && { options: o }) });
         const errors = plan.filter(p => p.error);
         if (errors.length) { reportPreflight(errors.map(p => `${p.name}: ${p.error}`)); return; }
         const items = [];

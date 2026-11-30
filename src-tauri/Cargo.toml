@@ -25,6 +25,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["sync", "time"] }
 trash = "5"
 dunce = "1"
+moxcms = { version = "0.9.1", default-features = false, features = ["lut"] }
+sha2 = "0.10.9"
 # Bundled libwebp; no system WebP installation on Windows/macOS.
 webp = { version = "0.3.1", default-features = false }
 # RAW development and export: Lightcraft (https://github.com/storytold/lightcraft, MIT OR Apache-2.0), pinned.

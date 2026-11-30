@@ -190,7 +190,7 @@ function normalizeSettings(value = {}, base = DEFAULTS) {
   if ('defaultRecipe' in value) result.defaultRecipe = text(value.defaultRecipe, 80) || 'neutral';
   if ('exportOptions' in value) {
     if (!value.exportOptions || typeof value.exportOptions !== 'object' || Array.isArray(value.exportOptions) || JSON.stringify(value.exportOptions).length > 16384) throw new Error('Invalid export settings.');
-    result.exportOptions = require('./renderer/export.js').options(value.exportOptions);
+    result.exportOptions = exportLogic.options(value.exportOptions);
   }
   if ('exportSubfolder' in value) result.exportSubfolder = text(value.exportSubfolder, 120);
   if ('exportConflict' in value) {

@@ -2,10 +2,19 @@
 const { launch } = require('./launch.cjs');
 const fs = require('node:fs/promises'), path = require('node:path'), os = require('node:os'), assert = require('node:assert/strict');
 const sharp = require('sharp');
+const { createHash } = require('node:crypto');
 async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-image-export-ui-'));
   const photos = path.join(root, 'photos'), out = path.join(root, 'out'), reports = path.resolve(process.argv[2] || 'artifacts/image-export');
   await fs.mkdir(photos); await fs.mkdir(out); await fs.mkdir(reports, { recursive: true });
+  const profileBytes = Buffer.alloc(132);
+  profileBytes.writeUInt32BE(profileBytes.length);
+  profileBytes.write('mntrRGB XYZ ', 12);
+  profileBytes.write('acsp', 36);
+  const profilePath = path.join(root, 'studio.icc'), description = 'Studio Proof RGB';
+  const installedProfile = { path: profilePath, description };
+  const profile = { ...installedProfile, size: profileBytes.length, sha256: createHash('sha256').update(profileBytes).digest('hex') };
+  await fs.writeFile(profilePath, profileBytes);
   const header = path.join(photos, 'a.jpg'), embedded = path.join(photos, 'b.jpg');
   const jpeg = (width, height, file) => sharp({ create: { width, height, channels: 3, background: '#456789' } }).jpeg().toFile(file);
   await jpeg(16, 16, header); await jpeg(96, 64, embedded);
@@ -25,6 +34,11 @@ PhotoCullExport.init = context => {
   window.exportBatches = [];
   window.continueBatch = () => finishBatch(false);
   return realExportInit({ ...context, api: { ...context.api, canDevelop: true, desktop: true,
+    installedExportProfiles: async () => [${JSON.stringify(installedProfile)}],
+    readExportProfile: async path => {
+      if (path !== ${JSON.stringify(profilePath)}) throw new Error('Unexpected ICC profile path.');
+      return ${JSON.stringify(profile)};
+    },
     pickWatermarkImage: async () => '/logos/studio.png',
     watermarkPreview: () => window.readLogo(),
     pickFolder: async () => ${JSON.stringify(out)},
@@ -89,6 +103,17 @@ PhotoCullExport.init = context => {
     await page.locator('#image-export-lossless').check();
     await page.locator('#image-export-depth').selectOption('16');
     await page.locator('#image-export-space').selectOption('displayP3');
+    const installed = page.locator('#image-export-space optgroup[label="Installed profiles"] option');
+    await page.waitForFunction(() => document.querySelector('#image-export-space optgroup[label="Installed profiles"] option'));
+    assert.equal(await installed.textContent(), description);
+    assert.equal(await installed.getAttribute('title'), profilePath);
+    await page.locator('#image-export-space').selectOption({ label: description });
+    const intent = page.locator('#image-export-icc-intent');
+    await intent.waitFor();
+    assert.equal(await intent.inputValue(), 'relativeColorimetric');
+    await intent.selectOption('perceptual');
+    await intent.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: path.join(reports, 'icc-profile-select.png') });
     await page.locator('#image-export-resize').selectOption('widthHeight');
     await page.locator('#image-export-size').fill('1200'); await page.locator('#image-export-height').fill('800');
     await page.locator('#image-export-wm-enabled').check();
@@ -107,6 +132,8 @@ PhotoCullExport.init = context => {
     await page.waitForFunction(()=>!state.busy);assert.equal(await page.locator('#handoff-cleanup').isDisabled(),false);
     const calls = await page.evaluate(() => window.exportCalls);
     assert.equal(calls[0][1].length, 2); assert.equal(calls[0][2].jxlLossless, true); assert.equal(calls[0][2].bitDepth, 16);
+    assert.equal(calls[0][2].colorSpace, 'custom');
+    assert.deepEqual(calls[0][2].iccProfile, { ...profile, intent: 'perceptual' });
     assert.deepEqual(calls[0][2].watermark.textPng.slice(0,8), [137,80,78,71,13,10,26,10]);
     assert.equal(await page.evaluate(() => state.settings.exportOptions.watermark.textPng), undefined);
     assert.deepEqual(calls[0][2].resize, { mode: 'widthHeight', value: 1200, height: 800, dontEnlarge: true });
@@ -114,6 +141,8 @@ PhotoCullExport.init = context => {
     await page.locator('#image-export-reveal').click(); assert.equal(await page.evaluate(() => window.revealed), true);
     await page.locator('#image-export-close').click(); await page.locator('#image-export').click();
     assert.equal(await page.locator('#image-export-depth').inputValue(), '16'); assert.equal(await page.locator('#image-export-format').inputValue(), 'jxl');
+    assert.equal(await page.locator('#image-export-space').evaluate(select => select.selectedOptions[0].textContent), description);
+    assert.equal(await intent.inputValue(), 'perceptual');
     await page.locator('#image-export-format').selectOption('avif'); assert.equal(await page.locator('#image-export-space').inputValue(), 'srgb'); assert.equal(await page.locator('#image-export-space').isDisabled(), true);
     assert.deepEqual(await page.locator('#image-export-depth option').allTextContents(), ['8-bit', '10-bit']);
     await page.locator('#image-export-avif-speed').selectOption('balanced');

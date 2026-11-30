@@ -6,6 +6,7 @@ mod backend;
 mod develop;
 mod exclusive_rename;
 pub mod export_encode;
+mod export_icc;
 mod external;
 mod logs;
 mod sharpness;
@@ -581,6 +582,9 @@ pub fn run() {
             develop::clean_handoffs,
             develop::export_photos,
             develop::export_photo_batch,
+            export_icc::installed_export_profiles,
+            export_icc::read_export_profile,
+            export_icc::pick_export_profile,
             develop::lens_database,
             develop::download_lens_database,
             tether::tether_open,

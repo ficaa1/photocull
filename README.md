@@ -50,6 +50,7 @@ The desktop bundle includes its Node runtime and image tools; Node and Rust are 
 - In Develop, Review or the Tether loupe, hold a **Speed Edit** shortcut and drag or scroll over the RAW photo to adjust it. The same change applies to each selected RAW, with one undo for the gesture.
 - Configurable external editors, hand-off format/color/destination settings, saved-result previews across views, and confirmed cleanup of recorded hand-off files.
 - JPEG, JPEG XL, TIFF, PNG, AVIF and WebP export; sizing, output sharpening, color spaces, metadata/location controls, filename templates and saved export presets. AVIF remains comparatively slow. Export runs at half the logical core count, rounded down, with a minimum of one and maximum of three simultaneous photos.
+- Choose an installed RGB ICC profile or browse for one in the **Color space** menu. PhotoCull embeds it in JPEG, PNG, 8- or 16-bit TIFF, and lossless JPEG XL. Presets remember the profile and rendering intent.
 - Generated previews are converted and tagged as sRGB; the system webview handles display color management. Original upright JPEG previews may pass through with their existing profile.
 
 ### Tethered capture

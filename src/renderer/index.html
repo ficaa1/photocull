@@ -460,6 +460,8 @@
         <label id="image-export-quality-row">Quality<input id="image-export-quality" type="number" min="1" max="100" value="90"></label><label>Color space<select id="image-export-space"></select></label>
         <label>Resolution (ppi)<input id="image-export-ppi" type="number" min="1" max="65535" value="240"></label>
         <label id="image-export-compression-row">Compression<select id="image-export-compression"><option value="none">Uncompressed</option><option value="deflate">Deflate</option></select></label></div>
+        <div id="image-export-icc-intent-row" class="inline-options" hidden><label>Rendering intent <select id="image-export-icc-intent"><option value="relativeColorimetric">Relative colorimetric (with black point compensation)</option><option value="perceptual">Perceptual</option></select></label></div>
+        <p id="image-export-icc-status" class="subtle small" role="status" hidden></p>
         <div id="image-export-webp-row" class="inline-options"><label><input id="image-export-webp-lossless" type="checkbox"> Lossless WebP</label></div>
         <div id="image-export-avif-row" class="inline-options"><label>Encoder speed <select id="image-export-avif-speed"><option value="faster">Faster</option><option value="balanced">Balanced</option><option value="smaller">Smaller</option></select></label></div>
         <div id="image-export-jxl-row" class="inline-options"><label><input id="image-export-lossless" type="checkbox"> Lossless</label><label>Effort <select id="image-export-effort"><option value="fast">Fast</option><option value="normal">Normal</option></select></label><label><input id="image-export-progressive" type="checkbox"> Progressive</label></div>

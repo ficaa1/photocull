@@ -23,6 +23,7 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::backend::Backend;
+use crate::export_icc::{self, TargetProfile};
 
 /// Preview sizes: a quick one while a slider moves, a sharper one once it settles.
 const DRAFT_EDGE: usize = 1600;
@@ -842,13 +843,17 @@ fn encode_finished(
     o: &ExportOptions,
     extra: &crate::export_encode::ExtraOptions,
     meta: Option<&lightcraft_meta::Metadata>,
+    profile: Option<&TargetProfile>,
 ) -> Result<Vec<u8>, String> {
     use lightcraft_engine::export::{DeepImage, DeepSamples};
     let decoded =
         lightcraft_codecs::decode(bytes, Default::default()).map_err(|e| e.to_string())?;
     let orientation = lightcraft_geom::Orientation::from_exif(decoded.orientation);
     // Profileless Dehancer TIFFs are interpreted as sRGB by the decoder. Honor a real ICC when present.
-    if o.effective_depth() == OutputDepth::U8 && o.effective_space() == OutputSpace::Srgb {
+    if profile.is_none()
+        && o.effective_depth() == OutputDepth::U8
+        && o.effective_space() == OutputSpace::Srgb
+    {
         let img = decoded.to_srgb8().into_oriented(orientation);
         let img = match o.resize {
             Some(r) => {
@@ -873,6 +878,15 @@ fn encode_finished(
         }
         None => img,
     };
+    if let Some(profile) = profile {
+        let deep = DeepImage {
+            width: img.width,
+            height: img.height,
+            space: OutputSpace::Rec2020,
+            samples: DeepSamples::F32(img.data.into_flattened()),
+        };
+        return crate::export_encode::encode_profile(&deep, o, extra, profile, meta);
+    }
     let space = o.effective_space();
     let matrix = space.from_working();
     let linear = matches!(
@@ -1036,9 +1050,17 @@ pub async fn export_photos(
     overwrite: bool,
     metadata_overrides: Option<Value>,
 ) -> Result<Value, String> {
-    check_export_destinations(items.iter().map(|item| item.dest.as_str()))?;
     let _busy = engine.reserve_file_job()?;
     engine.cancel.store(false, Ordering::SeqCst);
+    let (options, profile) = blocking(move || {
+        let profile = export_icc::prepare(&options)?;
+        Ok((options, profile))
+    })
+    .await?;
+    check_export_destinations(
+        items.iter().map(|item| item.dest.as_str()),
+        profile.iter().map(|p| p.path.as_path()),
+    )?;
     let (results, exported) = run_export(
         &app,
         engine.inner(),
@@ -1048,6 +1070,7 @@ pub async fn export_photos(
             items,
             options,
             overwrite,
+            profile,
         },
         metadata_overrides,
         None,
@@ -1073,17 +1096,26 @@ pub async fn export_photo_batch(
     {
         return Err("Invalid export preset batch.".into());
     }
+    let _busy = engine.reserve_file_job()?;
+    engine.cancel.store(false, Ordering::SeqCst);
+    let (presets, profiles) = blocking(move || {
+        let profiles = export_icc::prepare_batch(presets.iter().map(|p| &p.options))?;
+        Ok((presets, profiles))
+    })
+    .await?;
     check_export_destinations(
         presets
             .iter()
             .flat_map(|p| p.destinations.iter().filter_map(Option::as_deref)),
+        profiles
+            .iter()
+            .flatten()
+            .map(|profile| profile.path.as_path()),
     )?;
-    let _busy = engine.reserve_file_job()?;
-    engine.cancel.store(false, Ordering::SeqCst);
     let preset_count = presets.len();
     let mut completed = Vec::with_capacity(preset_count);
     let mut handoffs: HashMap<String, Value> = HashMap::new();
-    for (index, preset) in presets.into_iter().enumerate() {
+    for (index, (preset, profile)) in presets.into_iter().zip(profiles).enumerate() {
         if engine.cancel.load(Ordering::SeqCst) {
             break;
         }
@@ -1104,6 +1136,7 @@ pub async fn export_photo_batch(
             items,
             options: preset.options,
             overwrite: preset.overwrite,
+            profile,
         };
         match run_export(
             &app,
@@ -1146,7 +1179,14 @@ pub async fn export_photo_batch(
     Ok(export_response(&backend, &session, result, handoffs.into_values().collect()).await)
 }
 
-fn check_export_destinations<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+fn check_export_destinations<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    profile_paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), String> {
+    let protected: std::collections::HashSet<_> = profile_paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .collect();
     let mut destinations = std::collections::HashSet::new();
     for file in paths {
         let dest = Path::new(file);
@@ -1157,7 +1197,11 @@ fn check_export_destinations<'a>(paths: impl IntoIterator<Item = &'a str>) -> Re
         let resolved = std::fs::canonicalize(parent)
             .unwrap_or_else(|_| parent.to_path_buf())
             .join(dest.file_name().ok_or("Invalid export filename.")?);
-        if !destinations.insert(resolved.to_string_lossy().to_lowercase()) {
+        let key = resolved.to_string_lossy().to_lowercase();
+        if protected.contains(&key) {
+            return Err("Export cannot replace an ICC profile.".into());
+        }
+        if !destinations.insert(key) {
             return Err("Export destinations must be absolute and unique.".into());
         }
     }
@@ -1204,6 +1248,7 @@ struct ExportJob {
     items: Vec<ExportItem>,
     options: Value,
     overwrite: bool,
+    profile: Option<Arc<TargetProfile>>,
 }
 
 async fn run_export(
@@ -1219,6 +1264,7 @@ async fn run_export(
         items,
         mut options,
         overwrite,
+        profile,
     } = job;
     if items.is_empty() && preset_index.is_some() {
         return Ok((vec![], vec![]));
@@ -1243,6 +1289,9 @@ async fn run_export(
             .unwrap_or_else(|| json!({})),
     )
     .map_err(|e| format!("Invalid watermark: {e}"))?;
+    if profile.is_some() {
+        options["colorSpace"] = json!("rec2020");
+    }
     let mut extra: crate::export_encode::ExtraOptions = serde_json::from_value(options.clone())
         .map_err(|e| format!("Invalid encoder settings: {e}"))?;
     let o: ExportOptions =
@@ -1271,7 +1320,11 @@ async fn run_export(
         return Err("Invalid export size.".into());
     }
     let logo_file = watermark.image_source().map(Path::to_owned);
-    extra.watermark = watermark.prepare(&engine.data_dir, &o)?;
+    extra.watermark = if profile.is_some() {
+        watermark.prepare(&engine.data_dir, &export_icc::working_options(&o))?
+    } else {
+        watermark.prepare(&engine.data_dir, &o)?
+    };
     let mut protected = Vec::new();
     if let Some(file) = logo_file {
         protected.push(std::fs::canonicalize(file).map_err(|_| "Choose the watermark PNG again.")?);
@@ -1337,7 +1390,7 @@ async fn run_export(
                     let size = o.resize.map_or((w, h), |r| r.apply(w as f64, h as f64));
                     let meta = export_metadata(meta, &o, metadata_overrides.as_ref(), size);
                     if o.format == ExportFormat::Avif { staged_xmp = meta.as_ref().map(|m| lightcraft_meta::write_xmp(m, None)); }
-                    encode_finished(&data, &o, &extra, meta.as_ref())?
+                    encode_finished(&data, &o, &extra, meta.as_ref(), profile.as_deref())?
                 } else {
                     drop(source);
                     let photo = engine.photo(Path::new(&ctx.file))?;
@@ -1346,11 +1399,16 @@ async fn run_export(
                     let native = lightcraft_pipeline::native_output_size(src.width, src.height, &settings);
                     let size = o.resize.map_or((native.0.round() as usize, native.1.round() as usize), |r| r.apply(native.0, native.1));
                     let mut req = RenderRequest::fit(size.0, size.1);
-                    req.space = o.effective_space(); req.depth = o.effective_depth();
+                    (req.space, req.depth) = export_icc::render_space(&o, profile.as_deref());
                     let r = lightcraft_pipeline::render(&src, &info, &settings, &req);
                     let meta = export_metadata(meta, &o, metadata_overrides.as_ref(), (r.image.width, r.image.height));
                     if o.format == ExportFormat::Avif { staged_xmp = meta.as_ref().map(|m| lightcraft_meta::write_xmp(m, None)); }
-                    crate::export_encode::encode_rendered(&r, &o, &extra, meta.as_ref())?
+                    if let Some(profile) = &profile {
+                        let deep = r.deep.as_ref().ok_or("ICC export needs a full-precision render.")?;
+                        crate::export_encode::encode_profile(deep, &o, &extra, profile, meta.as_ref())?
+                    } else {
+                        crate::export_encode::encode_rendered(&r, &o, &extra, meta.as_ref())?
+                    }
                 };
                 if engine.cancel.load(Ordering::SeqCst) { return Ok("cancelled"); }
                 // Exclusive staging creation never clobbers a stale partial file or follows its symlink.
@@ -1553,6 +1611,132 @@ mod export_tests {
     }
 
     #[test]
+    fn custom_rgb_export_lists_profiles_converts_pixels_and_embeds_the_original_bytes() {
+        use lightcraft_codecs::{decode, icc::write_named, NamedSpace};
+        let unique = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("photocull-icc-{}-{unique}", std::process::id()));
+        let profiles = dir.join("nested");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let path = profiles.join("Adobe.ICM");
+        let mut icc = write_named(NamedSpace::AdobeRgb);
+        icc[80..84].copy_from_slice(b"test");
+        std::fs::write(&path, &icc).unwrap();
+        for (name, space) in [
+            ("gray.icc", b"GRAY"),
+            ("cmyk.icc", b"CMYK"),
+            ("lab.icc", b"Lab "),
+        ] {
+            let mut bytes = icc.clone();
+            bytes[16..20].copy_from_slice(space);
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        std::fs::write(dir.join("invalid.icc"), &icc[..132]).unwrap();
+        assert_eq!(
+            serde_json::to_value(export_icc::list_profiles(vec![dir.clone()])).unwrap(),
+            json!([{ "path": path, "description": "Adobe RGB (1998) compatible" }])
+        );
+
+        let selected = export_icc::get_profile(path.clone()).unwrap();
+        let mut request =
+            json!({ "format": "png", "colorSpace": "custom", "iccProfile": selected });
+        let profile = export_icc::prepare(&request).unwrap().unwrap();
+        let mut image = Rgba8::new(16, 16);
+        image.data.fill([210, 42, 78, 255]);
+        let source = encode_with_metadata(
+            &image,
+            &ExportOptions {
+                format: ExportFormat::Png,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let extra = Default::default();
+        for (format, depth) in [
+            (ExportFormat::Jpeg, 8),
+            (ExportFormat::Png, 8),
+            (ExportFormat::Png, 16),
+            (ExportFormat::Tiff, 8),
+            (ExportFormat::Tiff, 16),
+            (ExportFormat::Jxl, 8),
+            (ExportFormat::Jxl, 16),
+        ] {
+            let o = ExportOptions {
+                format,
+                bit_depth: Some(depth),
+                jxl_lossless: format == ExportFormat::Jxl,
+                color_space: OutputSpace::Rec2020,
+                ..Default::default()
+            };
+            let bytes = encode_finished(&source, &o, &extra, None, Some(&profile)).unwrap();
+            let decoded = decode(&bytes, Default::default()).unwrap();
+            assert_eq!(
+                decoded.icc.as_deref(),
+                Some(icc.as_slice()),
+                "{format:?} {depth}-bit"
+            );
+            assert_eq!(decoded.bit_depth, depth, "{format:?}");
+            let built_in = encode_finished(
+                &source,
+                &ExportOptions {
+                    color_space: OutputSpace::AdobeRgb,
+                    ..o
+                },
+                &extra,
+                None,
+                None,
+            )
+            .unwrap();
+            let built_in = decode(&built_in, Default::default()).unwrap();
+            let tolerance = if format == ExportFormat::Jpeg {
+                0.015
+            } else if depth == 8 {
+                0.008
+            } else {
+                0.002
+            };
+            let a = decoded.to_srgb8();
+            let b = built_in.to_srgb8();
+            // Compare deep output before rounding it for display.
+            if depth == 16 {
+                for (actual, expected) in decoded.image.data[0].iter().zip(built_in.image.data[0]) {
+                    assert!(
+                        (actual - expected).abs() < tolerance,
+                        "{format:?}: {actual} vs {expected}"
+                    );
+                }
+            } else {
+                for (&actual, &expected) in a.data[0][..3].iter().zip(&b.data[0][..3]) {
+                    assert!(
+                        (f32::from(actual) - f32::from(expected)).abs() / 255.0 < tolerance,
+                        "{format:?}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+
+        request["iccProfile"]["intent"] = json!("perceptual");
+        assert!(export_icc::prepare(&request).unwrap().is_some());
+        let mut changed = icc;
+        changed[84] ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        assert!(export_icc::prepare(&request)
+            .err()
+            .unwrap()
+            .contains("Adobe RGB (1998) compatible” has changed"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(export_icc::prepare(&request)
+            .err()
+            .unwrap()
+            .contains("Adobe RGB (1998) compatible” is missing"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn finished_pixels_honor_enlargement_depth_and_output_profile() {
         let mut img = Rgba8::new(12, 8);
         img.data.fill([128, 90, 50, 255]);
@@ -1577,7 +1761,7 @@ mod export_tests {
             }),
             ..Default::default()
         };
-        let bytes = encode_finished(&source, &o, &Default::default(), None).unwrap();
+        let bytes = encode_finished(&source, &o, &Default::default(), None, None).unwrap();
         let decoded = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
         assert_eq!(
             (decoded.width, decoded.height, decoded.bit_depth),
