@@ -46,11 +46,16 @@ const CARD_SLACK = 60, CARD_SLACK_UNKNOWN = 300;
 // Seconds from a test shot's release, on the camera's clock, within which its frame was taken.
 const TEST_EARLY = 2, TEST_LATE = 40;
 // Member codes left by a transfer that never completed; the card copy may stand in for them.
-const RETAKE = new Set(['CAMERA_LOST', 'INCOMPLETE', 'IO_ERROR', 'NO_SPACE', 'UNSUPPORTED']);
+const RETAKE = new Set(['CAMERA_LOST', 'INCOMPLETE', 'IO_ERROR', 'NO_SPACE', 'DEST_CHANGED', 'UNSUPPORTED']);
 const cardHasFile = m => m.receivedBytes > 0 && (m.sha256 || ['staged', 'reserved', 'published', 'ingested'].includes(m.status));
 const reopenable = m => !cardHasFile(m) && (['announced', 'receiving'].includes(m.status) || m.status === 'held' && RETAKE.has(m.code));
 const bodyKeyOf = snapshot => snapshot.bodyId ? createHash('sha256').update(`photocull-body:${snapshot.model ?? ''}:${snapshot.bodyId}`).digest('hex').slice(0, 32) : null;
 const stemOf = name => fold(path.basename(name, path.extname(name)));
+function bodySerialKey(value) {
+  if (typeof value !== 'string' && !Number.isSafeInteger(value)) return '';
+  const serial = String(value).trim().toUpperCase();
+  return /^\d+$/.test(serial) ? serial.replace(/^0+/, '') : serial;
+}
 const cardBody = camera => bodyKeyOf(camera) ?? fail('UNSUPPORTED', 'The camera card needs an identifiable camera body.');
 const cardShotKey = (body, time, stem) => `card:${digest(`${body}\0${time}\0${stem}`).slice(0, 40)}`;
 function only(value, allowed, field) {
@@ -1528,8 +1533,9 @@ class TetherService {
     };
     if (op === 'plan') {
       const { shoot, exposures } = active();
-      const { picked, camera, testShots, testReleases } = detail;
-      const bodyKey = cardBody(cameraSnapshot(camera));
+      const { picked, bodySerial, testShots, testReleases } = detail;
+      const camera = cameraSnapshot(detail.camera), bodyKey = cardBody(camera);
+      const model = fold(camera.model?.trim() ?? ''), serial = bodySerialKey(bodySerial);
       const hostRoles = detail.hostRoles?.length ? detail.hostRoles : Object.values(exposures)
         .findLast(e => e.stableCameraKey === bodyKey && e.providerShotKey?.startsWith('sony:'))?.expectedHostRoles ?? [];
       if (this.mountedCard?.running) fail('CAMERA_BUSY', 'Card recovery is already running.');
@@ -1541,9 +1547,14 @@ class TetherService {
         plan.source = source;
         await source.assertSeparate(this.dir, 'PhotoCull data folder');
         const { since } = this.cardWindow(active(), camera, false);
-        let undated = 0;
+        let undated = 0, otherCamera = 0;
         for await (const file of source.photos(hostRoles)) {
           const { captureTime } = file.metadata;
+          const fileModel = fold(file.metadata.model ?? ''), fileSerial = bodySerialKey(file.bodySerial);
+          if ((model && fileModel && model !== fileModel) || (serial && fileSerial && serial !== fileSerial)) {
+            otherCamera++;
+            continue;
+          }
           if (wallSeconds(captureTime) === null) { undated++; continue; }
           if (since && captureTime < since) continue;
           const handle = plan.files.size + 1;
@@ -1551,15 +1562,14 @@ class TetherService {
         }
         await source.checkSource();
         if (this.mountedCard !== plan) fail('STALE_SESSION', 'Card recovery is no longer active.');
-        const ledger = active(), exclude = [...(detail.exclude ?? []), ...this.mountedCardPending(ledger)];
-        const listing = { camera, hostRoles, testShots, testReleases, exclude, objects: [...plan.files.values()].map(f => f.object) };
-        const { groups, held, deferred } = this.cardPlan(ledger, listing, true);
+        const listing = { camera, hostRoles, testShots, testReleases, exclude: detail.exclude, objects: [...plan.files.values()].map(f => f.object) };
+        const { groups, held, deferred } = this.cardPlan(active(), listing, true);
         plan.groups = groups;
         plan.camera = camera;
         plan.bodyKey = bodyKey;
         const files = groups.reduce((total, g) => total + g.objects.length, 0);
         if (!files) this.mountedCard = null;
-        return { planId: files ? plan.planId : null, shots: groups.length, files, undated, held, deferred };
+        return { planId: files ? plan.planId : null, shots: groups.length, files, undated, otherCamera, held, deferred };
       };
       plan.running = scan();
       try { return await plan.running; }
@@ -1597,10 +1607,6 @@ class TetherService {
       plan.next++;
       return prepared;
     } finally { plan.running = null; }
-  }
-
-  mountedCardPending(ledger) {
-    return Object.values(ledger.members).filter(m => ['announced', 'receiving'].includes(m.status)).map(m => m.memberId);
   }
 
   // Median camera-minus-computer clock offset this body's tethered shots showed, or null.
@@ -1757,8 +1763,7 @@ class TetherService {
     const staged = [];
     try {
       return await this.tx(shootId, async (ledger, events) => {
-        const exclude = mounted ? [...listing.exclude, ...this.mountedCardPending(ledger)] : listing.exclude;
-        const { exposure: existing, todo, wanted, deferred } = this.cardTarget(this.cardIndex(ledger, bodyKey), group, [], exclude);
+        const { exposure: existing, todo, wanted, deferred } = this.cardTarget(this.cardIndex(ledger, bodyKey), group, [], listing.exclude);
         const files = [];
         let failed = 0;
         if (mounted) {

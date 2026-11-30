@@ -2202,8 +2202,9 @@
         recovery.planId = result?.planId ?? null;
         recovery.note = '';
         if (op === 'plan' && result) {
-          recovery.note = result.files ? count(result.shots, 'missed shot') + ', ' + count(result.files, 'file') : 'No missed shots found.';
+          recovery.note = result.files ? count(result.shots, 'missed shot') + ', ' + count(result.files, 'file') + '.' : 'No missed shots found.';
           if (result.undated) recovery.note += ' Skipped ' + count(result.undated, 'file') + ' without a capture date.';
+          if (result.otherCamera) recovery.note += ' ' + count(result.otherCamera, 'file') + ' from another camera skipped.';
         }
         if (op === 'import') {
           recovery.note = result.files ? 'Imported ' + count(result.shots, 'missed shot') + ' (' + count(result.files, 'file') + ').' : 'No missed shots imported.';

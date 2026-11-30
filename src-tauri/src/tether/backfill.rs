@@ -711,12 +711,16 @@ impl Actor {
     }
 
     pub(super) fn mounted_card_context(&self) -> TResult<Value> {
-        if self.device.is_none() || self.device_shoot != self.shoot_id {
+        let Some(device) = self
+            .device
+            .as_ref()
+            .filter(|_| self.device_shoot == self.shoot_id)
+        else {
             return Err(TetherError::new(
                 "UNSUPPORTED",
                 "Connect the camera in PC Remote mode once during this shoot before recovering from its card.",
             ));
-        }
+        };
         if self.backfill.is_some() {
             return Err(TetherError::new(
                 "CAMERA_BUSY",
@@ -743,6 +747,7 @@ impl Actor {
             .collect();
         Ok(json!({
             "camera": self.card_camera(),
+            "bodySerial": device.serial,
             "hostRoles": roles,
             "testShots": test_shots,
             "testReleases": releases,
@@ -753,18 +758,15 @@ impl Actor {
 
     /// Members whose photo may still arrive by another way; their card copies wait.
     fn unready_members(&self) -> Vec<String> {
-        let mut members: Vec<String> = self
-            .inner
-            .recovery
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let mut members: Vec<String> = {
+            let retained = self.inner.recovery.lock().unwrap();
+            let writes = self.inner.member_writes.lock().unwrap();
+            retained.keys().chain(writes.keys()).cloned().collect()
+        };
         members.extend(
             self.late_claims
                 .values()
-                .filter(|c| c.epoch == self.epoch && c.created_at.elapsed() < LATE_CLAIM_TTL)
+                .filter(|c| self.shoot_id.as_deref() == Some(c.binding.shoot_id.as_str()))
                 .map(|c| c.plan.member_id.clone()),
         );
         members

@@ -136,12 +136,14 @@ class CaptureSource {
 
   cancel() { this.cancelled = true; }
 
-  async metadata(file) {
-    const tags = await this.exif?.readRaw(file, { readArgs: ['-fast', '-Model', '-DateTimeOriginal', '-ExposureTime', '-FNumber#', '-ISO#', '-FocalLength#'] }).catch(() => null);
+  async metadata(file, identifyBody = false) {
+    const identityTags = identifyBody ? ['-EXIF:Model', '-EXIF:SerialNumber'] : ['-Model'];
+    const tags = await this.exif?.readRaw(file, { readArgs: ['-fast', ...identityTags, '-DateTimeOriginal', '-ExposureTime', '-FNumber#', '-ISO#', '-FocalLength#'] }).catch(() => null);
     if (!tags) return {};
     const text = (value, limit) => typeof value === 'string' ? value.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, limit) || undefined : undefined;
     const number = value => Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : undefined;
-    return { model: text(tags.Model, 128), captureTime: /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}/.exec(tags.DateTimeOriginal)?.[0],
+    return { model: text(tags.Model, 128), ...(identifyBody ? { bodySerial: tags.SerialNumber } : {}),
+      captureTime: /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}/.exec(tags.DateTimeOriginal)?.[0],
       shutter: text(tags.ExposureTime, 32) ?? number(tags.ExposureTime), aperture: number(tags.FNumber), iso: number(tags.ISO), focalLength: number(tags.FocalLength) };
   }
 }
@@ -234,8 +236,8 @@ class MountedCard extends CaptureSource {
         if (hostRoles.length && !hostRoles.includes(role)) continue;
         const info = await stat(file);
         if (!info?.isFile() || !info.size || info.size > BigInt(Number.MAX_SAFE_INTEGER)) continue;
-        const metadata = await this.metadata(file);
-        yield { file, name: entry.name, info, role, metadata };
+        const { bodySerial, ...metadata } = await this.metadata(file, true);
+        yield { file, name: entry.name, info, role, metadata, bodySerial };
       }
     }
   }

@@ -365,6 +365,7 @@ struct Inner {
     /// Requests whose caller stopped waiting; they no longer claim a photo.
     timed_out: Mutex<Vec<String>>,
     recovery: Mutex<HashMap<String, Retained>>,
+    member_writes: Mutex<HashMap<String, usize>>,
     /// Set after the disk refused a photo the camera handed over: no further photo leaves the
     /// camera until the photographer retries.
     drain_hold: Mutex<Option<String>>,
@@ -492,6 +493,38 @@ struct Retained {
     payload: icc::Orphan,
     shot: Value,
     epoch: u64,
+}
+
+struct MemberWrite {
+    inner: Arc<Inner>,
+    member_id: String,
+}
+
+impl MemberWrite {
+    fn claim(inner: &Arc<Inner>, member_id: &str) -> Self {
+        let member_id = member_id.to_owned();
+        *inner
+            .member_writes
+            .lock()
+            .unwrap()
+            .entry(member_id.clone())
+            .or_default() += 1;
+        Self {
+            inner: inner.clone(),
+            member_id,
+        }
+    }
+}
+
+impl Drop for MemberWrite {
+    fn drop(&mut self) {
+        let mut writes = self.inner.member_writes.lock().unwrap();
+        let count = writes.get_mut(&self.member_id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            writes.remove(&self.member_id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -785,6 +818,7 @@ impl TetherManager {
                 confirmations: Mutex::new(HashMap::new()),
                 timed_out: Mutex::new(Vec::new()),
                 recovery: Mutex::new(HashMap::new()),
+                member_writes: Mutex::new(HashMap::new()),
                 drain_hold: Mutex::new(None),
                 wifi: Mutex::new(WifiState::default()),
                 connecting: Mutex::new(None),
@@ -1678,13 +1712,14 @@ impl DrainCtx {
         if !fresh {
             return Ok(MemberSink::Discard);
         }
-        let path = transfer::stage_path(&self.binding.root, &plan.stage_rel)
+        let stage_rel = plan.stage_rel.clone();
+        *self.plan.borrow_mut() = Some(plan);
+        let path = transfer::stage_path(&self.binding.root, &stage_rel)
             .map_err(TetherError::from_transfer)?;
         let limit = declared.unwrap_or(0).max(MAX_CAPTURE_BYTES);
         let mut writer = StageWriter::create(path, limit).map_err(TetherError::from_transfer)?;
         // The camera may not send a photo twice; whatever arrived stays for recovery.
         writer.keep_partial();
-        *self.plan.borrow_mut() = Some(plan);
         Ok(MemberSink::Stage(writer))
     }
 }
@@ -2958,6 +2993,9 @@ impl Actor {
         };
         let body = self.body_identity();
         for _ in 0..4 {
+            if self.inner.mounted_card_importing.load(Ordering::SeqCst) {
+                return;
+            }
             prune_pending(&mut self.pending, &mut self.inner.timed_out.lock().unwrap());
             if self.draining_held() {
                 return;
@@ -4072,10 +4110,12 @@ fn write_retained(root: &Path, retained: &Retained) -> TResult<StageReceipt> {
 /// Retries a photo held in memory: stage it, record it, then publish as usual. It stays in memory
 /// until the stage file is durable.
 fn spawn_rewrite(inner: Arc<Inner>, binding: Binding, member_id: String) {
-    let retained = {
+    let (retained, write) = {
         let mut kept = inner.recovery.lock().unwrap();
         match kept.remove(&member_id) {
-            Some(r) if r.shoot_id == binding.shoot_id => r,
+            Some(r) if r.shoot_id == binding.shoot_id => {
+                (r, MemberWrite::claim(&inner, &member_id))
+            }
             Some(r) => {
                 kept.insert(member_id, r);
                 return;
@@ -4085,6 +4125,7 @@ fn spawn_rewrite(inner: Arc<Inner>, binding: Binding, member_id: String) {
     };
     inner.outstanding.fetch_add(1, Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
+        let _write = write;
         rewrite_retained(inner.clone(), binding, member_id, retained).await;
         inner.outstanding.fetch_sub(1, Ordering::SeqCst);
     });
@@ -4151,7 +4192,11 @@ fn spawn_publish(
     epoch: u64,
 ) {
     inner.outstanding.fetch_add(1, Ordering::SeqCst);
-    tauri::async_runtime::spawn(publish_member(inner, binding, plan, receipt, shot, epoch));
+    let write = MemberWrite::claim(&inner, &plan.member_id);
+    tauri::async_runtime::spawn(async move {
+        let _write = write;
+        publish_member(inner, binding, plan, receipt, shot, epoch).await;
+    });
 }
 
 async fn publish_member(

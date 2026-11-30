@@ -747,10 +747,10 @@ async function main() {
     assert.equal(await confirmation.isHidden(), true);
     assert.equal(await cardNote.textContent(), '');
 
-    await page.evaluate(() => { __camera.cardPlan = { planId: 'card-plan', shots: 2, files: 4 }; });
+    await page.evaluate(() => { __camera.cardPlan = { planId: 'card-plan', shots: 2, files: 4, otherCamera: 3 }; });
     await recovery.click();
     await confirmation.waitFor({ state: 'visible' });
-    assert.equal(await cardNote.textContent(), '2 missed shots, 4 files');
+    assert.equal(await cardNote.textContent(), '2 missed shots, 4 files. 3 files from another camera skipped.');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'tether-card-import');
     await cardScreenshot('confirm');
     await page.locator('#tether-card-cancel').click();
@@ -761,9 +761,9 @@ async function main() {
     await untilCall(c => c[0] === 'card-recovery' && c[2] === 'import' && c[3] === 'card-plan', 'import card plan');
     await page.waitForFunction(() => document.querySelector('#tether-card-note').textContent === 'Imported 2 missed shots (4 files).');
     await cardScreenshot('imported');
-    await page.evaluate(() => { __camera.cardPlan = { planId: null, shots: 0, files: 0 }; });
+    await page.evaluate(() => { __camera.cardPlan = { planId: null, shots: 0, files: 0, otherCamera: 1 }; });
     await recovery.click();
-    await page.waitForFunction(() => document.querySelector('#tether-card-note').textContent === 'No missed shots found.');
+    await page.waitForFunction(() => document.querySelector('#tether-card-note').textContent === 'No missed shots found. 1 file from another camera skipped.');
     assert.equal(await confirmation.isHidden(), true);
     await cardScreenshot('nothing-missed');
     await page.evaluate(() => __camera.emit('tether-connection', { ...__camera.snapshot(), shootId: 'shoot-1' }));
