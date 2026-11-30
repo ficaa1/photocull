@@ -4,7 +4,7 @@
 
 use super::codec::QueueSignal;
 use super::ptp::{self, format, op, FileKind, ObjectInfo};
-use super::session::{Result, SonySession, Stored};
+use super::session::{is_pseudo_handle, Result, SonySession, Stored};
 use super::transport::PtpTransport;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -20,6 +20,7 @@ const MAX_BUSY: u32 = 60;
 const WHOLE_READ_LIMIT: Duration = Duration::from_secs(5);
 
 const NOT_LISTED: &str = "This connection does not show the camera’s memory card. Sony cameras in PC Remote mode often keep the card hidden; nothing was changed.";
+const ALL_STORAGE: u32 = u32::MAX;
 const NO_CARD: &str = "No readable memory card is visible over this connection.";
 
 /// A present logical volume, not an empty slot or Sony's virtual capture store (`0xFFFFxxxx`).
@@ -61,6 +62,7 @@ pub enum ScanStep {
 #[derive(Debug)]
 enum Stage {
     Storages,
+    AllHandles,
     Handles(Vec<u32>),
     Objects,
 }
@@ -126,11 +128,29 @@ impl CardScan {
                 ids.retain(|id| is_card_storage(*id));
                 ids.sort_unstable();
                 ids.dedup();
-                if ids.is_empty() {
+                ids.reverse();
+                self.stage = if ids.is_empty() {
+                    Stage::AllHandles
+                } else {
+                    Stage::Handles(ids)
+                };
+                Ok(ScanStep::Working)
+            }
+            Stage::AllHandles => {
+                let handles = match session
+                    .object_handles(ALL_STORAGE)?
+                    .limit_busy(&mut self.busy, MAX_BUSY)
+                {
+                    Stored::Read(handles) => handles,
+                    Stored::Busy => return Ok(ScanStep::Busy),
+                    Stored::Refused => return Ok(ScanStep::Unavailable(NOT_LISTED)),
+                };
+                Self::keep_newest(&mut self.pending, ALL_STORAGE, handles, &mut self.truncated);
+                self.listed = self.pending.len();
+                if self.pending.is_empty() {
                     return Ok(ScanStep::Unavailable(NOT_LISTED));
                 }
-                ids.reverse();
-                self.stage = Stage::Handles(ids);
+                self.stage = Stage::Objects;
                 Ok(ScanStep::Working)
             }
             Stage::Handles(left) => {
@@ -188,7 +208,7 @@ impl CardScan {
     ) {
         for handle in handles
             .into_iter()
-            .filter(|h| *h != 0 && *h >> 16 != 0xFFFF)
+            .filter(|h| *h != 0 && !is_pseudo_handle(*h))
         {
             if pending.contains_key(&handle) {
                 continue;
@@ -227,6 +247,14 @@ impl CardScan {
             }
         };
         self.inspected += 1;
+        let storage_id = if storage_id == ALL_STORAGE {
+            if !self.storages.contains(&info.storage_id) {
+                self.storages.push(info.storage_id);
+            }
+            info.storage_id
+        } else {
+            storage_id
+        };
         if info.object_format == format::ASSOCIATION || info.association_type != 0 {
             return Ok(true);
         }

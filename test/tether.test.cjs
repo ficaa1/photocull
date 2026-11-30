@@ -21,7 +21,7 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 
 // A real Library, SettingsStore and RecipeStore in temporary app data; the shell's staging and
 // no-replace publication are played by `deliver` below.
-async function setup(t, { settings = {}, files = {} } = {}) {
+async function setup(t, { settings = {}, files = {}, exif } = {}) {
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-tether-')));
   const root = path.join(base, 'Ceramics'), dataDir = path.join(base, 'data');
   await fs.mkdir(root);
@@ -36,7 +36,7 @@ async function setup(t, { settings = {}, files = {} } = {}) {
     const library = new Library(dataDir, { settings: () => store.value, recipeSettings: id => recipes.get(id)?.settings, pairingExclusions: () => service.exclusions(), captureExposure: file => service.captureExposure(file) });
     const scan = library.scan.bind(library);
     library.scans = 0; library.scan = (...args) => { library.scans++; return scan(...args); };
-    service = new TetherService({ dataDir, library, recipes, settings: () => store.value, presets: () => store.presets, send: (event, payload) => ctx.events.push({ event, payload }) });
+    service = new TetherService({ dataDir, library, recipes, exif, settings: () => store.value, presets: () => store.presets, send: (event, payload) => ctx.events.push({ event, payload }) });
     await service.init();
     Object.assign(ctx, { library, service });
     return ctx;
@@ -1218,6 +1218,99 @@ test('missed card shots join the shoot once, beside what arrived live', async t 
   await waitBackup(ctx, 'synced', 6);
   assert.equal(await fs.readFile(path.join(mirror, 'Ceramics-0005.JPG'), 'utf8'), content('DSC00009.JPG'));
   await ctx.service.close();
+});
+
+test('a mounted card imports only missing exposures and leaves every source file intact', async t => {
+  const { ExifTool } = require('exiftool-vendored'), sharp = require('sharp');
+  const exif = new ExifTool({ maxProcs: 1 });
+  t.after(() => exif.end());
+  const ctx = await setup(t, { exif, settings: { writeSidecars: 'except-cards', tether: { initial: { rating: 3 } } } });
+  let now = new Date(2026, 10, 25, 14, 0, 0);
+  ctx.service.now = () => now;
+  await ctx.bind();
+  const camera = { model: 'ILCE-7M3', bodyId: 'body-1' };
+  const card = path.join(ctx.base, 'card'), dcim = path.join(card, 'DCIM', '100MSDCF');
+  await fs.mkdir(dcim, { recursive: true });
+  const sources = new Map();
+  async function pair(stem, captureTime) {
+    for (const [ext, format] of [['ARW', 'tiff'], ['JPG', 'jpeg']]) {
+      const fixture = path.join(ctx.base, 'fixture.' + format), name = stem + '.' + ext;
+      await sharp({ create: { width: 8, height: 6, channels: 3, background: '#226688' } }).toFormat(format).toFile(fixture);
+      await exif.write(fixture, { Model: camera.model, DateTimeOriginal: captureTime }, ['-overwrite_original']);
+      const bytes = await fs.readFile(fixture);
+      await fs.writeFile(path.join(dcim, name), bytes);
+      sources.set(name, bytes);
+    }
+  }
+
+  await pair('DSC00009', '2026:11:25 14:03:55');
+  await pair('DSC00010', '2026:11:25 14:05:10');
+  await pair('DSC00011', '2026:11:25 14:06:00');
+  await pair('DSC00012', '2026:11:25 14:07:00');
+  now = new Date(2026, 10, 25, 14, 0, 10);
+  const live = await ctx.accept({ key: 'sony:live', camera: { ...camera, captureTime: '2026:11:25 14:05:10' } });
+  for (const [name, content] of sources) if (name.startsWith('DSC00010')) await ctx.deliver(live.exposureId, name, { content });
+
+  await ctx.service.backfill(ctx.shootId, 'synced', { camera, through: '2026:11:25 14:08:30' });
+
+  const recover = (op, detail) => ctx.service.mountedCardControl(ctx.shootId, op, { camera, epoch: 1, ...detail });
+  const preview = hostRoles => recover('plan', { picked: card, hostRoles });
+  await assert.rejects(recover('plan', { picked: ctx.base, hostRoles: ['raw', 'jpeg'] }), e => e.code === 'DEST_CHANGED');
+  for (const role of ['raw', 'jpeg']) {
+    const result = await preview([role]);
+    assert.deepEqual([result.shots, result.files], [2, 2]);
+    await recover('cancel', result);
+    await assert.rejects(recover('next', result), e => e.code === 'STALE_REV');
+  }
+  const result = await preview(['raw', 'jpeg']);
+  assert.deepEqual([result.shots, result.files, result.undated], [2, 4, 0]);
+  assert.equal((await ctx.state()).counters.next, 2);
+
+  // The shell publishes each staged receipt exclusively before asking for the next group.
+  async function publish(member, name) {
+    const stage = path.join(ctx.root, member.stageRelPath), bytes = sources.get(member.originalName);
+    assert.deepEqual(await fs.readFile(stage), bytes);
+    assert.deepEqual([member.bytes, member.sha256], [bytes.length, sha(bytes)]);
+    const claim = await ctx.service.reserve(ctx.shootId, member.memberId, { bytes: member.bytes, sha256: member.sha256 });
+    assert.equal(claim.finalRelPath, name);
+    await fs.link(stage, path.join(ctx.libraryRoot, name));
+    await fs.unlink(stage);
+    return ctx.service.ingest(ctx.shootId, member.memberId, claim.claimId, { finalRelPath: name, bytes: member.bytes });
+  }
+  for (const [counter, stem] of [[2, 'DSC00011'], [3, 'DSC00012']]) {
+    const group = await recover('next', result);
+    assert.equal(group.failed, 0);
+    assert.deepEqual(group.members.map(m => m.originalName), [stem + '.ARW', stem + '.JPG']);
+    for (const member of group.members) {
+      const ingested = await publish(member, 'Ceramics-000' + counter + path.extname(member.originalName));
+      assert.equal(ingested.exposureId, group.exposureId);
+    }
+    assert.deepEqual(ctx.deltas().at(-1).upserts.map(item => [item.paired, item.rating]), [[true, 3]]);
+  }
+  assert.equal(await recover('next', result), null);
+  await recover('cancel', result);
+  assert.equal((await ctx.state()).counters.next, 4);
+  const again = await preview(['raw', 'jpeg']);
+  assert.deepEqual([again.planId, again.shots, again.files], [null, 0, 0]);
+
+  const captureTime = '2026:11:25 14:09:00';
+  await pair('DSC00013', captureTime);
+  const objects = ['ARW', 'JPG'].map((ext, i) => {
+    const name = 'DSC00013.' + ext;
+    return { handle: 13 + i, storageId: 0x10001, name, role: i ? 'jpeg' : 'raw', bytes: sources.get(name).length, captureTime };
+  });
+  const usb = await ctx.service.backfill(ctx.shootId, 'prepare', { camera, epoch: 2, objects });
+  for (const member of usb.members) {
+    const bytes = sources.get(member.originalName);
+    await fs.writeFile(path.join(ctx.root, member.stageRelPath), bytes);
+    await publish({ ...member, bytes: bytes.length, sha256: sha(bytes) }, 'Ceramics-0004' + path.extname(member.originalName));
+  }
+  const afterUsb = await preview(['raw', 'jpeg']);
+  assert.deepEqual([afterUsb.planId, afterUsb.shots, afterUsb.files], [null, 0, 0]);
+  await ctx.library.flushSidecars();
+  assert.deepEqual((await fs.readdir(card, { recursive: true })).sort(),
+    ['DCIM', path.join('DCIM', '100MSDCF'), ...[...sources.keys()].map(name => path.join('DCIM', '100MSDCF', name))].sort());
+  for (const [name, bytes] of sources) assert.deepEqual(await fs.readFile(path.join(dcim, name)), bytes);
 });
 
 test('the card window, synced mark and test shots belong to one camera body', async t => {

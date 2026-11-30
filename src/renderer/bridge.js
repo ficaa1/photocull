@@ -222,6 +222,7 @@
     tetherOpen: ({ session = null, useOpenFolder = false, layout = 'single', includeShots = true, resume = null } = {}) => tetherShell('tether_open', { session, useOpenFolder, layout, includeShots, resume }),
     tetherBackupLocation: args => tetherShell('tether_backup_location', args),
     tetherHotFolder: (shootId, watching) => tetherShell('tether_hot_folder', { shootId, watching }),
+    tetherCardRecovery: (shootId, op, planId = null) => tetherShell('tether_card_recovery', { shootId, op, planId }),
     tetherLocation: args => tetherShell('tether_location', args),
     tetherDevices: () => tetherShell('tether_devices', {}),
     tetherDiscoverWifi: () => tetherShell('tether_discover_wifi', {}),

@@ -113,7 +113,14 @@
         <div id="tether-hot-folder-status" role="status" hidden><span id="tether-hot-folder-path" class="tether-path"></span><p id="tether-hot-folder-message" class="tether-warning" hidden></p></div>
         <dl id="tether-camera-status" class="tether-status tether-online"><dt>Model</dt><dd id="tether-camera-model">—</dd><dt>Link</dt><dd id="tether-camera-usb">—</dd><dt>Battery</dt><dd id="tether-camera-battery" class="tabular">—</dd><dt>Save to</dt><dd><span id="tether-camera-destination" class="tether-badge-dest">—</span></dd></dl>
         <div class="tether-row tether-online"><button id="tether-reconnect" class="button quiet" type="button">Reconnect</button><button id="tether-disconnect" class="button quiet" type="button">Disconnect</button></div>
-        <div class="tether-backfill tether-online"><button id="tether-backfill-pull" class="button quiet" type="button" title="Copy shots the camera saved to its card but never sent; the card is only read">Pull missed shots from card</button><label class="toggle-row"><input type="checkbox" id="tether-auto-backfill"> Auto-pull missed frames on reconnect</label><p id="tether-backfill-note" class="subtle small" role="status" aria-live="polite"></p></div>
+        <div id="tether-missed-shots" class="tether-backfill" hidden>
+          <button id="tether-backfill-pull" class="button quiet tether-online" type="button" title="Copy shots the camera saved to its card but never sent; the card is only read">Pull missed shots from card</button>
+          <label class="toggle-row tether-online"><input type="checkbox" id="tether-auto-backfill"> Auto-pull missed frames on reconnect</label>
+          <p id="tether-backfill-note" class="subtle small" role="status"></p>
+          <button id="tether-card-recover" class="button quiet" type="button">Recover from card…</button>
+          <p id="tether-card-note" class="subtle small" role="status"></p>
+          <div id="tether-card-confirm" class="tether-row" hidden><button id="tether-card-import" class="button" type="button" aria-describedby="tether-card-note">Import</button><button id="tether-card-cancel" class="button quiet" type="button">Cancel</button></div>
+        </div>
         <div id="tether-offline" class="tether-offline">
           <p id="tether-offline-title" class="tether-offline-title">No camera connected</p>
           <div class="tether-checklist-tabs" role="tablist" aria-label="Camera setup"><button id="tether-check-a7m3" type="button" role="tab" aria-selected="true" aria-controls="tether-checklist">α7 III · USB</button><button id="tether-check-a7c2" type="button" role="tab" aria-selected="false" aria-controls="tether-checklist">α7C II · USB</button><button id="tether-check-a7c2-wifi" type="button" role="tab" aria-selected="false" aria-controls="tether-checklist">α7C II · Wi-Fi</button></div>

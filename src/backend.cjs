@@ -415,6 +415,7 @@ async function start() {
       'tether-ingest': (...args) => tether.ingest(...args),
       'tether-journal': (...args) => tether.journal(...args),
       'tether-backfill': (...args) => tether.backfill(...args),
+      'tether-card-recovery': (...args) => tether.mountedCardControl(...args),
       'tether-session-frame': (...args) => tether.sessionFrame(...args),
       'tether-asset': (...args) => tether.asset(...args),
     });

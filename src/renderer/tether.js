@@ -128,6 +128,7 @@
       // picked: the photo whose developed frame came from a White Balance pick.
       this.develop = { gen: 0, active: null, pending: null, timer: 0, key: '', picked: null };
       this.backfill = { state: 'idle', note: '', busy: false };
+      this.cardRecovery = { note: '', planId: null, busy: false };
       this.build();
       this.layer = new O.OverlayLayer(host.reviewViewport, {
         geometry: () => { const v = host.reviewView, d = v.drawn; return d && v.visible ? { rect: { x: d.left, y: d.top, width: d.width, height: d.height } } : null; },
@@ -222,6 +223,7 @@
         clearTimeout(this.primaryTimer); this.primaryAck = 0; this.primaryPending = null; this.primaryRequest = null; this.awaitingRaw.clear();
         this.stopRecycle(); this.resetTest();
         this.backfill = { state: 'idle', note: '', busy: false };
+        this.cardRecovery = { note: '', planId: null, busy: false };
       }
       this.composeChanged(); this.render();
     }
@@ -573,6 +575,9 @@
       $('tether-disconnect').onclick = () => void this.control('disconnect');
       $('tether-backfill-pull').onclick = () => void this.backfillControl('backfill');
       $('tether-backfill-pause').onclick = () => void this.backfillControl(this.backfill.state === 'paused' ? 'backfill-resume' : 'backfill-pause');
+      $('tether-card-recover').onclick = () => void this.recoverCard('plan');
+      $('tether-card-import').onclick = () => void this.recoverCard('import');
+      $('tether-card-cancel').onclick = () => void this.recoverCard('cancel');
       $('tether-backfill-cancel').onclick = () => void this.backfillControl('backfill-cancel');
       $('tether-auto-backfill').onchange = () => void this.host.saveSettings({ tether: { autoBackfill: $('tether-auto-backfill').checked } }).then(() => this.renderBackfill(), error => { this.host.toast(error.message); this.renderBackfill(); });
       $('tether-capture').onclick = () => void this.capture();
@@ -2003,7 +2008,7 @@
         empty: event.message || 'The card shows no photos over this connection.',
         cancelled: `Stopped. Pulled ${shots(event.shots ?? 0)}; the rest stay on the card.`,
         interrupted: 'The camera disconnected; missed shots stay on the card for the next pull.',
-        unavailable: event.message || 'This connection does not show the camera’s memory card.',
+        unavailable: 'The camera keeps its card hidden over this connection. Switch it to USB Mass Storage or use a card reader, then choose Recover from card…',
         error: `Missed shots were not pulled: ${event.message || 'the card could not be read'}. They stay on the card.`,
       }[event.state];
       this.backfill = { ...base, ...event, pass, note: note ?? base.note };
@@ -2019,12 +2024,18 @@
       return 'Checking the camera card for missed shots…';
     }
     renderBackfill() {
-      const b = this.backfill, running = ['scanning', 'pulling', 'paused', 'cancelling'].includes(b.state);
+      const b = this.backfill, r = this.cardRecovery, running = ['scanning', 'pulling', 'paused', 'cancelling'].includes(b.state);
+      $('tether-missed-shots').hidden = !this.shoot;
+      $('tether-card-recover').disabled = !this.api.canTether || !this.shoot || running || b.busy || r.busy || !!r.planId;
+      $('tether-card-confirm').hidden = !r.planId;
+      $('tether-card-import').disabled = running || b.busy || r.busy;
+      $('tether-card-cancel').disabled = r.busy;
+      $('tether-card-note').textContent = r.note;
       $('tether-backfill-banner').hidden = !running;
       $('tether-backfill-text').textContent = running ? this.backfillText() : '';
       $('tether-backfill-pause').textContent = b.state === 'paused' ? 'Resume' : 'Pause';
       $('tether-backfill-pause').disabled = $('tether-backfill-cancel').disabled = b.busy || b.state === 'cancelling';
-      $('tether-backfill-pull').disabled = !this.api.canTether || !this.shoot || !this.connected() || running || b.busy;
+      $('tether-backfill-pull').disabled = !this.api.canTether || !this.shoot || !this.connected() || running || b.busy || r.busy || !!r.planId;
       $('tether-backfill-note').textContent = running ? '' : b.note;
       $('tether-auto-backfill').checked = this.settings().autoBackfill !== false;
       this.renderStageAlerts();
@@ -2036,6 +2047,46 @@
       try { await this.api.tetherControl(this.shoot.shootId, this.camera.epoch, op); }
       catch (error) { this.host.toast(error.message); }
       finally { this.backfill.busy = false; this.renderBackfill(); }
+    }
+
+    async recoverCard(op) {
+      const recovery = this.cardRecovery;
+      if (!this.shoot || recovery.busy) return;
+      const { shootId } = this.shoot, planId = recovery.planId, focus = document.activeElement;
+      recovery.busy = true;
+      if (op === 'plan') recovery.note = 'Checking the card for missed shots…';
+      if (op === 'import') {
+        recovery.planId = null;
+        recovery.note = 'Importing missed shots…';
+      }
+      this.renderBackfill();
+      const count = (n, unit) => n + ' ' + unit + (n === 1 ? '' : 's');
+      try {
+        const result = await this.api.tetherCardRecovery(shootId, op, planId);
+        recovery.planId = result?.planId ?? null;
+        recovery.note = '';
+        if (op === 'plan' && result) {
+          recovery.note = result.files ? count(result.shots, 'missed shot') + ', ' + count(result.files, 'file') : 'No missed shots found.';
+          if (result.undated) recovery.note += ' Skipped ' + count(result.undated, 'file') + ' without a capture date.';
+        }
+        if (op === 'import') {
+          recovery.note = result.files ? 'Imported ' + count(result.shots, 'missed shot') + ' (' + count(result.files, 'file') + ').' : 'No missed shots imported.';
+          if (result.failed) recovery.note += ' Could not import ' + count(result.failed, 'file') + '.';
+          if (result.message) recovery.note += ' ' + result.message;
+        }
+        if (result?.held) recovery.note += ' Skipped ' + count(result.held, 'possible Test Shot') + '.';
+        if (result?.deferred) recovery.note += ' ' + count(result.deferred, 'file') + ' still pending from the camera.';
+      } catch (error) {
+        recovery.note = error.message;
+      } finally {
+        recovery.busy = false;
+        if (this.cardRecovery === recovery) {
+          this.renderBackfill();
+          if (document.activeElement === focus || document.activeElement === document.body) {
+            $(recovery.planId ? 'tether-card-import' : 'tether-card-recover').focus();
+          }
+        }
+      }
     }
 
     // ---- Test Shot (Composition) Mode: frames preview on the stage without joining the session ----

@@ -95,6 +95,12 @@ function simulateCamera() {
       T.shoot.hotFolder = watching ? { path: '/Studio/Incoming', message: '' } : null;
       return T.shoot.hotFolder;
     },
+    tetherCardRecovery: async (shootId, op, planId) => {
+      log('card-recovery', shootId, op, planId);
+      if (op === 'plan') return T.cardPlan ?? null;
+      if (op === 'import') return { shots: 2, files: 4, failed: 0, deferred: 0 };
+      return null;
+    },
     tetherBackupLocation: async ({ op, shootId, expectedConfigRev }) => {
       const s = T.shoot;
       if (shootId !== s.shootId || expectedConfigRev !== s.configRev) throw new Error('Stale backup command');
@@ -621,11 +627,48 @@ async function main() {
     await backfill({ pass: 3, state: 'empty', listed: 0, message: 'The card shows no photos over this connection. It may be empty, or the camera may keep its files hidden in PC Remote mode.' });
     await page.waitForFunction(() => /^The card shows no photos/.test(document.querySelector('#tether-backfill-note').textContent));
     await backfill({ pass: 4, state: 'unavailable', storageAvailable: false, auto: true, message: 'This connection does not show the camera’s memory card. Sony cameras in PC Remote mode often keep the card hidden; nothing was changed.' });
-    await page.waitForFunction(() => /PC Remote mode often keep the card hidden/.test(document.querySelector('#tether-backfill-note').textContent));
+    await page.waitForFunction(() => /USB Mass Storage or use a card reader, then choose Recover from card/.test(document.querySelector('#tether-backfill-note').textContent));
     assert.equal(await page.locator('#tether-backfill-banner').isHidden(), true);
+    const recovery = page.locator('#tether-card-recover'), confirmation = page.locator('#tether-card-confirm'), cardNote = page.locator('#tether-card-note');
+    const cardScreenshot = async state => {
+      if (!process.env.PHOTOCULL_TETHER_SCREENSHOTS) return;
+      const screenshots = path.resolve(process.env.PHOTOCULL_TETHER_SCREENSHOTS);
+      await fs.mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: path.join(screenshots, 'card-recovery-' + state + '.png') });
+    };
+    await page.evaluate(() => __camera.emit('tether-connection', { ...__camera.snapshot(), shootId: 'shoot-1', state: 'offline' }));
+    assert.equal(await page.locator('#tether-backfill-pull').isHidden(), true);
+    assert.equal(await recovery.isEnabled(), true, 'the card action stays available offline');
+    await cardScreenshot('hidden-card');
+    await recovery.click();
+    await untilCall(c => c[0] === 'card-recovery' && c[2] === 'plan', 'card picker cancelled');
+    await page.waitForFunction(() => !document.querySelector('#tether-card-recover').disabled);
+    assert.equal(await confirmation.isHidden(), true);
+    assert.equal(await cardNote.textContent(), '');
+
+    await page.evaluate(() => { __camera.cardPlan = { planId: 'card-plan', shots: 2, files: 4 }; });
+    await recovery.click();
+    await confirmation.waitFor({ state: 'visible' });
+    assert.equal(await cardNote.textContent(), '2 missed shots, 4 files');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'tether-card-import');
+    await cardScreenshot('confirm');
+    await page.locator('#tether-card-cancel').click();
+    await untilCall(c => c[0] === 'card-recovery' && c[2] === 'cancel' && c[3] === 'card-plan', 'cancel card import');
+    await confirmation.waitFor({ state: 'hidden' });
+    assert.ok(!(await calls()).some(c => c[0] === 'card-recovery' && c[2] === 'import'));
+    await recovery.click(); await page.locator('#tether-card-import').click();
+    await untilCall(c => c[0] === 'card-recovery' && c[2] === 'import' && c[3] === 'card-plan', 'import card plan');
+    await page.waitForFunction(() => document.querySelector('#tether-card-note').textContent === 'Imported 2 missed shots (4 files).');
+    await cardScreenshot('imported');
+    await page.evaluate(() => { __camera.cardPlan = { planId: null, shots: 0, files: 0 }; });
+    await recovery.click();
+    await page.waitForFunction(() => document.querySelector('#tether-card-note').textContent === 'No missed shots found.');
+    assert.equal(await confirmation.isHidden(), true);
+    await cardScreenshot('nothing-missed');
+    await page.evaluate(() => __camera.emit('tether-connection', { ...__camera.snapshot(), shootId: 'shoot-1' }));
     await backfill({ pass: 5, state: 'done', total: 0, shots: 0, already: 2 });
     assert.equal(await page.locator('#tether-backfill-note').textContent(), 'Nothing missed: every shot on the card is already here.');
-    check('missed shots: pull, progress banner, pause/resume/cancel, stale passes ignored, nothing missed, empty and hidden-card notes, auto-pull toggle');
+    check('missed shots: pull, progress banner, pause/resume/cancel, stale passes ignored, auto-pull toggle, hidden-card help and offline recovery confirmation, cancel, import and empty results');
 
     await clearCalls();
     const beforeJumpEpoch = await page.evaluate(() => tether.camera.epoch);

@@ -282,7 +282,7 @@ fn refused(code: u16) -> bool {
 }
 
 /// Sony's capture-queue and Live View handles are not card objects.
-fn is_pseudo_handle(object: u32) -> bool {
+pub(super) fn is_pseudo_handle(object: u32) -> bool {
     object >> 16 == 0xFFFF
 }
 
@@ -1576,7 +1576,7 @@ impl<T: PtpTransport> SonySession<T> {
             .try_map(|data| ptp::Cursor::new(&data).u32_array())
     }
 
-    /// Every object on one storage at all folder levels.
+    /// Every object at all folder levels. The wildcard lists all storages.
     pub fn object_handles(&mut self, storage_id: u32) -> Result<Stored<Vec<u32>>> {
         self.read_optional(op::GET_OBJECT_HANDLES, &[storage_id, 0, 0], 4 << 20)?
             .try_map(|data| ptp::Cursor::new(&data).u32_array())
@@ -2829,6 +2829,19 @@ mod tests {
             &[],
             handle_list(&[0xFFFF_C001, 0x0002_0000]),
         );
+        refuse(
+            t,
+            op::GET_OBJECT_HANDLES,
+            &[u32::MAX, 0, 0],
+            resp::INVALID_STORAGE_ID,
+        );
+        expect_in(t, op::GET_STORAGE_IDS, &[], handle_list(&[]));
+        expect_in(
+            t,
+            op::GET_OBJECT_HANDLES,
+            &[u32::MAX, 0, 0],
+            handle_list(&[0, handle::CAPTURE]),
+        );
         expect_in(t, op::GET_STORAGE_IDS, &[], handle_list(&[0x0001_0001]));
         refuse(
             t,
@@ -2836,14 +2849,18 @@ mod tests {
             &[0x0001_0001, 0, 0],
             resp::STORE_NOT_AVAILABLE,
         );
-        for expected in ["PC Remote", "PC Remote", "No readable memory card"] {
+        let not_listed = card::ScanStep::Unavailable("This connection does not show the camera’s memory card. Sony cameras in PC Remote mode often keep the card hidden; nothing was changed.");
+        for _ in 0..3 {
             let mut scan = card::CardScan::new(None);
-            match scan_to_end(&mut s, &mut scan) {
-                card::ScanStep::Unavailable(m) => assert!(m.contains(expected), "{m}"),
-                other => panic!("no card is listed: {other:?}"),
-            }
+            assert_eq!(scan_to_end(&mut s, &mut scan), not_listed);
             assert_eq!(s.state(), ConnectionState::Ready);
         }
+        let mut scan = card::CardScan::new(None);
+        match scan_to_end(&mut s, &mut scan) {
+            card::ScanStep::Unavailable(m) => assert!(m.contains("No readable memory card"), "{m}"),
+            other => panic!("no card is listed: {other:?}"),
+        }
+        assert_eq!(s.state(), ConnectionState::Ready);
         assert_read_only(&s);
         s.transport().finish();
 
@@ -2860,6 +2877,42 @@ mod tests {
             Err(SessionError::Removed { .. })
         ));
         assert_eq!(s.state(), ConnectionState::Removed);
+    }
+
+    #[test]
+    fn physical_storage_uses_all_handles_and_takes_storage_from_object_info() {
+        let mut s = m3_listing_storage();
+        let t = s.transport_mut();
+        expect_in(t, op::GET_STORAGE_IDS, &[], handle_list(&[0x0001_0000]));
+        expect_in(
+            t,
+            op::GET_OBJECT_HANDLES,
+            &[u32::MAX, 0, 0],
+            handle_list(&[4, handle::CAPTURE, 5]),
+        );
+        expect_in(
+            t,
+            op::GET_OBJECT_INFO,
+            &[5],
+            card_info(0xB101, "DSC00044.ARW", 9000, "20261125T143020"),
+        );
+        let mut jpeg =
+            ObjectInfo::parse(&card_info(0x3801, "DSC00044.JPG", 3000, "20261125T143020")).unwrap();
+        jpeg.storage_id = 0x0002_0001;
+        expect_in(t, op::GET_OBJECT_INFO, &[4], jpeg.encode());
+
+        let mut scan = card::CardScan::new(None);
+        assert_eq!(scan_to_end(&mut s, &mut scan), card::ScanStep::Done);
+        assert_eq!(scan.listed, 2);
+        assert_eq!(
+            scan.found
+                .iter()
+                .map(|o| (o.handle, o.storage_id))
+                .collect::<Vec<_>>(),
+            [(5, 0x0001_0001), (4, 0x0002_0001)]
+        );
+        assert_read_only(&s);
+        s.transport().finish();
     }
 
     #[test]

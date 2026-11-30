@@ -402,6 +402,8 @@ Proposed states are Discovered → Opening → Negotiating → Ready. Ready owns
 
 The proposed 50–500 ms read backoff, 1 s AF budget, and 100–500 ms poll intervals are scheduler choices. Base the RAW deadline on measured speed and expected bytes plus margin. A blocked or uncancellable ICC request may require teardown or a replug before reconnect. Bound automatic reconnect attempts, surface persistent failure and keep browsing for device addition. An unplug may lose a PC-only image before a local copy exists. For a camera with a usable card, PC+Camera/Dest.+Camera supplies an independent recovery copy. [PTP result constants][codes] · [Sony transfer/status rules][S3] · [Apple device lifecycle][device]
 
+**Stored objects.** A published α7 III PC Remote trace returns only the physical store ID 0x00010000. If no logical volume is listed, try GetObjectHandles (0x1007) with storage 0xFFFFFFFF, format 0 and association 0. Skip Sony’s virtual handles and use the StorageID in each stored object’s GetObjectInfo dataset. The Sony PC Remote reference documents the transient capture-buffer handle. Whether the α7 III returns card objects through this wildcard request still requires a physical camera check. If USB does not expose them, choose **Recover from card…** with the same card mounted through Mass Storage or a reader. [α7 III USB trace][m3storage] · [Sony PTP 2 reference][S2]
+
 ### Verification before shipping a native adapter
 
 | Environment | Evidence to collect and pass condition |
@@ -487,3 +489,5 @@ The legacy profile is specified in **Sony Camera Control PTP 2 Reference, April 
 [m3app]: https://github.com/adub08/SonyCamera2MQTT/blob/6088fb1e173c59424d63c4e42ff0d7b0e4feff95/app/sony_ptp.py
 [lvissue]: https://github.com/gphoto/gphoto2/issues/389
 [lvmodels]: https://github.com/dognotdog/ptpwebcam/blob/ae70834f35ff9fb2bf3e63b905c670d514f94338/CAMERAS.md
+
+[m3storage]: https://github.com/gphoto/libgphoto2/issues/914#issuecomment-1603623223

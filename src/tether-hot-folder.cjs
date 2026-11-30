@@ -17,27 +17,20 @@ const stat = file => fs.lstat(file, precise).catch(error => {
 const photoName = name => !name.startsWith('.') && !/[\\/:\x00-\x1f\x7f\uFFFD]/.test(name) &&
   (RAW.has(path.extname(name).toLowerCase()) || JPEG.has(path.extname(name).toLowerCase()));
 
-class HotFolder {
-  constructor(shootId, root, info, stage, captureLocation, settled, exif) {
-    Object.assign(this, { shootId, root, info, stage, captureLocation, settled, exif });
-    this.observed = new Map();
-    this.lastScan = -Infinity;
-    this.message = '';
-    this.cancelled = false;
+class CaptureSource {
+  constructor(shoot, root, info, stageDir, exif) {
+    Object.assign(this, { shootId: shoot.shootId, root, info, stage: path.join(shoot.canonicalRoot, stageDir),
+      captureLocation: shoot.canonicalRoot, exif, cancelled: false });
   }
 
-  static async open(shoot, picked, stageDir, members, exif) {
+  static async open(shoot, picked, stageDir, exif) {
     if (typeof picked !== 'string' || !path.isAbsolute(picked)) throw coded('DEST_CHANGED', 'Choose an incoming folder.');
     const root = await fs.realpath(picked).catch(() => null), info = root && await stat(root);
     if (!info?.isDirectory()) throw coded('DEST_CHANGED', 'The incoming folder is unavailable.');
-    const stage = path.join(shoot.canonicalRoot, stageDir);
-    const watch = new HotFolder(shoot.shootId, root, info, stage, shoot.canonicalRoot,
-      new Set(members.map(m => m.hotFolderVersion).filter(Boolean)), exif);
-    await watch.assertSeparate(shoot.canonicalRoot, 'capture location');
-    if (shoot.backup) await watch.assertSeparate(shoot.backup.root, 'backup location');
-    await fs.readdir(root);
-    await watch.cleanInterruptedStages(shoot.folderId, members);
-    return watch;
+    const source = new this(shoot, root, info, stageDir, exif);
+    await source.assertSeparate(shoot.canonicalRoot, 'capture location');
+    if (shoot.backup) await source.assertSeparate(shoot.backup.root, 'backup location');
+    return source;
   }
 
   async assertSeparate(destination, label) {
@@ -49,38 +42,11 @@ class HotFolder {
     }
   }
 
-  async checkSource() {
+  async checkSource(message = 'The incoming folder is unavailable or has changed. Reconnect it, or stop watching and choose it again.') {
     const info = await stat(this.root);
     if (!info?.isDirectory() || identity(info) !== identity(this.info) || await fs.realpath(this.root).catch(() => null) !== this.root) {
-      throw coded('DEST_CHANGED', 'The incoming folder is unavailable or has changed. Reconnect it, or stop watching and choose it again.');
+      throw coded('DEST_CHANGED', message);
     }
-  }
-
-  async scan(now) {
-    const entries = await fs.readdir(this.root, { withFileTypes: true });
-    const next = new Map();
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || !photoName(entry.name)) continue;
-      const file = path.join(this.root, entry.name), info = await stat(file);
-      if (!info?.isFile() || !info.size || info.size > BigInt(Number.MAX_SAFE_INTEGER)) continue;
-      const version = hash(`${identity(this.info)}\0${stamp(info)}`);
-      if (this.settled.has(version)) continue;
-      const previous = this.observed.get(entry.name);
-      next.set(entry.name, previous?.version === version ? previous :
-        { file, name: entry.name, info, version, firstSeen: now, retryAt: now + QUIET_MS });
-    }
-    this.observed = next;
-    this.lastScan = now;
-  }
-
-  async next(now, captureId, margin) {
-    await this.checkSource();
-    if (now - this.lastScan >= SCAN_MS) await this.scan(now);
-    const candidate = [...this.observed.values()].filter(f => f.retryAt <= now).sort((a, b) => a.firstSeen - b.firstSeen)[0];
-    if (!candidate) return null;
-    candidate.retryAt = now + RETRY_MS;
-    const receipt = await this.stageFile(candidate, captureId, margin);
-    return receipt && { ...candidate, ...receipt };
   }
 
   async checkStage(captureId) {
@@ -91,6 +57,8 @@ class HotFolder {
     }
     return stage;
   }
+
+  newStageMember() { return `hot-${this.shootId}-${process.pid}-${randomUUID()}`; }
 
   async cleanInterruptedStages(captureId, members) {
     await this.checkStage(captureId);
@@ -107,14 +75,15 @@ class HotFolder {
     }
   }
 
-  async stageFile(candidate, captureId, margin) {
+  async stageFile(candidate, captureId, margin, memberId) {
     const { file, info } = candidate, version = stamp(info);
+    if (await fs.realpath(file).catch(() => null) !== file) return null;
     const current = await stat(file);
     if (!current?.isFile() || stamp(current) !== version) return null;
     const stage = await this.checkStage(captureId);
     const disk = await fs.statfs(this.stage).catch(() => null);
-    if (disk && disk.bavail * disk.bsize < Number(info.size) + margin) throw coded('NO_SPACE', 'Free space on the capture disk to continue importing from the Hot Folder.');
-    const memberId = `hot-${this.shootId}-${process.pid}-${randomUUID()}`, staged = path.join(this.stage, memberId + '.part');
+    if (disk && disk.bavail * disk.bsize < Number(info.size) + margin) throw coded('NO_SPACE', 'Free space on the capture disk to continue importing.');
+    const staged = path.join(this.stage, memberId + '.part');
     let input, output, owned, complete = false;
     try {
       input = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
@@ -151,7 +120,7 @@ class HotFolder {
       return { memberId, staged, owned, bytes, sha256: checksum.digest('hex') };
     } catch (error) {
       if (['ENOENT', 'ELOOP'].includes(error.code)) return null;
-      if (error.code === 'ENOSPC') throw coded('NO_SPACE', 'Free space on the capture disk to continue importing from the Hot Folder.');
+      if (error.code === 'ENOSPC') throw coded('NO_SPACE', 'Free space on the capture disk to continue importing.');
       throw error;
     } finally {
       await Promise.allSettled([input?.close(), output?.close()]);
@@ -163,6 +132,58 @@ class HotFolder {
     const current = await stat(staged).catch(() => null);
     if (current?.isFile() && identity(current) === identity(owned) &&
         await fs.realpath(this.stage).catch(() => null) === this.stage) await fs.unlink(staged).catch(() => {});
+  }
+
+  cancel() { this.cancelled = true; }
+
+  async metadata(file) {
+    const tags = await this.exif?.readRaw(file, { readArgs: ['-fast', '-Model', '-DateTimeOriginal', '-ExposureTime', '-FNumber#', '-ISO#', '-FocalLength#'] }).catch(() => null);
+    if (!tags) return {};
+    const text = (value, limit) => typeof value === 'string' ? value.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, limit) || undefined : undefined;
+    const number = value => Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : undefined;
+    return { model: text(tags.Model, 128), captureTime: /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}/.exec(tags.DateTimeOriginal)?.[0],
+      shutter: text(tags.ExposureTime, 32) ?? number(tags.ExposureTime), aperture: number(tags.FNumber), iso: number(tags.ISO), focalLength: number(tags.FocalLength) };
+  }
+}
+
+class HotFolder extends CaptureSource {
+  static async open(shoot, picked, stageDir, members, exif) {
+    const watch = await super.open(shoot, picked, stageDir, exif);
+    watch.settled = new Set(members.map(m => m.hotFolderVersion).filter(Boolean));
+    watch.observed = new Map();
+    watch.lastScan = -Infinity;
+    watch.message = '';
+    await fs.readdir(watch.root);
+    await watch.cleanInterruptedStages(shoot.folderId, members);
+    return watch;
+  }
+
+  async scan(now) {
+    const entries = await fs.readdir(this.root, { withFileTypes: true });
+    const next = new Map();
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isFile() || !photoName(entry.name)) continue;
+      const file = path.join(this.root, entry.name), info = await stat(file);
+      if (!info?.isFile() || !info.size || info.size > BigInt(Number.MAX_SAFE_INTEGER)) continue;
+      const version = hash(`${identity(this.info)}\0${stamp(info)}`);
+      if (this.settled.has(version)) continue;
+      const previous = this.observed.get(entry.name);
+      next.set(entry.name, previous?.version === version ? previous :
+        { file, name: entry.name, info, version, firstSeen: now, retryAt: now + QUIET_MS });
+    }
+    this.observed = next;
+    this.lastScan = now;
+  }
+
+  async next(now, captureId, margin) {
+    await this.checkSource();
+    if (now - this.lastScan >= SCAN_MS) await this.scan(now);
+    const candidate = [...this.observed.values()].filter(f => f.retryAt <= now).sort((a, b) => a.firstSeen - b.firstSeen)[0];
+    if (!candidate) return null;
+    candidate.retryAt = now + RETRY_MS;
+    const memberId = this.newStageMember();
+    const receipt = await this.stageFile(candidate, captureId, margin, memberId);
+    return receipt && { ...candidate, ...receipt };
   }
 
   objectKey(file) {
@@ -178,18 +199,46 @@ class HotFolder {
     this.observed.delete(file.name);
   }
 
-  cancel() { this.cancelled = true; }
-
   snapshot() { return { path: this.root, message: this.message }; }
+}
 
-  async metadata(file) {
-    const tags = await this.exif?.readRaw(file, { readArgs: ['-fast', '-Model', '-DateTimeOriginal', '-ExposureTime', '-FNumber#', '-ISO#', '-FocalLength#'] }).catch(() => null);
-    if (!tags) return {};
-    const text = (value, limit) => typeof value === 'string' ? value.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, limit) || undefined : undefined;
-    const number = value => Number(value) > 0 && Number.isFinite(Number(value)) ? Number(value) : undefined;
-    return { model: text(tags.Model, 128), captureTime: /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}/.exec(tags.DateTimeOriginal)?.[0],
-      shutter: text(tags.ExposureTime, 32) ?? number(tags.ExposureTime), aperture: number(tags.FNumber), iso: number(tags.ISO), focalLength: number(tags.FocalLength) };
+class MountedCard extends CaptureSource {
+  checkSource() {
+    return super.checkSource('The card folder is unavailable or has changed. Reconnect the card and choose the folder again.');
+  }
+
+  async keepInterruptedStage(memberId, captureId) {
+    const file = path.join(this.stage, memberId + '.part');
+    await this.checkStage(captureId);
+    const original = await stat(file);
+    if (!original) return;
+    if (!original.isFile()) throw coded('DEST_CHANGED', 'The capture stage is not a regular file.');
+    const kept = file + '.' + randomUUID() + '.kept';
+    await fs.link(file, kept);
+    await this.checkStage(captureId);
+    const current = await stat(file), saved = await stat(kept);
+    if (current?.isFile() && saved?.isFile() && stamp(current) === stamp(saved) &&
+        identity(saved) === identity(original)) await fs.unlink(file);
+  }
+
+  async *photos(hostRoles, folder = this.root) {
+    if (await fs.realpath(folder).catch(() => null) !== folder) return;
+    const entries = await fs.readdir(folder, { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (this.cancelled) return;
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory() && !entry.name.startsWith('.')) yield* this.photos(hostRoles, file);
+      else if (entry.isFile() && photoName(entry.name) && /\.(arw|jpe?g)$/i.test(entry.name) &&
+          await fs.realpath(file).catch(() => null) === file) {
+        const role = /\.arw$/i.test(entry.name) ? 'raw' : 'jpeg';
+        if (hostRoles.length && !hostRoles.includes(role)) continue;
+        const info = await stat(file);
+        if (!info?.isFile() || !info.size || info.size > BigInt(Number.MAX_SAFE_INTEGER)) continue;
+        const metadata = await this.metadata(file);
+        yield { file, name: entry.name, info, role, metadata };
+      }
+    }
   }
 }
 
-module.exports = { HotFolder };
+module.exports = { HotFolder, MountedCard };

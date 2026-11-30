@@ -4,6 +4,10 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 ## [Unreleased]
 
+### Tether
+
+- **Recover from card…** in Tether previews and imports missed Sony ARW and JPEG captures from a mounted card while the shoot stays open. Tether also tries listing all USB storages when the camera reports no logical card volume.
+
 ### Export finished images
 
 - Turn on **Export multiple presets** to create several versions of the same photos in one run. Each preset writes to its own subfolder, and the summary shows what each preset exported, skipped or failed to write.

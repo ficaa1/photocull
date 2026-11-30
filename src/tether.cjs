@@ -6,7 +6,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { hashFile } = require('./backup.cjs');
 const { backupState, identifies, hasAncestor, markRoot, checkRoot, backupDirectory, backupStem, reservedStems, availableStem, cleanPartial, sweepPartial, mirrorFile, publishedReceipts } = require('./tether-backup.cjs');
-const { HotFolder } = require('./tether-hot-folder.cjs');
+const { HotFolder, MountedCard } = require('./tether-hot-folder.cjs');
 const { atomicWrite, normalizeCaptureMetadata, sidecarPaths } = require('./xmp.cjs');
 const { checkSettings } = require('./develop.cjs');
 const { TETHER, normalizeTether } = require('./preferences.cjs');
@@ -187,8 +187,9 @@ class TetherService {
   async close() {
     this.closing = true;
     this.hotFolder?.cancel();
+    this.mountedCard?.source?.cancel();
     this.stopBackupMonitor();
-    await Promise.allSettled([...this.queues.values(), this.counterWrites, this.backupWork, this.hotFolder?.running]);
+    await Promise.allSettled([...this.queues.values(), this.counterWrites, this.backupWork, this.hotFolder?.running, this.mountedCard?.running]);
   }
 
   ledgerFile(shootId) { return path.join(this.dir, 'shoots', shootId + '.json'); }
@@ -1404,6 +1405,7 @@ class TetherService {
         if (this.activeShoot === shootId) {
           this.activeShoot = null; this.stopBackupMonitor();
           this.hotFolder?.cancel(); this.hotFolder = null;
+          this.mountedCard?.source?.cancel(); this.mountedCard = null;
         }
         this.primaries.delete(shootId);
       } else fail('UNSUPPORTED', 'Unknown journal operation.', { field: 'op' });
@@ -1412,9 +1414,7 @@ class TetherService {
     });
   }
 
-  // Missed shots on the camera card. Nothing here touches the card: Rust lists and reads it, and
-  // every file it pulls goes through the ordinary member journal, reservation and publication.
-  // Clock offsets, matches and the synced mark all belong to one camera body.
+  // Rust lists and reads the card over PTP. The clock offsets, matches and synced mark belong to one camera body.
   backfill(shootId, op, detail = {}) {
     if (op === 'window') return this.cardWindow(this.ledger(shootId), cameraSnapshot(only(detail, ['camera'], 'card window').camera ?? {}));
     if (op === 'plan') return this.cardPlan(this.ledger(shootId), detail);
@@ -1430,6 +1430,89 @@ class TetherService {
       return { syncedThrough: mark.synced[bodyKey] };
     });
     fail('UNSUPPORTED', 'Unknown backfill operation.', { field: 'op' });
+  }
+
+  async mountedCardControl(shootId, op, detail) {
+    const active = () => {
+      const ledger = this.ledger(shootId);
+      if (this.closing || ledger.shoot.closedAt || this.activeShoot !== shootId) fail('STALE_SESSION', 'This tethered shoot is no longer active.');
+      return ledger;
+    };
+    if (op === 'plan') {
+      const { shoot, exposures } = active();
+      const { picked, camera, testShots, testReleases } = detail;
+      const bodyKey = cardBody(cameraSnapshot(camera));
+      const hostRoles = detail.hostRoles?.length ? detail.hostRoles : Object.values(exposures)
+        .findLast(e => e.stableCameraKey === bodyKey && e.providerShotKey?.startsWith('sony:'))?.expectedHostRoles ?? [];
+      if (this.mountedCard?.running) fail('CAMERA_BUSY', 'Card recovery is already running.');
+      const plan = { shootId, planId: randomUUID(), files: new Map(), groups: [], next: 0 };
+      this.mountedCard = plan;
+      const scan = async () => {
+        const source = await MountedCard.open(shoot, picked, STAGE, this.exif);
+        if (this.mountedCard !== plan) fail('STALE_SESSION', 'Card recovery is no longer active.');
+        plan.source = source;
+        await source.assertSeparate(this.dir, 'PhotoCull data folder');
+        const { since } = this.cardWindow(active(), camera, false);
+        let undated = 0;
+        for await (const file of source.photos(hostRoles)) {
+          const { captureTime } = file.metadata;
+          if (wallSeconds(captureTime) === null) { undated++; continue; }
+          if (since && captureTime < since) continue;
+          const handle = plan.files.size + 1;
+          plan.files.set(handle, { ...file, object: { handle, storageId: 0, name: file.name, role: file.role, bytes: Number(file.info.size), captureTime } });
+        }
+        await source.checkSource();
+        if (this.mountedCard !== plan) fail('STALE_SESSION', 'Card recovery is no longer active.');
+        const ledger = active(), exclude = [...(detail.exclude ?? []), ...this.mountedCardPending(ledger)];
+        const listing = { camera, hostRoles, testShots, testReleases, exclude, objects: [...plan.files.values()].map(f => f.object) };
+        const { groups, held, deferred } = this.cardPlan(ledger, listing, true);
+        plan.groups = groups;
+        plan.camera = camera;
+        plan.bodyKey = bodyKey;
+        const files = groups.reduce((total, g) => total + g.objects.length, 0);
+        if (!files) this.mountedCard = null;
+        return { planId: files ? plan.planId : null, shots: groups.length, files, undated, held, deferred };
+      };
+      plan.running = scan();
+      try { return await plan.running; }
+      catch (error) {
+        if (this.mountedCard === plan) this.mountedCard = null;
+        throw error;
+      } finally { plan.running = null; }
+    }
+    active();
+    const plan = this.mountedCard;
+    if (!plan || plan.shootId !== shootId || plan.planId !== detail.planId) {
+      if (op === 'cancel') return null;
+      fail('STALE_REV', 'Choose the card folder again to refresh the recovery list.');
+    }
+    if (op === 'cancel') {
+      plan.source?.cancel();
+      this.mountedCard = null;
+      return null;
+    }
+    if (op !== 'next') fail('UNSUPPORTED', 'Unknown card recovery operation.');
+    if (plan.running) fail('CAMERA_BUSY', 'Card recovery is already running.');
+    if (cardBody(cameraSnapshot(detail.camera)) !== plan.bodyKey) fail('STALE_REV', 'The camera changed. Choose the card folder again.');
+    const group = plan.groups[plan.next];
+    if (!group) return null;
+    const listing = { camera: plan.camera, epoch: detail.epoch, objects: group.objects, exclude: detail.exclude,
+      testShots: detail.testShots, testReleases: detail.testReleases };
+    const { held, tested } = this.cardPlan(active(), listing, true);
+    if (held || tested) {
+      plan.next++;
+      return { members: [], deferred: [], held: held + tested };
+    }
+    plan.running = this.cardPrepare(shootId, listing, plan);
+    try {
+      const prepared = await plan.running;
+      plan.next++;
+      return prepared;
+    } finally { plan.running = null; }
+  }
+
+  mountedCardPending(ledger) {
+    return Object.values(ledger.members).filter(m => ['announced', 'receiving'].includes(m.status)).map(m => m.memberId);
   }
 
   // Median camera-minus-computer clock offset this body's tethered shots showed, or null.
@@ -1451,12 +1534,12 @@ class TetherService {
 
   // The earliest camera time a missed shot can have: this session's start moved onto the camera's
   // clock, or the newest time a full pass already settled for this body.
-  cardWindow(ledger, camera) {
+  cardWindow(ledger, camera, useSynced = true) {
     const mark = ledger.shoot.backfill, start = wallSeconds(mark?.startedAt);
     if (start === null) return { since: null };
     const bodyKey = cardBody(camera), offset = this.cardOffset(ledger, bodyKey);
     let since = start + (offset === null ? -CARD_SLACK_UNKNOWN : offset - CARD_SLACK);
-    const synced = wallSeconds(this.cardSyncedLimit(ledger, bodyKey, mark.synced?.[bodyKey]));
+    const synced = useSynced ? wallSeconds(this.cardSyncedLimit(ledger, bodyKey, mark.synced?.[bodyKey])) : null;
     if (synced !== null) since = Math.max(since, synced - CARD_SLACK);
     return { since: secondsWall(Math.floor(since)) };
   }
@@ -1536,7 +1619,7 @@ class TetherService {
 
   // Which card exposures to pull, each with all of its photo files so a pair stays one exposure.
   // `unsettled` capture times must stay inside the next pass's window.
-  cardPlan(ledger, detail) {
+  cardPlan(ledger, detail, missingOnly = false) {
     const { bodyKey, hostRoles, objects, exclude, testShots, testReleases } = this.cardListing(detail);
     const index = this.cardIndex(ledger, bodyKey), offset = this.cardOffset(ledger, bodyKey);
     const releases = testReleases.map(at => wallSeconds(wallClock(new Date(at))));
@@ -1555,7 +1638,11 @@ class TetherService {
         time >= at + offset - TEST_EARLY && time <= at + offset + TEST_LATE);
       if ((ambiguous || target.deferred.length) && !target.skippedRaw) unsettled.push(group.captureTime);
       if (ambiguous) held++;
-      else if (target.todo.length) groups.push({ captureTime: group.captureTime, objects: target.objects.map(({ objectKey, ...x }) => x) });
+      else if (target.todo.length) {
+        const files = missingOnly ? target.todo.map(({ object }) => object) : target.objects;
+        groups.push({ captureTime: group.captureTime, objects: files.map(({ objectKey, ...x }) => x) });
+        if (missingOnly) deferred += target.deferred.length;
+      }
       else deferred += target.deferred.length;
     }
     return { groups, present, tested, held, deferred, unsettled };
@@ -1574,32 +1661,68 @@ class TetherService {
   }
 
   // Re-checks one exposure right before its files are read, then creates or reopens its members.
-  async cardPrepare(shootId, detail) {
-    const listing = this.cardListing(detail), { bodyKey, exclude } = listing;
+  async cardPrepare(shootId, detail, mounted = null) {
+    const listing = this.cardListing(detail), { bodyKey } = listing;
     const [group, ...rest] = this.cardGroups(bodyKey, listing.objects);
     if (!group || rest.length) fail('UNSUPPORTED', 'A card exposure is one capture.', { field: 'objects' });
     const handles = objects => objects.map(o => ({ handle: o.handle, storageId: o.storageId }));
-    return this.tx(shootId, async (ledger, events) => {
-      const { exposure: existing, todo, wanted, deferred } = this.cardTarget(this.cardIndex(ledger, bodyKey), group, [], exclude);
-      const members = [];
-      if (!todo.length) return { exposureId: existing?.exposureId ?? null, members, deferred: handles(deferred) };
-      const exposureId = existing?.exposureId ?? (await this.acceptExposure(ledger, events, detail.epoch, null, { key: group.key }, wanted, { ...listing.camera, captureTime: group.captureTime })).exposureId;
-      const exposure = ledger.exposures[exposureId];
-      if (!exposure.cardKey) exposure.cardKey = group.key;
-      if (exposure.providerShotKey === group.key) this.expectRoles(exposure, wanted);
-      for (const { object, memberId } of todo) {
-        let member = memberId && ledger.members[memberId];
-        if (member) this.reopenMember(member, object.bytes || null);
-        else {
-          member = captureMember(exposure.exposureId, randomUUID(), object.name, object.bytes || null, object.objectKey);
-          ledger.members[member.memberId] = member;
+    const staged = [];
+    try {
+      return await this.tx(shootId, async (ledger, events) => {
+        const exclude = mounted ? [...listing.exclude, ...this.mountedCardPending(ledger)] : listing.exclude;
+        const { exposure: existing, todo, wanted, deferred } = this.cardTarget(this.cardIndex(ledger, bodyKey), group, [], exclude);
+        const files = [];
+        let failed = 0;
+        if (mounted) {
+          const { shoot } = ledger, { source } = mounted;
+          if (shoot.closedAt || source.cancelled) fail('STALE_SESSION', 'Card recovery is no longer active.');
+          await source.checkSource();
+          if (shoot.backup) await source.assertSeparate(shoot.backup.root, 'backup location');
+          if (mounted.next === 0) await source.cleanInterruptedStages(shoot.folderId, Object.values(ledger.members));
+          for (const entry of todo) {
+            const file = mounted.files.get(entry.object.handle);
+            const memberId = entry.memberId ?? source.newStageMember();
+            let receipt;
+            try {
+              if (entry.memberId) await source.keepInterruptedStage(memberId, shoot.folderId);
+              receipt = await source.stageFile(file, shoot.folderId, SAFETY, memberId);
+            } catch (error) {
+              if (!['EEXIST', 'NO_SPACE', 'EIO', 'ENODEV', 'EACCES', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) throw error;
+            }
+            if (!receipt) { failed++; continue; }
+            staged.push(receipt);
+            files.push({ ...entry, memberId, receipt, metadata: file.metadata });
+          }
+        } else files.push(...todo);
+        const members = [], result = { exposureId: existing?.exposureId ?? null, members, deferred: handles(deferred), ...(mounted ? { failed } : {}) };
+        if (!files.length) return result;
+        const shot = { ...files[0].metadata, ...listing.camera, captureTime: group.captureTime };
+        const exposureId = existing?.exposureId ?? (await this.acceptExposure(ledger, events, detail.epoch, null, { key: group.key }, wanted, shot)).exposureId;
+        const exposure = ledger.exposures[exposureId];
+        if (!exposure.cardKey) exposure.cardKey = group.key;
+        if (exposure.providerShotKey === group.key) this.expectRoles(exposure, wanted);
+        for (const { object, memberId, receipt } of files) {
+          let member = memberId && ledger.members[memberId];
+          if (member) this.reopenMember(member, object.bytes || null);
+          else {
+            member = captureMember(exposureId, memberId ?? randomUUID(), object.name, object.bytes || null, object.objectKey);
+            ledger.members[member.memberId] = member;
+          }
+          if (receipt) {
+            Object.assign(member, { status: 'staged', receivedBytes: receipt.bytes, sha256: receipt.sha256 });
+            exposure.shot ??= cameraSnapshot(shot);
+          }
+          members.push({ handle: object.handle, storageId: object.storageId, memberId: member.memberId, stageRelPath: member.stageRelPath, status: member.status, originalName: member.originalName, declaredBytes: member.declaredBytes,
+            ...(receipt ? { exposureId, bytes: receipt.bytes, sha256: receipt.sha256 } : {}) });
         }
-        members.push({ handle: object.handle, storageId: object.storageId, memberId: member.memberId, stageRelPath: member.stageRelPath, status: member.status, originalName: member.originalName, declaredBytes: member.declaredBytes });
-      }
-      const open = Object.values(ledger.members).filter(m => m.exposureId === exposure.exposureId);
-      if (['accepted', 'needsAttention'].includes(exposure.status) && members.length && !open.some(m => m.status === 'held')) exposure.status = 'transferring';
-      return { exposureId: exposure.exposureId, members, deferred: handles(deferred) };
-    });
+        const open = Object.values(ledger.members).filter(m => m.exposureId === exposureId);
+        if (['accepted', 'needsAttention'].includes(exposure.status) && !open.some(m => m.status === 'held')) exposure.status = 'transferring';
+        return { ...result, exposureId };
+      });
+    } catch (error) {
+      if (mounted) await Promise.all(staged.map(receipt => mounted.source.discard(receipt)));
+      throw error;
+    }
   }
 
   async sessionFrame(sessionId, itemId, kind, original, contentRev) {

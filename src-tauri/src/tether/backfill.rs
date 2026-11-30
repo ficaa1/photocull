@@ -240,6 +240,13 @@ fn unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+pub(super) fn host_roles<T: PtpTransport>(session: &SonySession<T>) -> Vec<&'static str> {
+    session
+        .expected_host_roles()
+        .map(|roles| roles.iter().map(|r| r.as_str()).collect())
+        .unwrap_or_default()
+}
+
 impl Actor {
     pub(super) fn backfill_command(&mut self, op: BackfillOp) -> TResult<Value> {
         match op {
@@ -281,6 +288,12 @@ impl Actor {
 
     /// Queues a pass; the card is first read on a later turn, when no live capture is waiting.
     pub(super) fn start_backfill(&mut self, auto: bool) -> TResult<Value> {
+        if self.inner.mounted_card_importing.load(Ordering::SeqCst) {
+            return Err(TetherError::new(
+                "CAMERA_BUSY",
+                "Wait for card recovery to finish.",
+            ));
+        }
         let binding = self.binding().ok_or_else(TetherError::stale_session)?;
         self.ready_session()?;
         self.backfill_due = None;
@@ -306,7 +319,7 @@ impl Actor {
             paused: false,
             cancelling: false,
             body: self.body_identity(),
-            host_roles: self.host_roles(),
+            host_roles: self.session.as_ref().map(host_roles).unwrap_or_default(),
             listed: 0,
             truncated: false,
             already: 0,
@@ -378,6 +391,9 @@ impl Actor {
 
     /// Runs one step of the pass. Ending, pausing and cancelling never wait for the card.
     pub(super) fn service_backfill(&mut self) {
+        if self.inner.mounted_card_importing.load(Ordering::SeqCst) {
+            return;
+        }
         if self.backfill.is_none() {
             let due = self.backfill_due.is_some_and(|at| Instant::now() >= at);
             if due && self.card_may_read() {
@@ -694,12 +710,45 @@ impl Actor {
         self.backfill = Some(job);
     }
 
-    fn host_roles(&self) -> Vec<&'static str> {
-        self.session
+    pub(super) fn mounted_card_context(&self) -> TResult<Value> {
+        if self.device.is_none() || self.device_shoot != self.shoot_id {
+            return Err(TetherError::new(
+                "UNSUPPORTED",
+                "Connect the camera in PC Remote mode once during this shoot before recovering from its card.",
+            ));
+        }
+        if self.backfill.is_some() {
+            return Err(TetherError::new(
+                "CAMERA_BUSY",
+                "Finish or cancel the camera card pull first.",
+            ));
+        }
+        let body = self.body_identity();
+        let roles = self
+            .session
             .as_ref()
-            .and_then(|s| s.expected_host_roles())
-            .map(|roles| roles.iter().map(|r| r.as_str()).collect())
-            .unwrap_or_default()
+            .map(host_roles)
+            .unwrap_or_else(|| self.last_host_roles.clone());
+        let test_shots: Vec<_> = self
+            .test_shots
+            .iter()
+            .filter(|(key, ..)| *key == body)
+            .map(|(_, time, stem)| json!({ "captureTime": time, "stem": stem }))
+            .collect();
+        let releases: Vec<_> = self
+            .test_releases
+            .iter()
+            .filter(|r| r.body == body)
+            .map(|r| r.at_ms)
+            .collect();
+        Ok(json!({
+            "camera": self.card_camera(),
+            "hostRoles": roles,
+            "testShots": test_shots,
+            "testReleases": releases,
+            "exclude": self.unready_members(),
+            "epoch": self.epoch,
+        }))
     }
 
     /// Members whose photo may still arrive by another way; their card copies wait.

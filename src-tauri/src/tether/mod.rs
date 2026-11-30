@@ -353,6 +353,7 @@ struct Inner {
     state: Mutex<(LinkState, Option<String>)>,
     publish_lock: tokio::sync::Mutex<()>,
     shoot_lock: tokio::sync::Mutex<()>,
+    mounted_card_importing: AtomicBool,
     composition_mode: AtomicBool,
     composition_seq: AtomicU64,
     composition_shot: Mutex<Option<CompositionShot>>,
@@ -672,6 +673,7 @@ enum Cmd {
     Connect(String, Option<ExpectedBody>, Reply<Value>),
     ClaimHotFolder(Stamp, HotFolderTask, Reply<()>),
     Snapshot(Reply<Value>),
+    MountedCardContext(Stamp, Reply<Value>),
     TransfersSettled(Reply<bool>),
     Pause(Stamp, bool, Reply<Value>),
     Refresh(Stamp, Reply<Value>),
@@ -772,6 +774,7 @@ impl TetherManager {
                 state: Mutex::new((LinkState::Offline, None)),
                 publish_lock: tokio::sync::Mutex::new(()),
                 shoot_lock: tokio::sync::Mutex::new(()),
+                mounted_card_importing: AtomicBool::new(false),
                 composition_mode: AtomicBool::new(false),
                 composition_seq: AtomicU64::new(0),
                 composition_shot: Mutex::new(None),
@@ -1706,6 +1709,7 @@ struct Actor {
     last_topology: u64,
     last_revs: BTreeMap<u16, u64>,
     last_props: Vec<CameraProperty>,
+    last_host_roles: Vec<&'static str>,
     last_d215: u16,
     /// Released software shutters waiting for their exposure, oldest first.
     pending: VecDeque<(String, Instant)>,
@@ -1768,6 +1772,7 @@ impl Actor {
             last_topology: 0,
             last_revs: BTreeMap::new(),
             last_props: Vec::new(),
+            last_host_roles: Vec::new(),
             last_d215: 0,
             pending: VecDeque::new(),
             drain_blocked_until: None,
@@ -1873,6 +1878,12 @@ impl Actor {
             }
             Cmd::Snapshot(reply) => {
                 let _ = reply.send(Ok(self.snapshot()));
+            }
+            Cmd::MountedCardContext(stamp, reply) => {
+                let _ = reply.send(
+                    self.check_stamp(&stamp)
+                        .and_then(|_| self.mounted_card_context()),
+                );
             }
             Cmd::TransfersSettled(reply) => {
                 self.store_late_objects();
@@ -2346,6 +2357,7 @@ impl Actor {
             .map(|d| (d.code, session.rev_of(d.code)))
             .collect();
         self.last_props = session.camera_properties();
+        self.last_host_roles = backfill::host_roles(&session);
         self.last_d215 = session.object_in_memory();
         crate::logs::write(&format!(
             "tether connected: {} ({}, sdi={}, saveDest={:?}, d215=0x{:04X})",
@@ -2469,6 +2481,7 @@ impl Actor {
         self.stop_live(None);
         if let Some(mut session) = self.session.take() {
             self.last_props = session.camera_properties();
+            self.last_host_roles = backfill::host_roles(&session);
             let _ = session.close();
         }
         self.half_press_since = None;
@@ -2511,6 +2524,7 @@ impl Actor {
         self.stop_live(Some(reason.to_string()));
         if let Some(mut session) = self.session.take() {
             self.last_props = session.camera_properties();
+            self.last_host_roles = backfill::host_roles(&session);
             let _ = session.close();
         }
         self.half_press_since = None;
@@ -4147,7 +4161,7 @@ async fn publish_member(
     receipt: StageReceipt,
     shot: Value,
     epoch: u64,
-) {
+) -> bool {
     let _guard = inner.publish_lock.lock().await;
     let result = publish(
         &inner,
@@ -4161,17 +4175,20 @@ async fn publish_member(
     .await;
     inner.outstanding.fetch_sub(1, Ordering::SeqCst);
     match result {
-        Ok(_) => emit_transfer(
-            &inner,
-            Some(&binding.shoot_id),
-            epoch,
-            Some(&plan.exposure_id),
-            Some(&plan.member_id),
-            "ingested",
-            0,
-            plan.declared,
-            None,
-        ),
+        Ok(_) => {
+            emit_transfer(
+                &inner,
+                Some(&binding.shoot_id),
+                epoch,
+                Some(&plan.exposure_id),
+                Some(&plan.member_id),
+                "ingested",
+                0,
+                plan.declared,
+                None,
+            );
+            true
+        }
         Err(e) => {
             crate::logs::write(&format!("tether publish {}: {}", e.code, e.message));
             if !e.journaled {
@@ -4195,6 +4212,7 @@ async fn publish_member(
                 plan.declared,
                 None,
             );
+            false
         }
     }
 }
@@ -5402,6 +5420,177 @@ pub async fn tether_hot_folder(
     ))
 }
 
+struct MountedCardImport<'a>(&'a AtomicBool);
+
+impl Drop for MountedCardImport<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+pub async fn tether_card_recovery(
+    window: WebviewWindow,
+    tether: State<'_, TetherManager>,
+    shoot_id: String,
+    op: String,
+    plan_id: Option<String>,
+) -> Result<Value, String> {
+    let tether = tether.inner().clone();
+    Ok(envelope(
+        async move {
+            let stamp = Stamp {
+                shoot_id: shoot_id.clone(),
+                epoch: None,
+            };
+            if op == "plan" {
+                tether.check(&shoot_id, None)?;
+                let Some(folder) = window
+                    .dialog()
+                    .file()
+                    .set_parent(&window)
+                    .set_title("Choose the card’s DCIM folder")
+                    .blocking_pick_folder()
+                    .and_then(|p| p.into_path().ok())
+                else {
+                    return Ok(Value::Null);
+                };
+                let picked = folder.into_os_string().into_string().map_err(|_| {
+                    TetherError::new("UNSUPPORTED", "Choose a card folder with a Unicode path.")
+                })?;
+                let mut context = {
+                    let _lock = tether.inner.shoot_lock.lock().await;
+                    tether
+                        .ask(|reply| Cmd::MountedCardContext(stamp, reply))
+                        .await?
+                };
+                context["picked"] = picked.into();
+                return node(
+                    &tether.inner.app,
+                    "tether-card-recovery",
+                    json!([shoot_id, "plan", context]),
+                )
+                .await;
+            }
+            let _lock = tether.inner.shoot_lock.lock().await;
+            let binding = tether.check(&shoot_id, None)?;
+            let app = &tether.inner.app;
+            let plan = json!({ "planId": plan_id });
+            if op == "cancel" {
+                return node(
+                    app,
+                    "tether-card-recovery",
+                    json!([shoot_id, "cancel", plan]),
+                )
+                .await;
+            }
+            if op != "import" {
+                return Err(TetherError::new(
+                    "UNSUPPORTED",
+                    "Unknown card recovery operation.",
+                ));
+            }
+            let importing = &tether.inner.mounted_card_importing;
+            importing.store(true, Ordering::SeqCst);
+            let _import = MountedCardImport(importing);
+            let result = async {
+                let mut context = tether
+                    .ask(|reply| Cmd::MountedCardContext(stamp, reply))
+                    .await?;
+                context["planId"] = plan["planId"].clone();
+                import_mounted_card(&tether.inner, &binding, context).await
+            }
+            .await;
+            let _ = node(
+                app,
+                "tether-card-recovery",
+                json!([shoot_id, "cancel", plan]),
+            )
+            .await;
+            result
+        }
+        .await,
+    ))
+}
+
+async fn import_mounted_card(
+    inner: &Arc<Inner>,
+    binding: &Binding,
+    context: Value,
+) -> TResult<Value> {
+    let mut shots = 0;
+    let mut files = 0;
+    let mut failed = 0;
+    let mut deferred = 0;
+    let mut held = 0;
+    let mut message = None;
+    loop {
+        let group = match node(
+            &inner.app,
+            "tether-card-recovery",
+            json!([binding.shoot_id, "next", context]),
+        )
+        .await
+        {
+            Ok(group) if group.is_null() => break,
+            Ok(group) => group,
+            Err(error) if files > 0 => {
+                message = Some(error.message);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        failed += group["failed"].as_u64().unwrap_or_default();
+        held += group["held"].as_u64().unwrap_or_default();
+        deferred += group["deferred"]
+            .as_array()
+            .map_or(0, |members| members.len());
+        let mut arrived = false;
+        for record in group["members"].as_array().into_iter().flatten() {
+            if publish_local_stage(inner, binding, record).await? {
+                files += 1;
+                arrived = true;
+            } else {
+                failed += 1;
+            }
+        }
+        if arrived {
+            shots += 1;
+        }
+    }
+    Ok(
+        json!({ "shots": shots, "files": files, "failed": failed, "deferred": deferred, "held": held, "message": message }),
+    )
+}
+
+async fn publish_local_stage(
+    inner: &Arc<Inner>,
+    binding: &Binding,
+    record: &Value,
+) -> TResult<bool> {
+    let plan = MemberPlan {
+        exposure_id: str_field(record, "exposureId")?,
+        member_id: str_field(record, "memberId")?,
+        stage_rel: str_field(record, "stageRelPath")?,
+        status: "staged".into(),
+        name: str_field(record, "originalName")?,
+        declared: record["bytes"].as_u64(),
+    };
+    let receipt = journaled_receipt(record)
+        .ok_or_else(|| TetherError::new("INCOMPLETE", "The staged file has no valid receipt."))?;
+    let epoch = inner.epoch.load(Ordering::SeqCst);
+    inner.outstanding.fetch_add(1, Ordering::SeqCst);
+    Ok(publish_member(
+        inner.clone(),
+        binding.clone(),
+        plan,
+        receipt,
+        Value::Null,
+        epoch,
+    )
+    .await)
+}
+
 async fn run_hot_folder(inner: Arc<Inner>, binding: Binding, mut stop: oneshot::Receiver<()>) {
     while matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         match node(
@@ -5413,28 +5602,7 @@ async fn run_hot_folder(inner: Arc<Inner>, binding: Binding, mut stop: oneshot::
         {
             Ok(record) if record.is_null() => {}
             Ok(record) => {
-                let plan = (|| -> TResult<MemberPlan> {
-                    Ok(MemberPlan {
-                        exposure_id: str_field(&record, "exposureId")?,
-                        member_id: str_field(&record, "memberId")?,
-                        stage_rel: str_field(&record, "stageRelPath")?,
-                        status: "staged".into(),
-                        name: str_field(&record, "originalName")?,
-                        declared: record["bytes"].as_u64(),
-                    })
-                })();
-                if let (Ok(plan), Some(receipt)) = (plan, journaled_receipt(&record)) {
-                    let epoch = inner.epoch.load(Ordering::SeqCst);
-                    inner.outstanding.fetch_add(1, Ordering::SeqCst);
-                    publish_member(
-                        inner.clone(),
-                        binding.clone(),
-                        plan,
-                        receipt,
-                        Value::Null,
-                        epoch,
-                    )
-                    .await;
+                if publish_local_stage(&inner, &binding, &record).await.is_ok() {
                     continue;
                 }
                 crate::logs::write("The Hot Folder returned an invalid stage receipt.");
