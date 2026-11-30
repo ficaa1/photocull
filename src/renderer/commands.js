@@ -142,7 +142,7 @@
     let custom;
     try{custom=Object.fromEntries(Object.entries(value).map(([id,keys])=>[id,[...new Set(keys.map(normalize))]]));}catch{return validateCustom(value);}
     for(const id of Object.keys(custom))if(table.some(c=>c.id===id))
-      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.hold || clash.id.startsWith('tether-') || ['slideshow','develop-crop'].includes(clash.id))&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
+      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.hold || clash.id.startsWith('tether-') || ['slideshow','develop-crop','export-proof'].includes(clash.id))&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
     return validateCustom(custom);
   }
   function fuzzy(query,text) {

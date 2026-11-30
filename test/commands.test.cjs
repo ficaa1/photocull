@@ -95,6 +95,7 @@ test('Speed Edit bindings select one control in photo workspaces and preserve ex
   }
   const saved = C.migrateCustom({'view-compare':['Q']});
   assert.deepEqual(saved,{'view-compare':['Q'],'speed-edit-exposure':[]});
+  assert.deepEqual(C.migrateCustom({'view-grid':['Mod+Shift+F']}),{'view-grid':['Mod+Shift+F'],'export-proof':[]});
   const custom = C.validateCustom({'speed-edit-exposure':['Shift+Q']});
   const f = fixture('review',custom);
   assert.equal(f.press('q'),null);
