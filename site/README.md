@@ -17,4 +17,8 @@ CHROMIUM_PATH=/path/to/chrome node site/capture.cjs SAMPLE_FOLDER /tmp/photocull
 node site/encode.cjs /tmp/photocull-shots
 ```
 
-`capture.cjs` copies the samples to a temporary card named "Sample shoot", starts the Node backend in browser mode and drives the real renderer in headless Chromium at 1440 × 900 and 2× density, as the UI smokes do. Browser mode has no Rust engine, so the script supplies two desktop calls itself: sharpness scores, computed as luminance Laplacian variance on the previews, and the Develop preview, a tone curve over the camera preview with a histogram of the result. Develop's render timings are hidden in the screenshots for that reason. Everything else on screen is the app's own output, including the verified card backup.
+`capture.cjs` copies the samples to a temporary card named "Sample shoot", starts the Node backend in browser mode and drives the real renderer in headless Chromium at 1440 × 900 and 2× density, as the UI smokes do. The phone crop uses the center column of the Review window.
+
+In browser mode the script computes sharpness scores as luminance Laplacian variance on the previews and makes the Develop preview with a tone curve and histogram. Develop's render timings are hidden in the screenshots because they come from that preview. The card backup is verified by the backend.
+
+For the Tether shots, the script simulates a Sony α7C II connected over USB. The backend indexes sample photos under their capture names in a temporary shoot folder. The renderer receives them as captures and reuses one of the samples for the Live View feed.
