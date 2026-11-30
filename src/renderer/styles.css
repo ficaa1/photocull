@@ -644,6 +644,8 @@ dialog details > summary:hover { color: var(--text); }
 .develop-active .inspector { display: none !important; }
 .develop-stage { position: relative; flex: 1; min-width: 0; min-height: 0; background: var(--canvas); border-radius: var(--r1); display: flex; align-items: center; justify-content: center; padding: 40px var(--s3) 48px; }
 .develop-frame { position: relative; display: flex; max-width: 100%; max-height: 100%; }
+.speed-edit-hud { position: absolute; inset-block-start: 10px; left: 50%; transform: translateX(-50%); z-index: 5; width: max-content; max-width: calc(100% - 16px); padding: 5px 12px; border-radius: 999px; background: var(--overlay); color: var(--text); font-size: var(--fs-s); font-variant-numeric: tabular-nums; pointer-events: none; }
+.speed-edit-held, .image-viewport.speed-edit-held { cursor: ew-resize; }
 #develop-image { display: block; max-width: 100%; max-height: calc(100vh - 200px); object-fit: contain; }
 #develop-clipping { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .develop-message { position: absolute; max-width: 80%; padding: var(--s3) var(--s4); text-align: center; background: var(--overlay); border-radius: var(--r2); line-height: 1.6; font-size: var(--fs-m); color: var(--text-2); }
@@ -939,7 +941,8 @@ dialog details > summary:hover { color: var(--text); }
 .tether-panel input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
 .tether-panel input[type=color] { width: 26px; height: 24px; padding: 0 2px; border: 1px solid var(--field-line); border-radius: var(--r1); background: var(--panel); flex-shrink: 0; }
 .tether-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
-.tether-row .button, .tether-tool-body > .button { height: 26px; padding: 0 8px; font-size: var(--fs-s); }
+.tether-row .button, .tether-tool-body > .button, #tether-move-photo, #tether-preset-apply { height: 26px; padding: 0 8px; font-size: var(--fs-s); }
+#tether-session-folders:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
 .tether-panel .button.quiet { border-color: var(--line-strong); }
 .tether-pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
 .tether-status { grid-template-columns: 64px minmax(0, 1fr) !important; }

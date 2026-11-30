@@ -7,7 +7,8 @@
   const clone = value => structuredClone(value);
   const GiB = 1024 ** 3;
   const GROUPS = [['wb', 'White balance'], ['light', 'Light'], ['curve', 'Curve'], ['detailColor', 'Detail & color'], ['optics', 'Optics'], ['orientation', 'Orientation']];
-  const TOKENS = [['Name', '{Name}'], ['Counter:4', '{Counter:4}'], ['Date', '{Date}'], ['Time', '{Time}'], ['ISO', '{ISO}'], ['Shutter', '{Shutter}'], ['Aperture', '{Aperture}'], ['Subfolder', '{Subfolder}'], ['CameraCounter', '{CameraCounter}'], ['Original', '{Original}']];
+  const TOKENS = N?.CAPTURE_TOKENS.map(token => token === 'Counter' ? 'Counter:4' : token) || [];
+  const SESSION_FOLDERS = ['Capture', 'Selects'];
   const PROPERTY_ORDER = ['program', 'shutter', 'aperture', 'iso', 'evComp', 'flashMode', 'flashComp', 'felState', 'wbMode', 'kelvin', 'drive', 'focusMode', 'focusArea', 'metering', 'quality', 'rawCompression', 'hostFileTypes', 'hostImageSize', 'saveDestination', 'exposureMeter', 'levelRoll', 'levelPitch'];
   const EV_KEYS = new Set(['evComp', 'flashComp']);
   const propertyText = (key, p) => { const text = p.display ?? (p.value == null ? '—' : String(p.value)); return EV_KEYS.has(key) && p.value != null && !/ev/i.test(text) ? `${text} EV` : text; };
@@ -182,7 +183,8 @@
       if (desktop.includes(id) && !this.api.canTether) return false;
       switch (id) {
         case 'tether-start': return !this.shoot;
-        case 'tether-stop': return !!this.shoot;
+        case 'tether-stop': return !!this.shoot && !this.movingPhotos;
+        case 'tether-move-selects': return this.canMovePhotos();
         case 'tether-shutter': return !this.canCapture();
         case 'tether-pause': return !!this.shoot && this.connected();
         case 'tether-af': return !!this.shoot && this.connected() && (this.actionState('halfPress').available || this.actionState('af').available);
@@ -205,7 +207,7 @@
       } catch (error) { if (this.api.canTether) this.host.toast(error.message); }
     }
     setShoot(value) {
-      const changed = value?.shootId !== this.shoot?.shootId;
+      const changed = value?.shootId !== this.shoot?.shootId, previousFolder = this.viewedFolder();
       if (changed || value?.location?.relative !== this.shoot?.location?.relative) this.resetMisfire(changed);
       this.shoot = value ? { ...value } : null;
       const latest = this.lastBackup;
@@ -213,6 +215,7 @@
         this.shoot.backup = latest.backup;
       }
       if (changed) {
+        this.sessionFolder = 'Capture';
         this.openSeq++;
         this.telemetry.queued = this.telemetry.receiving = 0;
         this.follow = { paused: false, autoPaused: false, pending: 0, latestOrdinal: 0, shownOrdinal: 0, latestId: null, epoch: 0 };
@@ -225,6 +228,7 @@
         this.backfill = { state: 'idle', note: '', busy: false };
         this.cardRecovery = { note: '', planId: null, busy: false };
       }
+      if (previousFolder !== this.viewedFolder()) this.host.stageChanged();
       this.composeChanged(); this.render();
     }
     sessionLoaded(session) {
@@ -256,6 +260,7 @@
           }
           if (this.shoot?.shootId !== shoot.shootId) return;
           this.shoot.configRev = result.configRev;
+          if (result.counters) Object.assign(this.shoot.counters ??= {}, result.counters);
           if (edits === this.edits) { this.shoot.config = result.config; this.composeChanged(); }
           this.saveFailed = false;
         } else {
@@ -397,7 +402,7 @@
     // Pausing on inspection happens here so a capture arriving mid-zoom never pulls the view away.
     followable() {
       if (this.config().follow?.pauseOnInspect !== false && this.host.inspecting() && !this.follow.paused) { this.follow.paused = true; this.follow.autoPaused = true; }
-      return this.followMode() !== 'off' && !this.follow.paused;
+      return this.viewedFolder() !== 'Selects' && this.followMode() !== 'off' && !this.follow.paused;
     }
     arrived(id, ordinal) {
       const mode = this.followMode(), pinned = this.host.survey().pinned();
@@ -520,6 +525,8 @@
     jumpLatest() {
       const id = this.follow.latestId; if (!id || !this.host.item(id)) return;
       if (this.stageExpanded()) this.closeStage();
+      const folder = this.host.item(id).tetherFolder;
+      if (this.viewedFolder() && folder) this.switchFolder(folder);
       if (!this.host.visible(id)) this.host.showAll();
       this.follow.epoch++; this.follow.shownOrdinal = Math.max(this.follow.shownOrdinal, this.host.item(id).ordinal || 0); this.follow.pending = 0;
       const survey = this.host.survey(), pinned = survey.pinned();
@@ -551,6 +558,8 @@
       $('tether-sidebar-start').onclick = () => this.shoot ? this.openPanel() : this.openStart();
       $('tether-dock-start').onclick = () => this.openStart();
       $('tether-stop').onclick = () => void this.stopSession();
+      for (const folder of SESSION_FOLDERS) $(`tether-folder-${folder.toLowerCase()}`).onclick = () => this.switchFolder(folder);
+      $('tether-move-photo').onclick = () => void this.movePhotos();
       for (const [key, id] of CHECK_TABS) $(id).onclick = () => { this.checklist = key; this.renderChecklist(); };
       $('tether-check-a7m3').parentElement.addEventListener('keydown', event => {
         const index = CHECK_TABS.findIndex(([key]) => key === this.checklist), last = CHECK_TABS.length - 1;
@@ -606,7 +615,10 @@
       $('tether-new-shot-form').onsubmit = event => { event.preventDefault(); const leaf = $('tether-new-shot-name').value.trim(); if (!leaf) return; void this.location({ op: 'create', parentRel: this.shoot?.location?.relative.split('/').slice(0, -1).join('/') || '', leaf, activate: $('tether-new-shot-activate').checked }).then(done => { if (done) $('tether-new-shot-form').hidden = true; }); };
       $('tether-recent-shots').onchange = () => { const relative = $('tether-recent-shots').value; if (relative) void this.location({ op: 'set', relative, activate: true }); };
       // Naming
-      $('tether-tokens').replaceChildren(...TOKENS.map(([label, token]) => { const b = el('button', 'token-pill', '+' + label); b.type = 'button'; b.onclick = () => this.insertToken(token); return b; }));
+      $('tether-tokens').replaceChildren(...TOKENS.map(token => { const b = el('button', 'token-pill', '+' + token); b.type = 'button'; b.onclick = () => this.insertToken('{' + token + '}'); return b; }));
+      $('tether-naming-preset').onchange = event => { $('tether-preset-name').value = event.target.value; this.renderNamingPresets(); };
+      $('tether-preset-name').oninput = () => this.renderNamingPresets();
+      for (const op of ['save', 'apply', 'rename', 'delete']) $(`tether-preset-${op}`).onclick = () => void this.namingPreset(op);
       $('tether-job-name').oninput = () => { this.jobName = $('tether-job-name').value; if (this.shoot) this.update({ jobName: this.jobName }, { delay: 500 }); this.renderSample(); };
       $('tether-format').oninput = () => { const value = $('tether-format').value, check = N.validateCaptureTemplate(value); if (check.valid) this.update({ namingTemplate: value }, { delay: 500 }); this.renderSample(); };
       $('tether-counter-next').onchange = () => void this.counter('setNext', Number($('tether-counter-next').value));
@@ -1035,7 +1047,50 @@
         else this.renderWifi();
       }
     }
+    viewedFolder() { return this.studio() && this.shoot?.location?.layout === 'session' ? this.sessionFolder || 'Capture' : null; }
+    switchFolder(folder) {
+      if (!this.viewedFolder() || this.viewedFolder() === folder || !SESSION_FOLDERS.includes(folder)) return;
+      this.sessionFolder = folder;
+      this.navigated();
+      this.host.stageChanged();
+    }
+    canMovePhotos() {
+      const folder = this.viewedFolder(), picked = this.host.selection();
+      return !!folder && !this.movingPhotos && !this.testShown() && !this.stageExpanded() && !this.host.blocked() &&
+        !this.telemetry.queued && !this.telemetry.receiving &&
+        picked.length > 0 && picked.every(item => item.tetherFolder === folder && !item.trashed);
+    }
+    renderSessionFolders() {
+      const folder = this.viewedFolder();
+      $('tether-session-folders').hidden = !folder;
+      if (!folder) return;
+      const count = { Capture: 0, Selects: 0 };
+      for (const item of this.host.session()?.items || []) if (!item.trashed && Object.hasOwn(count, item.tetherFolder)) count[item.tetherFolder]++;
+      for (const name of SESSION_FOLDERS) {
+        const button = $(`tether-folder-${name.toLowerCase()}`);
+        button.textContent = `${name} (${count[name].toLocaleString()})`;
+        button.setAttribute('aria-pressed', String(name === folder));
+      }
+      $('tether-move-photo').textContent = folder === 'Capture' ? 'Move to Selects' : 'Move to Capture';
+      $('tether-move-photo').disabled = !this.canMovePhotos();
+    }
+    async movePhotos() {
+      if (!this.canMovePhotos()) return;
+      const { shootId, session } = this.shoot, folder = this.viewedFolder(), ids = this.host.selection().map(item => item.id);
+      this.movingPhotos = true;
+      this.renderSessionFolders();
+      try {
+        await this.host.flushDevelop();
+        const delta = await this.api.tetherMove(shootId, session, ids, folder);
+        if (this.shoot?.shootId !== shootId) return;
+        this.receiveDelta(delta);
+        const where = folder === 'Capture' ? 'Selects' : 'Capture';
+        this.host.toast(`Moved ${delta.upserts.length} ${delta.upserts.length === 1 ? 'photo' : 'photos'} to ${where}.`, { label: 'Undo', run: () => this.host.history('undo', delta.relocation) });
+      } catch (error) { this.host.toast(error.message); }
+      finally { this.movingPhotos = false; this.renderSessionFolders(); }
+    }
     renderLocation() {
+      this.renderSessionFolders();
       const shoot = this.shoot, location = shoot?.location;
       $('tether-location-path').textContent = location ? location.display : this.api.canTether ? 'Start a session to choose where captures go.' : 'Capture folders need the desktop app.';
       $('tether-location-path').title = location?.display || '';
@@ -1086,14 +1141,66 @@
     }
     renderNaming() {
       const config = this.config(), focused = document.activeElement;
-      if (focused !== $('tether-job-name')) $('tether-job-name').value = this.shoot ? config.jobName || '' : this.jobName || this.defaultJob();
+      if (focused !== $('tether-job-name')) $('tether-job-name').value = this.shoot ? config.jobName || '' : this.jobName || config.jobName || this.defaultJob();
       if (focused !== $('tether-format')) $('tether-format').value = config.namingTemplate || '{Name}-{Counter:4}';
       const counters = this.shoot?.counters;
       if (focused !== $('tether-counter-next')) $('tether-counter-next').value = counters ? counters.next : this.settings().counterStart ?? 1;
       if (focused !== $('tether-counter-step')) $('tether-counter-step').value = counters ? counters.step : this.settings().counterStep ?? 1;
+      $('tether-counter-reset').title = `Reset counter to ${counters?.resetTo ?? 1}`;
+      this.renderNamingPresets();
       const signature = JSON.stringify([this.shoot?.shootId, this.shoot?.location?.display, counters?.next,
         this.settings().counterStart, this.previewCamera(), $('tether-job-name').value, $('tether-format').value]);
       if (this.namingSignature !== signature) { this.namingSignature = signature; this.renderSample(); }
+    }
+    renderNamingPresets() {
+      const settings = this.settings(), select = $('tether-naming-preset');
+      const presets = settings.version === 1 ? settings.namingPresets || [] : [];
+      const names = JSON.stringify(presets.map(preset => preset.name));
+      if (select.dataset.names !== names) {
+        const selected = select.value;
+        select.replaceChildren(new Option('Choose a preset', ''), ...presets.map(preset => new Option(preset.name, preset.name)));
+        select.value = presets.some(preset => preset.name === selected) ? selected : '';
+        select.dataset.names = names;
+      }
+      const busy = this.presetBusy || settings.version !== 1, named = !!$('tether-preset-name').value.trim();
+      select.disabled = !!busy || !presets.length;
+      $('tether-preset-apply').disabled = $('tether-preset-delete').disabled = !!busy || !select.value;
+      $('tether-preset-save').disabled = !!busy || !named;
+      $('tether-preset-rename').disabled = !!busy || !named || !select.value || $('tether-preset-name').value.trim() === select.value;
+    }
+    async namingPreset(op) {
+      if (this.presetBusy) return;
+      const select = $('tether-naming-preset'), input = $('tether-preset-name');
+      const presets = this.settings().namingPresets || [], selected = presets.find(preset => preset.name === select.value);
+      const name = input.value.trim().normalize('NFC');
+      const current = { name, jobName: $('tether-job-name').value.trim() || this.defaultJob(), namingTemplate: $('tether-format').value,
+        counterStart: this.shoot?.counters?.resetTo ?? this.settings().counterStart ?? 1, counterStep: $('tether-counter-step').valueAsNumber };
+      if (op !== 'save' && !selected || op === 'delete' && !confirm(`Delete “${selected.name}”?`)) return;
+      this.presetBusy = true;
+      this.renderNamingPresets();
+      try {
+        await this.flush();
+        if (op === 'apply') {
+          const { name: label, ...patch } = selected;
+          if (this.shoot) {
+            this.update(patch);
+            await this.flush();
+            if (this.saveFailed) return;
+          } else {
+            await this.host.saveSettings({ tether: patch });
+            this.jobName = patch.jobName;
+          }
+          this.host.toast(`Applied “${label}”.`);
+        } else {
+          const next = op === 'save' ? [...presets, current] : op === 'rename'
+            ? presets.map(preset => preset === selected ? { ...preset, name } : preset)
+            : presets.filter(preset => preset !== selected);
+          await this.host.saveSettings({ tether: { namingPresets: next } });
+          this.renderNamingPresets();
+          select.value = input.value = op === 'delete' ? '' : name;
+        }
+      } catch (error) { this.host.toast(error.message); }
+      finally { this.presetBusy = false; this.render(); }
     }
     insertToken(token) {
       const input = $('tether-format'), start = input.selectionStart ?? input.value.length, end = input.selectionEnd ?? start;
@@ -1448,6 +1555,7 @@
     async stopSession({ requireIdle = false } = {}) {
       const shoot = this.shoot;
       if (!shoot) return null;
+      if (this.movingPhotos) { this.host.toast('Wait for the photos to finish moving.'); return null; }
       let result;
       try {
         this.releaseHold();
@@ -1772,7 +1880,7 @@
       this.renderWhiteBalancePick(); this.renderMisfire();
       this.layer.setEnabled(['review', 'tether'].includes(this.host.mode()));
       this.schedulePrimary();
-      if (this.studio()) { this.renderAdjustments(); $('tether-overlay-photo').disabled = !item; this.renderFollow(); void this.renderHistogram(); }
+      if (this.studio()) { this.renderSessionFolders(); this.renderAdjustments(); $('tether-overlay-photo').disabled = !item; this.renderFollow(); void this.renderHistogram(); }
     }
     async reviewPixels(max) {
       if (this.testShown()) {
@@ -2282,6 +2390,7 @@
       switch (id) {
         case 'tether-start': return this.openStart();
         case 'tether-stop': return this.stopSession();
+        case 'tether-move-selects': if (!event.repeat) return this.movePhotos(); return;
         case 'tether-aids': this.openPanel(); return this.toggleDrawer(true);
         case 'tether-shutter': return this.capture(event);
         case 'tether-pause': if (!event.repeat) return this.togglePause(); return;

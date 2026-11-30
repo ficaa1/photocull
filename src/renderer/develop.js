@@ -1,19 +1,19 @@
 /* Develop UI. The host supplies small app hooks; this module owns its DOM and async work. */
 (root => {
-  const L = root.PhotoCullDevelopLogic;
+  const L = typeof module === 'object' ? require('./histogram.js') : root.PhotoCullDevelopLogic;
   const clone = value => structuredClone(value);
   const get = (obj, path) => path.split('.').reduce((v, k) => v?.[k], obj);
   const put = (obj, path, value) => { const [a, b] = path.split('.'); (obj[a] ||= {})[b] = value; };
-  const specs = [
-    ['wb.temp','Temp',2000,50000,50,6500], ['wb.tint','Tint',-150,150,1,0],
-    ['light.exposure','Exposure',-5,5,.01,0],
-    ...['contrast','highlights','shadows','whites','blacks'].map(k => [`light.${k}`,k[0].toUpperCase()+k.slice(1),-100,100,1,0]),
+  const specs = [...L.speedEditSpecs, ...[
+    ...['whites','blacks'].map(k => [`light.${k}`,k[0].toUpperCase()+k.slice(1),-100,100,1,0]),
     ...['highlights','lights','darks','shadows'].map(k => [`curve.${k}`,k[0].toUpperCase()+k.slice(1),-100,100,1,0]),
     ['optics.vignetting','Vignetting',-100,100,1,0], ['optics.vignetting_midpoint','Midpoint',0,100,1,50],
     ['detail.sharpen_amount','Sharpening',0,150,1,0], ['detail.nr_luminance','Luminance NR',0,100,1,0], ['detail.nr_color','Color NR',0,100,1,0],
-  ].map(([id,label,min,max,step,def]) => ({ id,label,min,max,step,default:def }));
+  ].map(([id,label,min,max,step,def]) => ({ id,label,min,max,step,default:def }))];
   const specOf = id => specs.find(s => s.id === id);
   const format = (spec, value) => Number(value).toFixed(spec.step < 1 ? 2 : 0);
+  const speedKey = ({ mode, session, photo }) => JSON.stringify([mode, session?.id, photo?.id, photo?.contentRev, photo?.externalEdit]);
+  const physicalKey = event => event.code || event.key?.toLowerCase();
   function node(tag, props = {}, children = []) {
     const el = document.createElement(tag);
     for (const [k,v] of Object.entries(props)) k === 'text' ? el.textContent = v : k === 'class' ? el.className = v : el.setAttribute(k,v);
@@ -68,11 +68,13 @@
       this.host = host; this.api = host.api; this.root = document.getElementById('develop');
       this.key = ''; this.token = 0; this.saves = Promise.resolve(); this.pendingSave = null; this.rows = new Map(); this.before = false; this.clipping = false;
       this.recipes = []; this.active = false; this.info = null; this.own = {}; this.recipeSettings = {}; this.base = {}; this.hist = null;
+      this.speedPhotos = new Set();
       this.build();
-      this.queue = new L.RenderQueue((v, settled) => v.result ? (this.resultFrame ||= this.api.developResult(v.session,v.id).catch(e=>{this.resultFrame=null;throw e;})) : this.api.developRender(v.session, v.id, v.settings, settled), (frame, job) => this.frame(frame,job), e => this.message(e.message));
+      this.queue = new L.RenderQueue((v, settled) => v.result ? (this.resultFrame ||= this.api.developResult(v.session,v.id).catch(e=>{this.resultFrame=null;throw e;})) : this.api.developRender(v.session, v.id, v.settings, settled), (frame, job) => this.frame(frame,job), e => this.reviewSpeed ? this.host.toast(e.message) : this.message(e.message));
+      this.bindSpeedEdit();
       this.api.onDevelopProgress(p => { if (this.batch?.phase === 'develop') { this.progress.max = p.total || 1; this.progress.value = p.done || 0; this.batchText.textContent = `Developing ${Math.min((p.done || 0) + 1, p.total)} of ${p.total}${p.name ? ` — ${p.name}` : ''}`; } });
       this.api.onLensDatabaseProgress(p => { this.lensDownload.textContent = `Downloading lens database: ${p.done} / ${p.total}`; });
-      window.addEventListener('pagehide', () => { void this.flush(); this.queue.invalidate(); this.releaseFrame(); });
+      window.addEventListener('pagehide', () => { this.finishSpeedEdit(false); void this.flush(); this.queue.invalidate(); this.releaseFrame(); this.host.loupe.clearSpeedPreview(false); });
     }
     build() {
       this.stage = node('div',{class:'develop-stage'});
@@ -141,6 +143,7 @@
       this.wbPick = button('Pick WB',() => this.toggleWhiteBalancePick(),{id:'develop-wb-pick','aria-pressed':'false',title:'Click a neutral gray or white area of the photo (Esc cancels)'});
       this.asShot = node('p',{class:'subtle small',id:'develop-as-shot'}); wb.append(node('div',{class:'develop-wb-row'},[this.wb,this.wbPick]),this.asShot);
       this.addSliders(wb,'wb.'); this.addSliders(this.group('Light',true),'light.');
+      this.addSliders(this.group('Color',true),'color.');
       const curve = this.group('Tone curve',false); curve.append(node('p',{class:'subtle small',text:'Linear point curve · parametric adjustments'})); this.addSliders(curve,'curve.');
       const lens = this.group('Lens',false);
       this.lensToggle = node('input',{id:'develop-lens',type:'checkbox'}); this.lensToggle.onchange = () => this.change('optics.lens_profile',this.lensToggle.checked);
@@ -205,14 +208,21 @@
     }
     userRecipeButtons() { const user=this.recipes.find(r=>r.id===this.recipe && !r.builtin); this.updateRecipe.disabled=this.deleteRecipe.disabled=!user; }
     sync(context) {
+      const next = speedKey(context), loupe = ['review','tether'].includes(context.mode) && this.host.speedEditLoupe(context.photo);
+      if (this.speedEdit && (this.speedEdit.key !== next || context.photo?.trashed || this.speedEdit.review && !loupe)) this.finishSpeedEdit(false);
+      if (this.context?.session?.id !== context.session?.id) this.speedPhotos.clear();
+      if (this.reviewSpeed && (this.reviewSpeed !== next || !loupe)) {
+        this.reviewSpeed = null; this.queue.invalidate(); this.host.loupe.clearSpeedPreview(false);
+      }
       this.context=context;
       const name=this.host.editorName(context.photo?.editedBy);this.editAgain.textContent=`Edit in ${name} again`;this.editWarning.textContent=context.photo?.handoffLinked ? 'Your linked edit is kept intact. Editing again or re-developing creates a separate hand-off file.' : `Re-developing replaces your ${name} edit. RAW adjustments are saved separately until you replace the hand-off file.`; this.active=context.mode==='develop'; this.root.hidden=!this.active || !context.photo;
       document.body.classList.toggle('develop-active',this.active);
       const key=this.active && context.photo ? `${context.session.id}:${context.photo.id}:${!!context.photo.externalEdit}` : '';
-      if (key === this.key) return;
+      if (key === this.key) { if (loupe) this.loadSpeedPreview(); return; }
+      this.finishSpeedEdit(false);
       void this.flush(); this.toggleWhiteBalancePick(false); this.key=key; const token=++this.token; this.queue.invalidate(); this.info=null; this.resultFrame=null;this.clearWipe(); this.resultPanel.hidden=this.resultToggle.hidden=true; this.controls.disabled=true; this.before=false;
       this.beforeButton.setAttribute('aria-pressed','false'); this.beforeButton.disabled=true; this.releaseFrame(); this.hist=null; this.drawHistogram();
-      if (!key) return;
+      if (!key) { if (loupe) this.loadSpeedPreview(); return; }
       this.photoTitle.textContent=context.photo.name;
       if (!this.api.canDevelop) { this.message('Develop needs the PhotoCull desktop app. Open this folder there to adjust RAW files.'); return; }
       if (!context.photo.raw) { this.message('Develop is available for RAW photos. Select a camera RAW file.'); return; }
@@ -252,6 +262,7 @@
     }
     toggleResult() {
       if (!this.saved?.edited) return;
+      this.finishSpeedEdit(false);
       this.queue.invalidate(); this.showResult=!this.showResult; this.before=false; this.beforeButton.setAttribute('aria-pressed','false'); this.render();
     }
     async reedit() {
@@ -275,8 +286,185 @@
       this.host.toast('RAW adjustments saved separately. Re-sending and choosing Re-develop replaces your external edit.');
       if(this.showResult || this.before) this.queue.invalidate(); this.showResult=false;
     }
+    bindSpeedEdit() {
+      this.speedHud = node('div',{id:'speed-edit-hud',class:'speed-edit-hud','aria-hidden':'true',hidden:''});
+      const stop = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+      document.addEventListener('keydown', event => {
+        if (!this.heldSpeedKey) return;
+        if (event.key === 'Escape' && !document.querySelector('dialog[open]')) { this.finishSpeedEdit(false); stop(event); }
+        else if (event.repeat && physicalKey(event) === this.heldSpeedKey) stop(event);
+      }, true);
+      document.addEventListener('keyup', event => {
+        if (!this.heldSpeedKey || physicalKey(event) !== this.heldSpeedKey) return;
+        this.heldSpeedKey = null;
+        this.finishSpeedEdit(true);
+        stop(event);
+      }, true);
+      window.addEventListener('blur', () => {
+        this.heldSpeedKey = null; this.finishSpeedEdit(false);
+        const pointer = this.speedPointer; this.speedPointer = null;
+        if (pointer?.gesture.surface.hasPointerCapture(pointer.id)) pointer.gesture.surface.releasePointerCapture(pointer.id);
+      });
+      document.addEventListener('pointerdown', event => {
+        if (this.speedEdit && !this.speedEdit.surface.contains(event.target)) this.finishSpeedEdit(false);
+      }, true);
+      document.addEventListener('focusin', event => {
+        if (this.speedEdit && (event.target.matches('input, textarea, select') || event.target.isContentEditable || event.target.closest('dialog, [role="menu"]'))) this.finishSpeedEdit(false);
+      });
+      for (const [surface,img] of [[this.frameBox,this.image],[this.host.loupe.el.viewport,this.host.loupe.el.image]]) {
+        const active = event => {
+          const g = this.speedEdit;
+          if (g?.surface !== surface || event.target === this.wipe || event.target.closest('button, input, [role="slider"]')) return null;
+          const r = img.getBoundingClientRect();
+          return r.width && event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom ? g : null;
+        };
+        surface.addEventListener('pointerdown', event => {
+          const g = active(event);
+          if (!g || this.speedPointer || event.button !== 0 || !event.isPrimary) return;
+          stop(event);
+          surface.setPointerCapture(event.pointerId);
+          this.speedPointer = { id:event.pointerId, x:event.clientX, gesture:g };
+        }, true);
+        surface.addEventListener('pointermove', event => {
+          const p = this.speedPointer;
+          if (p?.id !== event.pointerId) return;
+          stop(event);
+          if (this.speedEdit === p.gesture) this.moveSpeedEdit(p.gesture, (event.clientX - p.x) / p.gesture.spec.dragPixels, event.shiftKey);
+          p.x = event.clientX;
+        }, true);
+        for (const type of ['pointerup','pointercancel','lostpointercapture']) surface.addEventListener(type, event => {
+          if (this.speedPointer?.id !== event.pointerId) return;
+          this.speedPointer = null;
+          if (type === 'pointercancel') this.finishSpeedEdit(false);
+          stop(event);
+        }, true);
+        surface.addEventListener('wheel', event => {
+          const g = active(event);
+          if (!g || event.ctrlKey && !g.ctrl || event.metaKey && !g.meta) return;
+          stop(event);
+          const wheel = L.speedEditWheel(event,g.wheel);
+          g.wheel = wheel.pending;
+          this.moveSpeedEdit(g,wheel.steps,event.shiftKey);
+        }, { capture:true, passive:false });
+      }
+    }
+    canSpeedEdit() {
+      const { mode, photo } = this.context || {};
+      if (!this.api.canDevelop || !photo?.raw || photo.trashed || this.host.speedEditBlocked()) return false;
+      if (mode === 'develop') return !!this.info && !this.controls.disabled && !this.image.hidden && !this.wbArmed;
+      return ['review','tether'].includes(mode) && this.host.speedEditLoupe(photo) && !!this.host.loupe.shown;
+    }
+    startSpeedEdit(control,event) {
+      if (event.isComposing || event.repeat || !event.key || this.heldSpeedKey || this.speedCommit || !this.canSpeedEdit()) return;
+      const { photo, session } = this.context, review = !this.active;
+      const spec = specOf(control), ids = [photo.id, ...this.host.selection().filter(i => i.id !== photo.id && i.raw && !i.trashed).map(i => i.id)];
+      const g = { id:photo.id, session:session.id, key:speedKey(this.context), spec, ids, review, delta:0, wheel:0, ctrl:event.ctrlKey, meta:event.metaKey,
+        surface:review ? this.host.loupe.el.viewport : this.frameBox, before:this.before, split:this.split, result:this.showResult,
+        restoreReview:review && this.speedPhotos.has(photo.id) };
+      this.heldSpeedKey = physicalKey(event); this.speedEdit = g;
+      g.surface.append(this.speedHud);
+      if (!review) {
+        g.initial = { recipe:this.recipe, settings:this.own, asShot:this.info.asShot };
+        this.updateSpeedEdit(g);
+        return;
+      }
+      g.ready = this.flush().catch(() => {}).then(async () => {
+        const [saved,info] = await Promise.all([this.api.developGet(g.session,g.id), control.startsWith('wb.') ? this.api.developInfo(g.session,g.id) : null]);
+        g.initial = { recipe:saved.recipe, settings:saved.settings, asShot:info?.asShot };
+        if (this.speedEdit === g) this.updateSpeedEdit(g);
+      });
+      g.ready.catch(error => { if (this.speedEdit === g) { this.finishSpeedEdit(false); this.host.toast(error.message); } });
+    }
+    moveSpeedEdit(g, steps, fine) {
+      if (!Number.isFinite(steps) || !steps) return;
+      const { spec, initial } = g;
+      const start = initial && g.ids.length === 1 ? L.speedEditStart(spec,initial.settings,initial.asShot) : undefined;
+      g.delta = L.speedEditMotion(spec,g.delta,steps,fine,start);
+      if (initial) this.updateSpeedEdit(g);
+    }
+    updateSpeedEdit(g) {
+      const { spec, initial } = g, next = L.speedEditChange(spec,initial.settings,initial.asShot,g.delta);
+      const label = spec.id === 'wb.temp' ? 'Temperature' : spec.label;
+      this.speedHud.textContent = `${label} ${format(spec,next.value)}${spec.unit}${g.ids.length > 1 ? ` · ${g.ids.length} photos` : ''}`;
+      this.speedHud.hidden = false; g.surface.classList.add('speed-edit-held');
+      if (next.settings === initial.settings) { this.restoreSpeedEdit(g); return; }
+      if (next.value === g.draft?.value) return;
+      if (!g.draft) this.queue.invalidate();
+      g.draft = next;
+      if (g.review) this.renderSpeedPreview(g.key,g.session,g.id,next.settings);
+      else this.showSpeedDevelop(g,next.settings);
+    }
+    showSpeedDevelop(g,settings) {
+      const restore = settings === g.initial.settings;
+      this.own = settings; this.before = restore && g.before; this.showResult = restore && g.result;
+      const split = g.split && (restore || !this.saved?.edited);
+      if (this.split !== split) {
+        this.split = split; this.splitButton.setAttribute('aria-pressed',String(this.split)); this.clearWipe();
+      }
+      this.beforeButton.setAttribute('aria-pressed',String(this.before)); this.updateControls(); this.render();
+    }
+    restoreSpeedEdit(g) {
+      if (!g.draft) return;
+      g.draft = null; this.queue.invalidate();
+      if (!g.review) this.showSpeedDevelop(g,g.initial.settings);
+      else if (g.restoreReview) this.renderSpeedPreview(g.key,g.session,g.id,g.initial.settings);
+      else { this.reviewSpeed = null; this.host.loupe.clearSpeedPreview(); }
+    }
+    finishSpeedEdit(commit) {
+      const g = this.speedEdit;
+      if (!g) return;
+      this.speedEdit = null; this.speedHud.hidden = true; g.surface.classList.remove('speed-edit-held');
+      if (!commit || !L.speedEditSteps(g.spec,g.delta)) { this.restoreSpeedEdit(g); return; }
+      if (g.initial && !g.draft && g.ids.length === 1) return;
+      void this.flush();
+      this.speedCommit = this.saveDevelop(g.session, async () => {
+        await g.ready;
+        const asShot = {};
+        if (g.spec.id.startsWith('wb.')) {
+          asShot[g.id] = g.initial.asShot;
+          for (let i = 1; i < g.ids.length; i += 2) await Promise.all(g.ids.slice(i,i+2).map(async id => {
+            asShot[id] = (await this.api.developInfo(g.session,id)).asShot;
+          }));
+        }
+        return this.api.developSet(g.session,g.ids,{ adjustment:{ control:g.spec.id, delta:g.delta, asShot } });
+      }, items => {
+        if (this.context.session?.id !== g.session) return;
+        for (const item of items) this.speedPhotos.add(item.id);
+        if (g.review && !g.draft && speedKey(this.context) === g.key && this.host.speedEditLoupe(this.context.photo)) this.loadSpeedPreview(true);
+        if (g.draft && items.some(item => item.id === g.id)) {
+          this.host.onDraftChange?.({session:g.session,id:g.id,recipe:g.initial.recipe,settings:g.draft.settings});
+          if (!g.review && g.result && this.saved?.edited) this.host.toast('RAW adjustments saved separately from your external edit.');
+        }
+      });
+      const saving = this.speedCommit;
+      saving.catch(() => {
+        if (this.context && speedKey(this.context) === g.key && (g.review || this.own === g.draft?.settings)) this.restoreSpeedEdit(g);
+      }).finally(() => { this.speedCommit = null; });
+    }
+    loadSpeedPreview(force = false) {
+      const { session, photo } = this.context, key = speedKey(this.context);
+      if (!this.speedPhotos.has(photo.id) || this.speedEdit || !force && this.reviewSpeed === key) return;
+      this.reviewSpeed = key;
+      if (force) this.queue.invalidate();
+      const epoch = this.queue.epoch;
+      void this.api.developGet(session.id,photo.id).then(saved => {
+        if (this.reviewSpeed === key && epoch === this.queue.epoch && !this.speedEdit?.draft) this.renderSpeedPreview(key,session.id,photo.id,saved.settings);
+      }).catch(error => { if (this.reviewSpeed === key && epoch === this.queue.epoch) this.host.toast(error.message); });
+    }
+    renderSpeedPreview(key,session,id,settings) {
+      this.reviewSpeed = key;
+      this.queue.request({ speedReview:key, session, id, settings });
+    }
+    speedHistory(items) {
+      for (const item of items) this.speedPhotos.add(item.id);
+      const { photo, mode } = this.context;
+      if (!items.some(item => item.id === photo?.id)) return;
+      if (this.active) { this.key = ''; this.sync(this.context); }
+      else if (['review','tether'].includes(mode) && this.host.speedEditLoupe(photo)) this.loadSpeedPreview(true);
+    }
     change(path,value) {
       if (!this.info) return;
+      this.finishSpeedEdit(false);
       if (this.saved?.edited && this.showResult) this.rawAdjustment();
       if (path.startsWith('wb.') && path!=='wb.mode') {
         if (this.value('wb.mode')!=='custom') this.own.wb={...this.own.wb,...this.info.asShot,mode:'custom'};
@@ -299,6 +487,11 @@
       const url=URL.createObjectURL(frame.blob), loaded=new Image(); loaded.src=url;
       try { await loaded.decode(); } catch(e) { URL.revokeObjectURL(url); throw e; }
       if (job.epoch!==this.queue.epoch || (job.settled && job.version!==this.queue.version)) { URL.revokeObjectURL(url); return; }
+      if (job.value.speedReview) {
+        const { id, speedReview, settings } = job.value;
+        if (this.reviewSpeed !== speedReview || !this.host.speedEditLoupe(this.context.photo) || !this.host.loupe.speedPreview(id, { url, width:loaded.naturalWidth, height:loaded.naturalHeight, wb:settings.wb })) URL.revokeObjectURL(url);
+        return;
+      }
       this.renderedWb = !job.value.result && !job.value.before ? frameWhiteBalance(job.value.settings?.wb, this.info) : null;
       this.renderedVersion = job.version;
       const old=this.url; this.url=url; this.image.src=url; this.image.hidden=false;
@@ -309,7 +502,7 @@
       if(this.split && job.settled)void this.updateWipe();
     }
     releaseFrame() { this.clearWipe(); this.image.hidden=true; this.image.removeAttribute('src'); this.overlay.hidden=true; this.maskImage=null; if (this.url) URL.revokeObjectURL(this.url); this.url=null; }
-    toggleBefore() { if (!this.info) return;if(this.split){this.split=false;this.splitButton.setAttribute('aria-pressed','false');this.clearWipe();} if(this.saved?.edited){this.toggleResult();return;} this.queue.invalidate(); this.before=!this.before; this.beforeButton.setAttribute('aria-pressed',String(this.before)); this.render(); }
+    toggleBefore() { if (!this.info) return;this.finishSpeedEdit(false);if(this.split){this.split=false;this.splitButton.setAttribute('aria-pressed','false');this.clearWipe();} if(this.saved?.edited){this.toggleResult();return;} this.queue.invalidate(); this.before=!this.before; this.beforeButton.setAttribute('aria-pressed',String(this.before)); this.render(); }
     setFocus(focus,enabled) {this.focusOverlay.set(focus,enabled);this.drawFocus();}
     drawFocus() {
       const r=this.image.getBoundingClientRect(),b=this.frameBox.getBoundingClientRect();
@@ -318,6 +511,7 @@
     setSplit(value) {this.splitPosition=Math.min(100,Math.max(0,value));this.wipe.style.left=`${this.splitPosition}%`;this.wipe.setAttribute('aria-valuenow',String(Math.round(this.splitPosition)));this.wipeImage.style.clipPath=`inset(0 ${100-this.splitPosition}% 0 0)`;}
     toggleSplit() {
       if(!this.info)return;
+      this.finishSpeedEdit(false);
       this.split=!this.split;this.toggleWhiteBalancePick(false);this.before=false;this.beforeButton.setAttribute('aria-pressed','false');this.splitButton.setAttribute('aria-pressed',String(this.split));this.clearWipe();this.queue.invalidate();this.render();
     }
     clearWipe() {this.wipeEpoch++;this.wipeKey='';this.wipeImage.hidden=this.wipe.hidden=this.wipeBefore.hidden=this.wipeAfter.hidden=true;this.wipeImage.removeAttribute('src');if(this.wipeUrl)URL.revokeObjectURL(this.wipeUrl);this.wipeUrl=null;}
@@ -338,6 +532,7 @@
     canPickWhiteBalance() { return this.active && !!this.info && !this.split; }
     toggleWhiteBalancePick(on=!this.wbArmed) {
       on=on && this.canPickWhiteBalance();
+      if(on)this.finishSpeedEdit(false);
       if(on){if(this.before)this.toggleBefore();if(this.saved?.edited && this.showResult)this.toggleResult();}
       this.wbArmed=on; this.wbPick.setAttribute('aria-pressed',String(on)); this.image.classList.toggle('is-wb-pick',on);
     }
@@ -376,7 +571,7 @@
     }
     bindHistogram() {
       const at=e=> {const r=this.plot.getBoundingClientRect();return L.zoneAt((e.clientX-r.left)/r.width);};
-      const read=zone=> { this.zone=zone;this.readout.textContent=zone?`${specOf(zone.control).label}: ${format(specOf(zone.control),this.value(zone.control))}${zone.control==='light.exposure'?' EV':''}`:this.exif || this.info?.camera || '';this.drawHistogram(); };
+      const read=zone=> { this.zone=zone;this.readout.textContent=zone?`${specOf(zone.control).label}: ${format(specOf(zone.control),this.value(zone.control))}${specOf(zone.control).unit || ''}`:this.exif || this.info?.camera || '';this.drawHistogram(); };
       this.plot.addEventListener('pointerdown',e=> { if (!this.info || e.button!==0) return; const zone=at(e);if (!zone)return;e.preventDefault();this.plot.setPointerCapture(e.pointerId);this.histDrag={zone,x:e.clientX,value:this.value(zone.control)};read(zone); });
       this.plot.addEventListener('pointermove',e=> { if (!this.info)return;const d=this.histDrag;if(d){ const spec=specOf(d.zone.control);d.value=L.dragged(spec,d.value,e.clientX-d.x,this.plot.getBoundingClientRect().width,e.shiftKey);d.x=e.clientX;this.change(spec.id,L.quantize(spec,d.value));read(d.zone); }else read(at(e)); });
       const end=()=> {this.histDrag=null;};this.plot.addEventListener('pointerup',end);this.plot.addEventListener('lostpointercapture',end);this.plot.addEventListener('pointerleave',()=>{if(!this.histDrag)read(null);});
@@ -390,12 +585,20 @@
     }
     flush() {
       clearTimeout(this.saveTimer);const p=this.pendingSave;this.pendingSave=null;
-      if (p) this.saves=this.saves.catch(()=>{}).then(async()=> {const result=await this.api.developSet(p.session,p.ids,p.value);this.host.updateItems(p.session,result.items);this.host.status('Saved');}).catch(e=>{this.host.status('Develop settings could not be saved',true);this.host.toast(e.message);throw e;});
+      return p ? this.saveDevelop(p.session, () => this.api.developSet(p.session,p.ids,p.value)) : this.saves;
+    }
+    saveDevelop(session, write, beforePublish) {
+      this.host.status('Saving develop settings…');
+      this.saves = this.saves.catch(() => {}).then(write).then(({items}) => {
+        beforePublish?.(items);
+        this.host.updateItems(session,items); this.host.status('Saved');
+      }).catch(e => { this.host.status('Develop settings could not be saved',true); this.host.toast(e.message); throw e; });
       // Attach a handler immediately; callers that need durability still await the rejected promise.
       this.saves.catch(()=>{});return this.saves;
     }
     async chooseRecipe(id) {
       const recipe=this.recipes.find(r=>r.id===id);if(!recipe || !this.info)return;
+      this.finishSpeedEdit(false);
       this.rawAdjustment();this.queue.invalidate();this.recipe=id;this.recipeSettings=clone(recipe.settings);this.own=clone(recipe.settings);this.before=false;this.beforeButton.setAttribute('aria-pressed','false');this.updateControls();this.scheduleSave({recipe:id,settings:null});this.render();
     }
     async reset() { await this.chooseRecipe(this.recipe); }
@@ -408,6 +611,7 @@
     copy() { if(!this.info)return;this.clipboard={recipe:this.recipe,settings:clone(this.own)};this.pasteButton.disabled=false;this.host.toast('Develop settings copied'); }
     async paste() {
       if (!this.clipboard || !this.context.session) return;
+      this.finishSpeedEdit(false);
       const session = this.context.session.id, items = this.host.selection().filter(i => i.raw), value = clone(this.clipboard);
       if (!items.length) return;
       await this.flush();

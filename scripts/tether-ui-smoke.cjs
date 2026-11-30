@@ -110,7 +110,16 @@ function simulateCamera() {
       if (op === 'retry') Object.assign(s.backup, { failed: 0, pending: 1, error: null });
       return { configRev: ++s.configRev, backup: structuredClone(s.backup) };
     },
-    tetherConfig: async (shootId, configRev, patch) => { log('config', Object.keys(patch).sort().join()); if (T.holdConfig) await new Promise(resolve => { T.finishConfig = resolve; }); await wait(60); Object.assign(T.shoot.config, patch); T.shoot.configRev++; return { configRev: T.shoot.configRev, config: structuredClone(T.shoot.config) }; },
+    tetherConfig: async (shootId, configRev, patch) => {
+      log('config', Object.keys(patch).sort().join());
+      if (T.holdConfig) await new Promise(resolve => { T.finishConfig = resolve; });
+      await wait(60);
+      const { counterStart, counterStep, ...config } = patch, shoot = T.shoot;
+      Object.assign(shoot.config, config);
+      if (counterStart !== undefined) shoot.counters.resetTo = counterStart;
+      if (counterStep !== undefined) shoot.counters.step = counterStep;
+      return { configRev: ++shoot.configRev, config: structuredClone(shoot.config), counters: { ...shoot.counters } };
+    },
     tetherNamePreview: async (shootId, input) => PhotoCullNaming.renderCaptureName(input.namingTemplate, { jobName: input.jobName, counter: 1, extensions: ['.ARW'] }, { preview: true }),
     tetherPrimary: async (shootId, session, input) => { log('primary', input.seq, input.id); await wait(120); log('primary-ack', input.seq); return { acceptedSeq: input.seq, sourceId: input.id }; },
     // Like the shell: only a camera with an open link is busy, and a resumed shoot's body is verified after opening.
@@ -496,6 +505,41 @@ async function main() {
     await page.waitForFunction(() => !tether.hotFolderBusy);
     assert.equal(await visible('#tether-hot-folder-status'), false);
     check('Hot Folder starts without a camera, follows a new exposure, and stops independently of the session');
+
+    const selectId = await page.evaluate(async () => {
+      const picked = state.session.items.find(item => item.id !== state.selected);
+      for (const item of state.session.items) item.tetherFolder = item === picked ? 'Selects' : 'Capture';
+      __camera.shoot.location.layout = 'session';
+      __camera.shoot.counters.next = 37;
+      await tether.refreshState();
+      return picked.id;
+    });
+    assert.equal(await page.locator('#tether-folder-capture').textContent(), 'Capture (3)');
+    assert.equal(await page.locator('#tether-folder-selects').textContent(), 'Selects (1)');
+    await page.locator('#tether-folder-selects').click();
+    assert.deepEqual(await page.evaluate(() => filtered().map(item => item.id)), [selectId]);
+    assert.equal(await page.locator('#tether-move-photo').textContent(), 'Move to Capture');
+    await page.locator('#tether-folder-capture').click();
+    assert.equal(await page.evaluate(() => filtered().length), 3);
+    assert.equal(await page.locator('#tether-move-photo').textContent(), 'Move to Selects');
+    await page.locator('#tether-job-name').fill('Ceramics');
+    await page.locator('#tether-format').fill('{Name}_{ParentFolder}_{Counter:2}');
+    await page.locator('#tether-preset-name').fill('Studio ceramics');
+    await page.locator('#tether-preset-save').click();
+    await until(s => s.namingPresets.some(p => p.name === 'Studio ceramics'), 'Capture Naming preset saved');
+    await page.locator('#tether-job-name').fill('Temporary');
+    await page.locator('#tether-format').fill('{Name}-{Counter:4}');
+    await page.locator('#tether-naming-preset').selectOption('Studio ceramics');
+    await page.locator('#tether-preset-apply').click();
+    await page.waitForFunction(() => document.querySelector('#tether-job-name').value === 'Ceramics' &&
+      document.querySelector('#tether-format').value === '{Name}_{ParentFolder}_{Counter:2}' &&
+      document.querySelector('#tether-counter-next').value === '37');
+    if (process.env.PHOTOCULL_TETHER_SCREENSHOTS) {
+      const screenshots = path.resolve(process.env.PHOTOCULL_TETHER_SCREENSHOTS);
+      await fs.mkdir(screenshots, { recursive: true });
+      await page.locator('#tether-dock').screenshot({ path: path.join(screenshots, 'selects-naming-dock.png') });
+    }
+    check('session folders filter the dock and Capture Naming presets preserve the running counter');
 
     await page.reload();
     await page.locator('#tether-sidebar-section').waitFor();

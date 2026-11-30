@@ -1,4 +1,4 @@
-// Display histogram maths and interaction scheduling, shared by the UI and node tests.
+// Develop adjustment math, display histogram, and render scheduling.
 // Adapted from Lightcraft d58b4d6, Copyright (c) 2026 ArtCraft Team and contributors.
 // MIT license: third-party/lightcraft-LICENSE-MIT.txt; see lightcraft-NOTICE.txt.
 (function (root, factory) {
@@ -34,6 +34,44 @@
   function quantize(spec, value) {
     if (!Number.isFinite(value)) return spec.default || 0;
     return Number(Math.max(spec.min, Math.min(spec.max, Math.round(value / spec.step) * spec.step)).toFixed(6));
+  }
+  const speedEditSpecs = [
+    ['light.exposure', 'Exposure', -5, 5, .01, 0, 2, ' EV'],
+    ['light.contrast', 'Contrast', -100, 100, 1, 0, 4],
+    ['light.highlights', 'Highlights', -100, 100, 1, 0, 4],
+    ['light.shadows', 'Shadows', -100, 100, 1, 0, 4],
+    ['wb.temp', 'Temp', 2000, 50000, 50, 6500, 3, ' K'],
+    ['wb.tint', 'Tint', -150, 150, 1, 0, 4],
+    ['color.saturation', 'Saturation', -100, 100, 1, 0, 4],
+  ].map(([id,label,min,max,step,initial,dragPixels,unit='']) => ({ id,label,min,max,step,default:initial,dragPixels,unit }));
+  function speedEditMotion(spec, delta, steps, fine, start) {
+    const span = spec.max - spec.min;
+    const lower = start === undefined ? -span : Math.min(0, Math.floor((spec.min - start) / spec.step + 1e-9) * spec.step);
+    const upper = start === undefined ? span : Math.max(0, Math.ceil((spec.max - start) / spec.step - 1e-9) * spec.step);
+    return Math.min(upper, Math.max(lower, delta + steps * spec.step * (fine ? .1 : 1)));
+  }
+  function speedEditWheel(event, pending) {
+    const { deltaMode, deltaX, deltaY } = event;
+    const delta = Math.abs(deltaY) >= Math.abs(deltaX) ? -deltaY : deltaX;
+    const travel = pending + delta / (deltaMode === 1 ? 3 : deltaMode === 2 ? 1 : 100);
+    const steps = Math.sign(travel) * Math.floor(Math.abs(travel) + 1e-9);
+    return { steps, pending:travel - steps };
+  }
+  function speedEditStart(spec, settings, asShot) {
+    const [group, key] = spec.id.split('.');
+    const values = settings?.[group];
+    const value = group === 'wb' && (values?.mode ?? 'asShot') === 'asShot' ? asShot?.[key] : values?.[key] ?? asShot?.[key];
+    return Number.isFinite(value) ? value : spec.default;
+  }
+  const speedEditSteps = (spec, delta) => Math.sign(delta) * Math.round(Math.abs(delta / spec.step) + 1e-9);
+  function speedEditChange(spec, settings, asShot, delta) {
+    const start = speedEditStart(spec, settings, asShot);
+    const steps = speedEditSteps(spec, delta);
+    const next = steps ? quantize(spec, start + steps * spec.step) : start;
+    if (next === start) return { settings, value:start };
+    const [group, key] = spec.id.split('.');
+    const values = group === 'wb' && settings?.wb?.mode !== 'custom' ? { ...settings?.wb, ...asShot, mode:'custom' } : settings?.[group];
+    return { settings:{ ...settings, [group]:{ ...values, [key]:next } }, value:next };
   }
   // JPEG/canvas warning mask: any channel at white, all channels at black.
   function clippingMask(pixels) {
@@ -72,5 +110,5 @@
       finally { this.running = false; void this.pump(); }
     }
   }
-  return { zones, zoneAt, smooth, histogramData, dragged, quantize, clippingMask, merge, RenderQueue };
+  return { zones, zoneAt, smooth, histogramData, dragged, quantize, clippingMask, merge, RenderQueue, speedEditSpecs, speedEditMotion, speedEditWheel, speedEditStart, speedEditSteps, speedEditChange };
 });

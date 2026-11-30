@@ -30,6 +30,35 @@ test('settings migrate legacy preferences, persist custom presets and serialize 
   assert.ok(!reopened.presets.some(p=>p.id===preset.id));
 });
 
+test('Capture Naming presets can be saved, renamed and deleted through settings', async t => {
+  const dir = await temporary(t);
+  const open = async () => { const store = new SettingsStore(dir); await store.init(); return store; };
+  const update = (store, presets) => store.update({ tether: { namingPresets: presets } });
+  const preset = { name: 'Portraits', jobName: 'Studio', namingTemplate: '{ParentFolder}_{Counter:3}', counterStart: 42, counterStep: -2 };
+  let store = await open();
+  assert.deepEqual(store.value.tether.namingPresets, []);
+  await update(store, [{ ...preset, name: ' Portraits ' }]);
+  store = await open();
+  assert.deepEqual(store.value.tether.namingPresets, [preset]);
+  for (const invalid of [
+    [{ ...preset, name: ' ' }],
+    [{ ...preset, name: 'Bad\nname' }],
+    [{ ...preset, jobName: '' }],
+    [{ ...preset, namingTemplate: '{Rating}' }],
+    [{ ...preset, counterStart: 1.5 }],
+    [{ ...preset, counterStep: 0 }],
+    [preset, { ...preset, name: 'portraits' }],
+    [{ ...preset, extra: true }],
+  ]) await assert.rejects(update(store, invalid));
+  assert.deepEqual((await open()).value.tether.namingPresets, [preset]);
+  const renamed = { ...preset, name: 'Headshots' };
+  await update(store, [renamed]);
+  store = await open();
+  assert.deepEqual(store.value.tether.namingPresets, [renamed]);
+  await update(store, []);
+  assert.deepEqual((await open()).value.tether.namingPresets, []);
+});
+
 test('disabled metadata fields preserve existing values; custom color mapping and XML collections work', () => {
   const original=updateXmp('',{flag:'pick',rating:3},{metadata:{creator:'Original',keywords:['existing']}});
   const preserved=updateXmp(original,{flag:'reject',rating:1,color:'4'},{metadata:{writeRatings:false,writeLabels:false}});

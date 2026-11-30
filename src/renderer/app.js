@@ -83,6 +83,9 @@ function setBusy(value) { state.busy = value; render(); }
 
 // Develop owns its controls and render queue; app hooks keep selection and badges shared.
 const developView = PhotoCullDevelop.init({ api, selection, toast, status: setStatus, settings: () => state.settings, editorName, openEditors: () => openSettings('editors'), setBusy,
+  loupe,
+  speedEditBlocked: () => workspaceBusy() || !!deletePrompt,
+  speedEditLoupe: item => !!item?.raw && !item.trashed && !item.externalEdit && !state.showOriginal && !testShot() && !tether?.stageExpanded() && !tether?.wbArmed,
   updateItems(session, items) {
     if (state.session?.id !== session) return;
     let changed=false;
@@ -237,7 +240,7 @@ const updater = api.desktop && initUpdater({ api, $, toast, getTether: () => tet
 function photo() { return state.session?.items.find(i => i.id === state.selected); }
 function selection() { return state.marked.size > 1 ? filtered().filter(i => state.marked.has(i.id)) : photo() ? [photo()] : []; }
 function resetSelection() { state.marked = new Set(state.selected ? [state.selected] : []); state.anchor = state.selected; }
-function viewKey() { return JSON.stringify([state.filter, state.query, state.colorFilter, state.metadataFilters]); }
+function viewKey() { return JSON.stringify([state.filter, state.query, state.colorFilter, state.metadataFilters, tether?.viewedFolder()]); }
 function sameIds(ids, items = selection()) { const marked = new Set(ids); return ids.length === items.length && items.every(item => marked.has(item.id)); }
 function additive(event) {
   if (api.platform === 'darwin') return event.metaKey;
@@ -263,8 +266,12 @@ function matchesMetadata(item) {
   }
   return !matchMetadata || matchMetadata(metadataRow(item));
 }
+function viewedItems() {
+  const items = state.session?.items ?? [], folder = tether?.viewedFolder();
+  return folder ? items.filter(item => item.tetherFolder === folder) : items;
+}
 function filtered() {
-  return (state.session?.items ?? []).filter(item => {
+  return viewedItems().filter(item => {
     // Trashed photos only appear in the Trash view.
     const match = state.filter === 'trash' ? item.trashed : !item.trashed && (state.filter === 'all' || state.filter === 'unreviewed' && !reviewed(item) ||
       state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
@@ -392,7 +399,7 @@ api.onSidecarWarning(warning => { if (state.session?.id === warning.session) toa
 void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
 
 function renderCounts() {
-  const all = state.session?.items ?? [], items = all.filter(i => !i.trashed);
+  const all = viewedItems(), items = all.filter(i => !i.trashed);
   const count = items.filter(reviewed).length;
   $('count-trash').textContent = formatCount(all.length - items.length);
   $('count-all').textContent = formatCount(items.length);
@@ -433,7 +440,10 @@ function render(reset = false) {
   $('compact-workspace').querySelector('[value=compare]').hidden = state.mode !== 'compare';
   $('compact-workspace').value = state.mode;
   const hasProposals = state.filter === 'external' && (pendingProposals(true).length || state.proposalsLoading || state.proposalWarning);
+  const folder = tether?.viewedFolder(), emptyFolder = folder && !state.session?.items.some(item => item.tetherFolder === folder && !item.trashed);
   $('no-matches').hidden = !loaded || !!items.length || !!hasProposals || test || state.mode === 'compare' && !survey.root.hidden;
+  $('no-matches-message').textContent = emptyFolder && state.filter !== 'trash' ? `No photos in ${folder}.` : 'No matches.';
+  $('reset-filter').hidden = !!emptyFolder && state.filter !== 'trash';
   $('review').hidden = !test && (!loaded || !items.length || !photoStage());
   $('grid').hidden = !loaded || !items.length && !hasProposals || state.mode !== 'grid';
   $('grid-size-control').hidden = !loaded || state.mode !== 'grid';
@@ -1020,13 +1030,34 @@ function retireDecisionFields(id, keys) {
   if (!fields.size) outstandingDecisions.delete(id);
 }
 
-async function history(direction) {
+async function history(direction, expectedMove) {
   if (!state.session) return;
   try {
     const session = state.session;
-    const result = await api.history(session.id, direction, true);
+    developView.finishSpeedEdit(false);
+    await developView.flush().catch(() => {});
+    if (state.session !== session) return;
+    const result = await api.history(session.id, direction, true, expectedMove);
     if (state.session !== session) return;
     if (!result) return toast(direction === 'redo' ? 'Nothing to redo' : 'Nothing to undo');
+    if (result.relocation) {
+      if (tether?.active()) {
+        tether.receiveDelta(result);
+        if (tether.viewedFolder()) tether.switchFolder(result.upserts[0].tetherFolder);
+      } else applyTetherDelta(result);
+      const items = result.upserts;
+      state.selected = state.anchor = items[0].id;
+      state.marked = new Set(items.map(item => item.id));
+      render();
+      toast(direction === 'redo' ? 'Photos moved again.' : 'Photos returned to their previous folders.');
+      return;
+    }
+    if (result.develop) {
+      developView.host.updateItems(session.id, result.items);
+      developView.speedHistory(result.items);
+      setStatus('Saved');
+      return;
+    }
     const items = result.items || [result], byId = new Map(state.session.items.map(i => [i.id, i]));
     for (const item of items) {
       const {changedFields, ...snapshot} = item;
@@ -1056,7 +1087,9 @@ function renderEmptyStage() {
   let title = 'Open a folder or a camera card to start culling', action = 'Open folder';
   let hint = 'Ctrl/Cmd+O opens a folder · Ctrl/Cmd+K finds any command';
   if (studio) {
-    if (!api.canTether) {
+    if (tether.viewedFolder() === 'Selects') {
+      title = 'No photos in Selects'; action = ''; hint = 'Move photos from Capture to see them here.';
+    } else if (!api.canTether) {
       title = 'Camera control needs the desktop app'; action = ''; hint = 'You can set up naming and composition in the Tether tools.';
     } else if (!tether.active()) {
       title = 'Start a tethered shoot'; action = tether.lastResumable() ? 'Resume last session' : 'Start session…';
@@ -1462,6 +1495,7 @@ const commandActions = {
   'view-grid': () => setMode('grid'), 'view-review': () => setMode('review'), 'view-develop': () => setMode('develop'), 'view-tether': () => setMode('tether'), help: () => openHelp(),
   'wb-pick': () => state.mode === 'develop' ? developView.toggleWhiteBalancePick() : tether?.toggleWhiteBalancePick(),
   'develop-copy': () => developView.copy(), 'develop-paste': () => developView.paste(), clipping: () => developView.toggleClipping(), before: () => developView.toggleBefore(),
+  ...Object.fromEntries(PhotoCullCommands.table.filter(c=>c.hold).map(c=>[c.id,event=>developView.startSpeedEdit(c.hold,event)])),
   ...Object.fromEntries(PhotoCullCommands.table.filter(c=>c.id.startsWith('tether-')).map(c=>[c.id,event=>tether?.command(c.id,event)])),
   palette: () => openPalette(), 'go-photo': () => openPalette('> '), backup: () => openBackup(), 'treat-card': () => treatCard(), about: () => openSettings('about'), welcome: () => showWelcome(), diagnostics: () => copyDiagnostics(), logs: () => api.openLogs(),
 };
@@ -1484,8 +1518,8 @@ const commands = PhotoCullCommands.create({ platform: api.platform, actions: Obj
   if(id==='pan'){if(!event.key)return loupe.handleKey(event,'toggle');panKey=event.code || event.key;}
   try { return Promise.resolve(run(event)).catch(error=>toast(error.message)); } catch(error) { toast(error.message); }
 }])), context: commandContext, custom: () => state.settings.shortcuts || {},
-  enabled: command => offered(command) && (!command.id.startsWith('tether-') || !!tether?.enabled(command.id)) && (!command.when || state.filter===command.when) && (!['burst-stack','burst-keep'].includes(command.id) || !!culling.byId.get(state.selected)) && (command.id!=='burst-keep' || !!bestIn(culling.byId.get(state.selected))) && (!/^(flag-|rating-|color-|navigate-|extend-|delete|restore|select-all)/.test(command.id) || !!photo()) && (command.id!=='go-photo'||state.session?.items.some(item=>!item.trashed)) && (command.id!=='copy-picks'||!$('export').disabled) && (command.id!=='treat-card'||canTreatCard()) && (!command.button||!$(command.button).matches(':disabled')) && (!['zoom-in','zoom-out','fit','zoom-toggle','pan','review-zoom'].includes(command.id) || !!photo()) && (command.id!=='wb-pick' || (state.mode==='develop' ? developView.canPickWhiteBalance() : !!tether?.canPickWhiteBalance())),
-  onRun: command => { if(command.id!=='palette'){ recentCommands=[command.id,...recentCommands.filter(id=>id!==command.id)].slice(0,12); try{localStorage.setItem('photocull-recent-commands',JSON.stringify(recentCommands));}catch{} } } });
+  enabled: command => offered(command) && (!command.hold || developView.canSpeedEdit()) && (!command.id.startsWith('tether-') || !!tether?.enabled(command.id)) && (!command.when || state.filter===command.when) && (!['burst-stack','burst-keep'].includes(command.id) || !!culling.byId.get(state.selected)) && (command.id!=='burst-keep' || !!bestIn(culling.byId.get(state.selected))) && (!/^(flag-|rating-|color-|navigate-|extend-|delete|restore|select-all)/.test(command.id) || !!photo()) && (command.id!=='go-photo'||state.session?.items.some(item=>!item.trashed)) && (command.id!=='copy-picks'||!$('export').disabled) && (command.id!=='treat-card'||canTreatCard()) && (!command.button||!$(command.button).matches(':disabled')) && (!['zoom-in','zoom-out','fit','zoom-toggle','pan','review-zoom'].includes(command.id) || !!photo()) && (command.id!=='wb-pick' || (state.mode==='develop' ? developView.canPickWhiteBalance() : !!tether?.canPickWhiteBalance())),
+  onRun: command => { if(command.id!=='palette' && !command.hold){ recentCommands=[command.id,...recentCommands.filter(id=>id!==command.id)].slice(0,12); try{localStorage.setItem('photocull-recent-commands',JSON.stringify(recentCommands));}catch{} } } });
 try { recentCommands=JSON.parse(localStorage.getItem('photocull-recent-commands')||'[]').filter(id=>commands.commands.some(c=>c.id===id)).slice(0,12); } catch {}
 document.addEventListener('keydown', event => {
   // A dialog opened over the prompt (e.g. from a native menu) owns the keyboard.
@@ -1653,13 +1687,13 @@ function renderBulkActions() {
   $('delete-rejects').hidden = !loaded || state.filter !== 'reject' || !rejects;
   $('delete-rejects').disabled = locked;
   $('delete-rejects').querySelector('span').textContent = `Delete ${rejects} reject${rejects === 1 ? '' : 's'}`;
-  $('trash-restore').hidden = !loaded || state.filter !== 'trash' || !state.session.items.some(item => item.trashed);
+  $('trash-restore').hidden = !loaded || state.filter !== 'trash' || !trashed;
   $('empty-trash').hidden = !loaded || state.filter !== 'trash' || !trashed;
   $('trash-restore').disabled = $('empty-trash').disabled = locked;
 }
 
 function scopeItems(scope) {
-  const items = state.session?.items ?? [];
+  const items = viewedItems();
   return items.filter(item => {
     const pending = outstandingDecisions.get(item.id);
     if (pending?.has('trashed')) return false;
@@ -2096,7 +2130,7 @@ function contextualCommands(query) {
 function drawPalette() {
   const query=$('command-query').value,findPhoto=query.startsWith('>');
   paletteRows=findPhoto?(state.session?.items||[]).filter(item=>!item.trashed&&PhotoCullCommands.fuzzy(query.slice(1),item.name)).slice(0,60).map(item=>({id:'photo-'+item.id,title:item.name,category:'Photo',run:()=>{clearFilters();state.selected=item.id;resetSelection();render(true);}})):
-    [...commands.search(query,recentCommands).filter(offered).map(command=>({...command,disabled:!PhotoCullCommands.active(command,commandContext())||!command.enabled(),run:()=>commands.execute(command.id)})),
+    [...commands.search(query,recentCommands).filter(offered).map(command=>({...command,disabled:!!command.hold||!PhotoCullCommands.active(command,commandContext())||!command.enabled(),run:()=>commands.execute(command.id)})),
      ...contextualCommands(query),
      ...(api.server?[]:state.settings.editors||[]).map(e=>({id:'edit-with-'+e.id,title:`Edit in ${e.name}…`,category:'Files',disabled:$('edit-external').disabled,run:()=>developView.openBatch(e.id)})).filter(row=>PhotoCullCommands.fuzzy(query,row.title+' '+row.category)>0)].slice(0,60);
   paletteIndex=Math.min(paletteIndex,Math.max(0,paletteRows.length-1));
@@ -2355,7 +2389,14 @@ async function zoomFocus() {
   else {if(!photoStage())setMode('review');loupe.view.set({mode:'ratio',percent:100},{centerOn:focus,animate:true});}
 }
 function regroupBursts() {
-  culling.bursts=PhotoCullCulling.groupBursts((state.session?.items || []).filter(item=>!item.trashed).map(item=>({id:item.id,...culling.metadata.get(item.id)})),state.settings.burstGap || 1);
+  const groups = new Map();
+  for (const item of state.session?.items || []) {
+    if (item.trashed) continue;
+    const folder = item.tetherFolder;
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push({ id: item.id, ...culling.metadata.get(item.id) });
+  }
+  culling.bursts = [...groups.values()].flatMap(items => PhotoCullCulling.groupBursts(items, state.settings.burstGap || 1));
   culling.byId.clear();for(const burst of culling.bursts)for(const id of burst.ids)culling.byId.set(id,burst);
 }
 function stackItems(items) {
@@ -2459,7 +2500,7 @@ const narrowLayout=()=>matchMedia('(max-width: 900px)').matches;
 const inspectorShown=()=>narrowLayout()?document.body.classList.contains('mobile-details'):layoutPrefs.details;
 tether=PhotoCullTether.create({api,toast,emptyChanged:renderEmptyStage,shutterShortcut:()=>shortcutLabel(commands.commands.find(c=>c.id==='tether-shutter')),
   settings:()=>state.settings,saveSettings:async patch=>{state.settings=await api.settings(patch);return state.settings;},
-  session:()=>state.session,mode:()=>state.mode,photo,item:id=>state.session?.items.find(i=>i.id===id),original:()=>state.showOriginal,imageUrl:(item,kind)=>imageUrl(item,kind),
+  session:()=>state.session,mode:()=>state.mode,photo,selection,history,item:id=>state.session?.items.find(i=>i.id===id),original:()=>state.showOriginal,imageUrl:(item,kind)=>imageUrl(item,kind),
   loadSession,applyDelta:applyTetherDelta,replaceLibrary:replaceTetherLibrary,survey:()=>survey,flushDevelop:()=>developView.flush(),
   visible:id=>filtered().some(i=>i.id===id),
   showAll:()=>{clearFilters();render();},

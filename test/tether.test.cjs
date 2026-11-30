@@ -43,7 +43,7 @@ async function setup(t, { settings = {}, files = {}, exif } = {}) {
   };
   ctx.bind = async (layout = 'single', includeShots = false, session = null) => {
     const bound = await ctx.service.bind(ctx.root, null, layout, includeShots, session);
-    Object.assign(ctx, { shootId: bound.shootId, session: bound.session.id, libraryRoot: bound.session.folder });
+    Object.assign(ctx, { shootId: bound.shootId, session: bound.session.id, libraryRoot: layout === 'session' ? path.join(ctx.root, 'Capture') : bound.session.folder });
     return bound;
   };
   ctx.state = () => ctx.service.state(ctx.session);
@@ -82,6 +82,14 @@ test('capture naming renders every token, width and fallback without touching co
   assert.deepEqual([8, 'f/1.40', 7.1].map(naming.formatApertureToken), ['f8', 'f1.4', 'f7.1']);
   assert.equal(render('{Camera}_{Original}', { camera: 'ILCE/7:M3', original: 'DSC0\u00071' }), 'ILCE-7-M3_DSC0-1.ARW');
   assert.equal(render('{Name}', { jobName: 'Café' }), 'Café.ARW');
+  assert.equal(render('{Lens}_{FocalLength35mm}_{ParentFolder}', { lens: 'FE 24/2.8', focalLength35mm: 36, parentFolder: 'Blue' }), 'FE 24-2.8_36mm_Blue.ARW');
+  assert.throws(() => render('{Lens}'), /Lens unavailable/);
+  assert.throws(() => render('{FocalLength35mm}', { focalLength35mm: 0 }), /35 mm equivalent focal length unavailable/);
+  const estimated = naming.renderCaptureName('{Lens}_{FocalLength35mm}_{ParentFolder}', { parentFolder: 'Blue', extensions: ['.JPG'] }, { preview: true });
+  assert.deepEqual(estimated.filenames, ['FE 28-70mm_50mm_Blue.JPG']);
+  assert.deepEqual(estimated.estimatedTokens, ['Lens', 'FocalLength35mm']);
+  for (const token of ['Rating', 'ColorLabel']) assert.equal(naming.validateCaptureTemplate('{' + token + '}').error, 'Rating and Color Label are only available when renaming existing photos.');
+  assert.equal(naming.validateCaptureTemplate('{lens}').valid, false);
   const missing = naming.renderCaptureName('{Name}_{ISO}', { jobName: 'Job', counter: 1, extension: '.ARW' });
   assert.equal(missing.filename, 'Job_unknown.ARW'); assert.deepEqual(missing.warnings, ['ISO unknown']);
   for (const [template, context] of [['{CameraCounter}', {}], ['{Name}', { jobName: 'CON' }], ['{Name}', { jobName: 'lpt1' }], ['x'.repeat(170) + '{Name}', { jobName: 'y'.repeat(40) }], ['{Name}', { extension: '.exe', allowedExtensions: new Set(['.arw']) }], ['{Original}', {}]]) {
@@ -179,7 +187,8 @@ test('settings bundles carry portable tether defaults and resolve their recipe a
   const ctx = await setup(t);
   const recipe = await ctx.recipes.save({ name: 'Product', settings: { light: { exposure: 0.3 } } });
   const { preset } = await ctx.store.savePreset('Client', { metadata: { creator: 'Studio' } });
-  await ctx.store.update({ tether: { namingTemplate: '{JobName}_{Counter:3}', counterStep: 5, chime: true, adjustments: { mode: 'recipe', recipeId: recipe.id }, metadataPresetId: preset.id } });
+  const namingPreset = { name: 'Ceramics', jobName: 'Product', namingTemplate: '{Name}_{ParentFolder}_{Counter:3}', counterStart: 24, counterStep: 5 };
+  await ctx.store.update({ tether: { namingTemplate: '{JobName}_{Counter:3}', counterStep: 5, namingPresets: [namingPreset], chime: true, adjustments: { mode: 'recipe', recipeId: recipe.id }, metadataPresetId: preset.id } });
   await ctx.bind(); const e = await ctx.accept(); await ctx.deliver(e.exposureId, 'DSC00001.ARW');
   const exported = bundle(ctx.store, ctx.recipes), text = JSON.stringify(exported);
   assert.deepEqual(exported.preferences.tether, ctx.store.value.tether);
@@ -191,12 +200,13 @@ test('settings bundles carry portable tether defaults and resolve their recipe a
   assert.equal(checked.preferences.tether.metadataPresetId, null); assert.equal(checked.warnings.filter(w => /Tether/.test(w)).length, 2);
   const broken = structuredClone(exported); broken.preferences.tether.counterStep = 0;
   await assert.rejects(validate(broken));
-  await ctx.store.update({ tether: { chime: false, counterStep: 1 } });
+  await ctx.store.update({ tether: { chime: false, counterStep: 1, namingPresets: [] } });
   const service = new SettingsBundles(ctx.store, ctx.recipes), preview = await service.preview(exported);
   assert.ok(preview.changes.includes('tether'));
   await service.apply(preview.token);
   const reopened = new SettingsStore(ctx.dataDir); await reopened.init();
   assert.equal(reopened.value.tether.chime, true); assert.equal(reopened.value.tether.counterStep, 5); assert.equal(reopened.value.tether.adjustments.recipeId, recipe.id);
+  assert.deepEqual(reopened.value.tether.namingPresets, [namingPreset]);
 });
 
 test('public config, counter and preview calls validate, serialize and never consume numbers', async t => {
@@ -239,6 +249,9 @@ test('public config, counter and preview calls validate, serialize and never con
   const names = [];
   for (let n = 0; n < 2; n++) { const e = await ctx.accept(); names.push((await ctx.deliver(e.exposureId, `DSC0000${n}.ARW`)).plan.finalRelPath); }
   assert.deepEqual(names, ['Vases--0001.ARW', 'Vases--0003.ARW']);
+  const applied = await ctx.service.config(ctx.shootId, (await ctx.state()).configRev, { namingTemplate: '{ParentFolder}_{Counter}', jobName: 'Studio', counterStart: 25, counterStep: 3 });
+  assert.deepEqual(applied.counters, { next: -5, resetTo: 25, step: 3 });
+  assert.equal((await ctx.service.counter(ctx.shootId, applied.configRev, 'reset')).next, 25);
 });
 
 test('camera counters follow a body across shoots and an unavailable body needs a name', async t => {
@@ -678,6 +691,73 @@ test('crash recovery replays published members once and never re-advances counte
   const reopened = await ctx.bind('session');
   assert.ok(ctx.service.ledger(ctx.shootId).shoot.libraryRev === reopened.libraryRev && reopened.libraryRev === (ctx.library.get(ctx.session).rev || 0));
   assert.equal((await ctx.state()).libraryRev, reopened.libraryRev);
+});
+
+test('session layout moves a capture group, suffixes collisions and restores exact paths on Undo', async t => {
+  const exif = { readRaw: async () => ({ LensModel: 'FE 24-70mm', FocalLengthIn35mmFormat: 35 }) };
+  const ctx = await setup(t, { exif, settings: { writeSidecars: 'except-cards',
+    tether: { namingTemplate: '{ParentFolder}_{Lens}_{FocalLength35mm}_{Counter:2}' } },
+    files: { 'Output/Export.JPG': 'export', 'Trash/Reject.JPG': 'trash', 'loose.JPG': 'root', 'Selects/Blue_FE 24-70mm_35mm_01.JPG': 'already selected' } });
+  const opened = await ctx.bind('session', true);
+  assert.deepEqual(opened.session.items.map(item => [item.name, item.tetherFolder]), [['Blue_FE 24-70mm_35mm_01.JPG', 'Selects']]);
+  const blue = path.join(ctx.libraryRoot, 'Blue'), selects = path.join(ctx.root, 'Selects');
+  await fs.mkdir(blue);
+  await ctx.service.setLocation(ctx.shootId, 1, 'Blue');
+  const shot = await ctx.accept();
+  const raw = await ctx.deliver(shot.exposureId, 'DSC00001.ARW');
+  await assert.rejects(ctx.service.movePhotos(ctx.shootId, ctx.session, [raw.result.itemId], 'Capture'), e => e.code === 'CAMERA_BUSY');
+  const jpeg = await ctx.deliver(shot.exposureId, 'DSC00001.JPG');
+  const id = jpeg.result.itemId, stem = 'Blue_FE 24-70mm_35mm_01';
+  assert.equal(raw.final, path.join(blue, stem + '.ARW'));
+  assert.equal(jpeg.final, path.join(blue, stem + '.JPG'));
+  await ctx.library.decide(ctx.session, id, { rating: 4 });
+  await ctx.library.flushSidecars();
+  const originals = [raw.final, jpeg.final, path.join(blue, stem + '.xmp')];
+  const bytes = await Promise.all(originals.map(file => fs.readFile(file)));
+  const move = () => ctx.service.movePhotos(ctx.shootId, ctx.session, [id], 'Capture');
+  const history = direction => {
+    const session = ctx.library.get(ctx.session), action = (direction === 'redo' ? session.redo : session.undo).at(-1);
+    return ctx.service.movePhotos(ctx.shootId, ctx.session, [id], null, { direction, action });
+  };
+
+  const moved = await move();
+  assert.deepEqual(moved.upserts.map(item => [item.id, item.name, item.tetherFolder, item.rating, item.paired]), [[id, stem + '_1.ARW', 'Selects', 4, true]]);
+  assert.equal(ctx.deltas().at(-1).rev, jpeg.result.rev + 1);
+  assert.equal(await fs.readFile(path.join(selects, stem + '.JPG'), 'utf8'), 'already selected');
+  const selected = ['.ARW', '.JPG', '.xmp'].map(ext => path.join(selects, stem + '_1' + ext));
+  assert.deepEqual(await Promise.all(selected.map(file => fs.readFile(file))), bytes);
+  assert.deepEqual(await fs.readdir(blue), []);
+  assert.equal(ctx.item(id).companion, selected[1]);
+  const ledgerPath = path.join(ctx.dataDir, 'tether', 'shoots', ctx.shootId + '.json');
+  const ledger = JSON.parse(await fs.readFile(ledgerPath, 'utf8'));
+  assert.deepEqual(Object.values(ledger.members).map(member => member.libraryRelPath), ['Selects/' + stem + '_1.ARW', 'Selects/' + stem + '_1.JPG']);
+
+  await fs.writeFile(originals[0], 'new capture at the old path');
+  await assert.rejects(history('undo'), /original filename is in use/);
+  assert.equal(await fs.readFile(originals[0], 'utf8'), 'new capture at the old path');
+  assert.deepEqual(await Promise.all(selected.map(file => fs.readFile(file))), bytes);
+  await fs.unlink(originals[0]);
+  await history('undo');
+  assert.deepEqual(await Promise.all(originals.map(file => fs.readFile(file))), bytes);
+  assert.deepEqual(await fs.readdir(selects), [stem + '.JPG']);
+  assert.equal(ctx.item(id).path, originals[0]);
+  await history('redo');
+
+  const back = await ctx.service.movePhotos(ctx.shootId, ctx.session, [id], 'Selects');
+  assert.equal(back.upserts[0].tetherFolder, 'Capture');
+  assert.equal(ctx.item(id).path, path.join(ctx.libraryRoot, stem + '_1.ARW'));
+  await history('undo');
+  assert.equal(ctx.item(id).path, selected[0]);
+  assert.equal(ctx.library.scans, 1);
+
+  const shootId = ctx.shootId;
+  await ctx.service.journal(shootId, 'close');
+  await ctx.open();
+  const resumed = await ctx.service.bind(ctx.root, null, 'session', true, null, shootId);
+  const item = resumed.session.items.find(item => item.exposureId === shot.exposureId);
+  assert.deepEqual([item.name, item.tetherFolder, item.rating, item.paired], [stem + '_1.ARW', 'Selects', 4, true]);
+  assert.equal(ctx.service.captureExposure({ path: selected[0], size: bytes[0].length }), shot.exposureId);
+  assert.equal(ctx.service.captureExposure({ path: originals[0], size: bytes[0].length }), null);
 });
 
 test('a stopped shoot resumes its counter, shot folder, config and camera without overwriting files', async t => {

@@ -76,6 +76,20 @@ In the desktop app, press **D** for Develop. Choose a RAW, pick a recipe, and ad
 
 Sliders have numeric entry and keyboard arrows. Double-click a slider or its label to reset to the recipe value; Shift-drag gives one tenth speed. Draft previews use a 1600 px edge, followed by 2560 px after 250 ms idle. One render runs at a time; intermediate changes coalesce. The histogram uses Lightcraft’s five-bin smoothing and square-root display scale. Hover to read Blacks, Shadows, Exposure, Highlights or Whites; drag horizontally to adjust that zone, Shift for fine control, or double-click to reset it. The corner triangles light above 0.3% channel clipping. Click either triangle or press **J** for blue shadow/red highlight warnings computed from the displayed preview. JPEG preview warnings are approximate; they do not measure unrendered sensor headroom. **\** switches between the recipe rendering and the adjusted photo.
 
+For **Speed Edit**, hold the shortcut and drag horizontally or scroll over the RAW photo in Develop, Review or the Tether loupe. Drag right or scroll up to increase the value. Add **Shift** for finer control. The pill shows the current value and the number of selected RAW photos you’re adjusting. Each photo moves by the same amount from its own starting value, up to its adjustment limit. Release the shortcut to save, or press **Esc** while holding it to cancel. **Ctrl/Cmd+Z** undoes the whole gesture. Change the shortcuts in **Settings → Keyboard**.
+
+| Hold | Adjustment |
+| --- | --- |
+| Q | Exposure |
+| W | Contrast |
+| H | Highlights |
+| K | Shadows |
+| V | Temperature |
+| N | Tint |
+| `[` | Saturation |
+
+Use Develop to adjust the RAW behind a saved external edit. In the loupe, Speed Edit is available when the RAW photo is shown in the usual review mode. Photos changed with Speed Edit show their developed preview in the loupe until the folder is reopened.
+
 **Copy settings / Paste settings** (`Ctrl/Cmd+Shift+C/V`) transfers adjustments between photos. Apply the current settings to selected RAWs or all RAW picks. Thumbnail badges show ± for adjusted, H for a developed hand-off, and E for external edits (hover for the editor name). Browser mode and non-RAW photos explain why development is unavailable.
 
 ## Editing in other apps
@@ -124,6 +138,14 @@ To make versions for different uses, turn on **Export multiple presets** and che
 
 See [Develop, Dehancer and export validation](validation.md#develop-dehancer-and-export-2026-11-05) for test coverage, timings, readback results and known limits. Run `node scripts/image-export-ui-smoke.cjs` for the mocked renderer/real Node-planning smoke. `test/image-export.test.cjs` covers option mapping and destination planning; export-only Rust tests are in `develop.rs`. `scripts/image-export-windows.cjs` exercises the real Windows Tauri app using a dedicated WebView2 debug profile, copies three RAW/JPEG pairs and writes output into a fresh temporary folder, reads output metadata and verifies source hashes. Follow with `node scripts/image-export-readback.cjs` for codec readback and a contact sheet; AVIF is read with sharp/libheif because Lightcraft has no AV1 decoder. It requires the explicitly configured isolated test data directory documented in the script; it does not drive ordinary production app instances.
 
+## Tether session folders
+
+With **Session layout** selected, use **Capture** and **Selects** in the Tether dock to show the photos in each folder and its shot subfolders. Each button shows the number of photos in that folder. New shots continue saving to the current capture location while you review Selects.
+
+Select one or more photos and choose **Move to Selects**. The move includes companion JPEGs and XMP sidecars. PhotoCull adds a suffix if a name is already in use. **Move to Capture** moves the selected group to the top level of Capture. **Undo** restores the exact previous paths, including any shot subfolder.
+
+Under **Next Capture Naming**, enter a preset name and choose **Save as preset**. Choose a saved preset and select **Apply** to use its format, job name, reset value and step. **Next** stays at the shoot’s current number. Choose **Reset** to use the preset’s reset value. You can rename or delete saved presets, and they travel with a settings bundle.
+
 ## Settings, presets and filenames
 
 Press **Ctrl/Cmd+K** or **Ctrl/Cmd+Shift+P** for the searchable command palette and filename navigation. Settings → Keyboard customizes shortcuts; Help shows the active bindings and offers Welcome, Copy diagnostics and Open log folder. Settings → Import / export moves a complete settings bundle between computers with validation, path mapping and a backup before import. **Back up card…** copies and hash-verifies every card file, resumes identical copies, and reports when all files are backed up. Camera detection layouts and backup folder defaults are configurable. See [commands, settings sync and verified backup](workspace.md).
@@ -144,6 +166,8 @@ The compact copy dialog selects the preset and optionally overrides **File namin
 | `{date}` | Local export date as YYYYMMDD |
 
 For example, `{text}_{capturedate}_{seq:3}` with text `Trip` and start 7 creates `Trip_20260926_007.ARW`, its optional companion `.JPG`, and `.xmp`. Extensions are retained; folder layout follows the Folder menu. Numbering follows the naturally sorted picked photos and restarts from the configured start on each export; skipped/failed selections consume their planned number. Missing capture dates cause a reported failure for that photo rather than silently using a different date. Unsafe names and paths are refused. Naming collisions among selected groups cause all affected groups to be skipped; existing destination groups are skipped without overwriting. Copy checkboxes, folder layout and naming choices persist between launches.
+
+**Batch Rename** also accepts `{Lens}`, `{FocalLength35mm}`, `{ParentFolder}`, `{Rating}` and `{ColorLabel}`. The preview reports unavailable values for each file. Unrated photos use `0`. A photo without a color label shows an error if the template requests one.
 
 ### Embedded metadata and Windows Properties
 

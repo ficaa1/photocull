@@ -23,7 +23,9 @@ Open **Sources → Tethered camera → Start tethered session…** or run the pa
 | Layout | Library root | Directory creation |
 | --- | --- | --- |
 | Single capture folder | Chosen directory | Write captures directly here until a shot is selected. |
-| Session folders | Chosen directory plus `Capture` | Create `Capture`, `Selects`, `Output`, `Trash` as siblings beneath the chosen directory. Open only `Capture` as the recursive Library. The other three are conventional destinations. PhotoCull flags and soft Trash retain their existing behavior. |
+| Session folders | Chosen directory | Create `Capture`, `Selects`, `Output`, `Trash` as siblings. The recursive Library reads Capture and Selects. The capture destination starts in Capture. PhotoCull flags and soft Trash retain their existing behavior. |
+
+Use the dock’s **Capture** and **Selects** buttons to switch views with photo counts. Switching leaves the capture destination unchanged. **Move to Selects** moves selected photos and their companions from Capture. **Move to Capture** puts them in the top level of Capture. A collision adds `_1`, `_2`, and so on to the whole group. Moves wait for in-progress captures and pairs. **Undo** restores exact previous paths if they are available. Publish every member without replacement and update the Library and shoot journal in the same operation. A move reports a Library delta with stable photo IDs and new folder membership.
 
 **New shot…** accepts one validated component under the current capture location. Its dialog has a checked **Set as Capture Folder** box, allowing preparation of several shots in advance. A folder breadcrumb, **Subfolder** picker and **Set as Capture Folder** action also select an existing directory within the Library root. A switch takes effect for the next exposure accepted by the coordinator. All files from an already accepted exposure keep the original destination, even across a reconnect. Store the latest 12 successful relative locations per shoot and deduplicate on canonical identity. Creating a folder recursively is idempotent. Existing directories can be reused, existing files at any component are errors. Creating a partly successful layout reports the failing path and leaves valid directories available for retry.
 
@@ -57,10 +59,15 @@ Extend the CommonJS/browser module `src/renderer/naming.js` with a capture-speci
 | `{Date}`, `{Time}` | Camera capture wall date `YYYYMMDD` and time `HHmmss`, from the same timestamp. Fallback is host-local time at exposure acceptance (freeze timezone/offset). |
 | `{ISO}`, `{Shutter}`, `{Aperture}`, `{FocalLength}` | Actual ISO digits, shutter rational formatted e.g. `1-125` or `2s`, f-number e.g. `f2.8`, focal length e.g. `85mm`. Use decimal point, trim redundant zeros, normalize exposure rational before formatting. |
 | `{Camera}`, `{Subfolder}`, `{Original}` | Reported model, final destination leaf, original camera basename without extension. RAW and JPEG receive the same rendered stem. |
+| `{Lens}`, `{FocalLength35mm}`, `{ParentFolder}` | Lens model, 35 mm equivalent focal length (for example `36mm`), and the name of the destination folder. Also available in Batch Rename. |
 
 Use common capture metadata from the first complete object available for naming, prioritized as immutable per-shot header/EXIF, then exposure-time property snapshot. Never substitute a later dial reading. In preview use last confirmed choices, annotate **estimated** for metered values and **pending** for the undelivered original name. At publication a missing optional EXIF value becomes the literal `unknown` with a per-shot warning. A body release while naming is invalid still spools and shows **Needs name**. Allow repair before publish. Freeze the resolved stem on the first part. Keep the driver-validated original extension for each member. Normalize inserted metadata to NFC, replace unsafe separators/control characters with `-`, collapse runs, and validate the whole stem under existing 200-character filename limit and destination byte limit. Reject an invalid literal, empty/reserved result or unsupported extension. Never interpret camera-provided paths as host paths.
 
 **Counter controls.** Store `next=1`, `resetTo=1`, `step=1`, with signed bounds ±999,999,999 for values and ±9999 for a nonzero step. Set Next edits the next value, Set start edits the reset target, +/− move forward/back by one configured step, Reset restores the reset target. Exhaustion blocks allocation with a corrective action. Changing shots retains counters. Serialize counter commands and exposure acceptance in one local transaction. Allocate the shot ordinal, both counters when available and the settings snapshot together. A failed shutter before any confirmed exposure consumes no counter. Once allocated, values survive failures, retries and restarts. Gaps are allowed. A duplicate camera notification or second object never advances either counter.
+
+**Capture Naming presets.** Save, rename and delete named presets in the dock. Each preset stores the format, job name, reset value and step, and is included in settings bundles. Applying a preset updates those fields together. The shoot keeps its next number until an explicit counter change. With no active shoot, applying a preset sets the defaults for the next shoot.
+
+Lens and 35 mm equivalent focal length show estimates until the file is available. If the capture lacks required lens metadata, PhotoCull holds it with **Needs name**. Rating and Color Label are for Batch Rename and are rejected in capture templates.
 
 **No-overwrite protocol.** Rust downloads into a private `.photocull-tether` directory on the chosen destination volume. Per-member UUID filenames, create-new/no-follow handles, byte limit from declared length or free-space budget, streaming hash and fsync. Record intent before writing. Validate byte count, type signature and provider completion, close and sync before publication. Node reserves a common final stem in a durable ledger, checking the canonical directory for **all** same-stem RAWs, JPEGs and both XMP naming forms, including case/Unicode-equivalent variants. A collision chooses `stem-2`, `stem-3`, etc., independently of the capture counter. Serialize PhotoCull reservations per physical directory; a unique stem claim also spans concurrent PhotoCull instances sharing the destination (exclusive filesystem claim, held through pair settlement). Allocation checks reduce conflicts. They never authorize overwriting.
 
@@ -233,7 +240,8 @@ Add **exactly** these strings to Rust’s `RENDERER_METHODS` for tethering. Each
 | --- | --- | --- |
 | `tether-state` | `[session]` | `{session,shootId,configRev,libraryRev,config,location,counters,queue,space,issues,hotFolder}` or `{session,shootId:null}`. Location has relative path, display path, recents and layout; queue is summarized. `hotFolder` is `{path,message}` while watching and null otherwise. |
 | `tether-library` | `[shootId,session]` | `{shootId,session,rev,library:PublicSession,latestOrdinal,pendingPairs}`, from memory under the revision lock. |
-| `tether-config` | `[shootId,expectedConfigRev,patch]` | `{configRev,config}`. Allowed patch keys are jobName, namingTemplate, adjustments, metadataPresetId, initial, follow and composition (section 11). Validate before applying, reject stale writes. Updates affect new acceptances; viewing changes take effect immediately. |
+| `tether-move` | `[shootId,session,ids,from]` | Moves selected photos from Capture or Selects to the other folder. Returns a Library delta. The usual `history` request undoes or redoes the move. |
+| `tether-config` | `[shootId,expectedConfigRev,patch]` | `{configRev,config,counters}`. Patch keys include jobName, namingTemplate, counterStart, counterStep, adjustments, metadataPresetId, initial, follow, composition and flash. Validate before applying, reject stale writes. A counterStart patch changes the reset target. |
 | `tether-counter` | `[shootId,expectedConfigRev,op,value?]` | `{configRev,next,resetTo,step}`. Operations `setNext,setStart,setStep,increment,decrement,reset`. Automatic allocation and manual commands serialize; include the next-number value in config revision changes so a stale manual action cannot rewind an intervening capture. |
 | `tether-name-preview` | `[shootId,{jobName,namingTemplate,relativeShot?,camera?}]` | `{valid,filenames,estimatedTokens,pendingTokens,warning}`. Pure formatting, at most two samples, no filesystem side effects. |
 | `tether-shoots` | `[]` | Up to 10 stopped shoots, newest first and one per folder and layout, never the running one: `[{shootId,folder,name,layout,relative,shot,next,camera:{deviceId,model,transport?,bodyKey?}\|null,stoppedAt,available}]`. `available` is false once the folder was moved, renamed or replaced. Read-only. |
@@ -311,8 +319,10 @@ Add a normalized `tether` block to the existing version-1 settings file under `S
     "version": 1,
     "layout": "single",
     "namingTemplate": "{Name}-{Counter:4}",
+    "jobName": null,
     "counterStart": 1,
     "counterStep": 1,
+    "namingPresets": [],
     "adjustments": {
       "mode": "last",
       "recipeId": null,
@@ -351,6 +361,7 @@ Add a normalized `tether` block to the existing version-1 settings file under `S
 | `tether-focus-mask` | **M** | Review only. Retain A and Shift+A for PhotoCull’s AF point actions. |
 | `tether-exposure-warning` | **J** | Review and stage only. Existing Develop J keeps its existing command. |
 | `tether-jump-latest` | **Y** | Grid, Review, Develop, Compare or stage with a pending eligible capture. In stage, explicit Jump opens Review. |
+| `tether-move-selects` | **/** | Tether workspace with photos selected in Capture or Selects. Moves the selection to the other folder. |
 | `tether-follow-pause`, `tether-pin-reference`, AF, guides, aspect, counter and folder actions | Unassigned | Mouse and palette; remappable. A held AF control also supports focused Space/Enter with release handling. |
 
 Extend `commands.js` contexts deliberately (stage navigation should not operate an invisible review photo). Use its overlap, modifier, `ignoreShift` and custom-binding checks. T and Shift+T are exact matches. On migration, an existing custom assignment wins: persist an empty override for the conflicting **new** default and show it as unassigned. Keep text input, modal, menu and shortcut-recording guards. Capture One’s Ctrl/Cmd+K shutter shortcut already opens PhotoCull’s palette. Keep that binding for the palette. [Command registry](../src/renderer/commands.js)

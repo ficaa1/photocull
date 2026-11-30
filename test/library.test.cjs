@@ -104,6 +104,67 @@ test('batch decisions save once, undo/redo together and survive reopen', async t
   await library.close();
 });
 
+test('Speed Edit saves relative RAW adjustments together and undoes them without changing hand-offs', async t => {
+  const root = await temp(t), photos = path.join(root,'photos');
+  await fs.mkdir(photos);
+  for (const name of ['a.ARW','b.ARW','c.jpg']) await fs.writeFile(path.join(photos,name),'fixture');
+  const library = new Library(path.join(root,'state'),{ settings:()=>({ writeSidecars:'never' }) });
+  const { id:session, items:[a,b,jpeg] } = await library.scan(photos);
+  const read = id => library.developGet(session,id);
+  const adjustment = { adjustment:{ control:'light.exposure', delta:.5 } };
+  await library.developMark(session,a.id,{ tiff:path.join(root,'hand-off.tif'), edited:true });
+  await library.developSet(session,[a.id],{ recipe:'neutral', settings:{ light:{ exposure:4.8, contrast:8 } } });
+  const writes = library.stats.sessionWrites;
+  await assert.rejects(library.developSet(session,[a.id,jpeg.id],adjustment),/Invalid Speed Edit/);
+  assert.equal(read(a.id).settings.light.exposure,4.8);
+  assert.equal(library.stats.sessionWrites,writes);
+  assert.equal(await library.history(session,'undo'),null);
+
+  const asShot = { [a.id]:{ temp:5100,tint:4 }, [b.id]:{ temp:6500,tint:-2 } };
+  const adjustTemp = { adjustment:{ control:'wb.temp', delta:100, asShot } };
+  await library.developSet(session,[a.id,b.id],adjustTemp);
+  assert.deepEqual(read(a.id).settings.wb,{ mode:'custom',temp:5200,tint:4 });
+  assert.deepEqual(read(b.id).settings.wb,{ mode:'custom',temp:6600,tint:-2 });
+  await library.history(session,'undo');
+  assert.equal(read(a.id).settings.wb,undefined);
+  assert.equal(read(b.id).settings,null);
+
+  const exposureWrites = library.stats.sessionWrites;
+  await library.developSet(session,[a.id,b.id],adjustment);
+  assert.equal(library.stats.sessionWrites,exposureWrites+1);
+  assert.deepEqual(read(a.id).settings.light,{ exposure:5, contrast:8 });
+  assert.equal(read(b.id).settings.light.exposure,.5);
+  assert.equal((await library.history(session,'undo')).develop,true);
+  assert.equal(read(a.id).settings.light.exposure,4.8);
+  assert.equal(read(b.id).settings,null);
+  assert.equal(read(a.id).tiff,path.join(root,'hand-off.tif'));
+  assert.equal(read(a.id).edited,true);
+  assert.equal(await library.history(session,'undo'),null);
+  await library.history(session,'redo');
+  assert.equal(read(a.id).settings.light.exposure,5);
+  assert.equal(read(b.id).settings.light.exposure,.5);
+  await library.developSet(session,[b.id],{ recipe:'neutral', settings:{ light:{ exposure:.5, contrast:12 } } });
+  await library.history(session,'undo');
+  assert.deepEqual(read(b.id).settings.light,{ contrast:12 });
+  await library.history(session,'redo');
+  assert.deepEqual(read(b.id).settings.light,{ exposure:.5, contrast:12 });
+  await library.forget(session,[b.id]);
+  const undone = await library.history(session,'undo');
+  assert.equal(undone.develop,true);
+  assert.deepEqual(undone.items.map(item=>item.id),[a.id]);
+  assert.equal(read(a.id).settings.light.exposure,4.8);
+  const store = library.get(session).store;
+  await fs.unlink(store);
+  await fs.mkdir(store);
+  await assert.rejects(library.developSet(session,[a.id],adjustment));
+  assert.equal(read(a.id).settings.light.exposure,4.8);
+  assert.equal(await library.history(session,'undo'),null);
+  await fs.rmdir(store);
+  assert.equal((await library.history(session,'redo')).develop,true);
+  assert.equal(read(a.id).settings.light.exposure,5);
+  assert.equal(await fs.readFile(path.join(photos,'a.ARW'),'utf8'),'fixture');
+});
+
 test('batch validation is atomic, deduplicates ids and retains the 500-action cap', async t => {
   const root = await temp(t), photos = path.join(root, 'photos'); await fs.mkdir(photos);
   await fs.writeFile(path.join(photos, 'a.jpg'), 'fixture');

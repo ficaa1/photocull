@@ -12,13 +12,14 @@
     if (!match || Number(match[2]) < 1 || Number(match[2]) > 12 || Number(match[3]) < 1 || Number(match[3]) > 31) throw new Error('Capture date unavailable.');
     return { year: match[1], month: match[2], day: match[3] };
   }
-  function renderName(name, naming, index = 0, { captured, now = new Date() } = {}) {
+  function renderName(name, naming, index = 0, { captured, now = new Date(), photoTokens } = {}) {
     const filename = name.replace(/\.[^.]+$/, ''), extension = name.slice(filename.length);
     const date = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}`;
     const parts = needsCapture(naming.template) ? dateParts(captured) : {};
     const values = { filename, text: naming.text, date, ...parts, capturedate: parts.year ? parts.year + parts.month + parts.day : '' };
     const stem = naming.template.replace(/\{([^{}]+)\}/g, (_token, key) => {
       if (/^seq(?::[1-6])?$/.test(key)) return pad(naming.start + index, Number(key.split(':')[1] || 4));
+      if (photoTokens && BATCH_PHOTO_TOKENS.includes(key)) return renderPhotoToken(key, photoTokens);
       if (!tokens.has(key)) throw new Error('Unknown filename token.');
       return values[key];
     }).trim().replace(/[. ]+$/, '');
@@ -27,7 +28,10 @@
   }
 
   // Capture naming is case-sensitive and separate from the copy/export tokens above.
-  const CAPTURE_TOKENS = Object.freeze(['Name', 'JobName', 'Counter', 'CameraCounter', 'Date', 'Time', 'ISO', 'Shutter', 'Aperture', 'FocalLength', 'Camera', 'Subfolder', 'Original']);
+  const PHOTO_TOKENS = ['Lens', 'FocalLength35mm', 'ParentFolder'];
+  const EXISTING_TOKENS = ['Rating', 'ColorLabel'];
+  const BATCH_PHOTO_TOKENS = Object.freeze([...PHOTO_TOKENS, ...EXISTING_TOKENS]);
+  const CAPTURE_TOKENS = Object.freeze(['Name', 'JobName', 'Counter', 'CameraCounter', 'Date', 'Time', 'ISO', 'Shutter', 'Aperture', 'FocalLength', 'Camera', 'Subfolder', 'Original', ...PHOTO_TOKENS]);
   const METERED = new Set(['ISO', 'Shutter', 'Aperture', 'FocalLength']);
   const invalid = message => Object.assign(new Error(message), { code: 'NAME_INVALID' });
   function parseCaptureTemplate(template) {
@@ -45,6 +49,7 @@
       const width = /^Counter:([1-6])$/.exec(body);
       if (width) parts.push({ token: 'Counter', width: Number(width[1]) });
       else if (CAPTURE_TOKENS.includes(body)) parts.push({ token: body, width: 4 });
+      else if (EXISTING_TOKENS.includes(body)) throw invalid('Rating and Color Label are only available when renaming existing photos.');
       else throw invalid(`Unknown naming token {${body}}.`);
       i = end + 1;
     }
@@ -89,6 +94,14 @@
   }
   // Inserted metadata never contributes a separator, control character or brace.
   const clean = value => String(value).normalize('NFC').trim().replace(/[<>:"/\\|?*\x00-\x1f\x7f{}]+/g, '-').replace(/-{2,}/g, '-');
+  function renderPhotoToken(token, context) {
+    const { lens, focalLength35mm, parentFolder, rating, colorLabel } = context;
+    const values = { Lens: lens, FocalLength35mm: formatFocalToken(focalLength35mm), ParentFolder: parentFolder, Rating: rating, ColorLabel: colorLabel };
+    const labels = { Lens: 'Lens', FocalLength35mm: '35 mm equivalent focal length', ParentFolder: 'Parent folder', Rating: 'Rating', ColorLabel: 'Color label' };
+    const value = values[token];
+    if ((typeof value === 'string' && value.trim()) || (token === 'Rating' && Number.isInteger(value) && value >= 0 && value <= 5)) return clean(value);
+    throw invalid(labels[token] + ' unavailable.');
+  }
   const FORMAT = { ISO: formatIsoToken, Shutter: formatShutterToken, Aperture: formatApertureToken, FocalLength: formatFocalToken };
   // context: jobName, counter, cameraCounter, captureTime (camera wall time), hostTime (frozen fallback),
   // iso, shutter, aperture, focalLength, camera, subfolder, original, extension | extensions.
@@ -126,6 +139,15 @@
           const formatted = FORMAT[token](context[token === 'ISO' ? 'iso' : token[0].toLowerCase() + token.slice(1)]);
           if (formatted) return formatted;
           warnings.push(`${token} unknown`); return 'unknown';
+        }
+        if (PHOTO_TOKENS.includes(token)) {
+          if (preview) {
+            if (token !== 'ParentFolder' || !context.parentFolder) estimated.add(token);
+            const examples = { Lens: 'FE 28-70mm', FocalLength35mm: 50, ParentFolder: 'Capture' };
+            const key = token[0].toLowerCase() + token.slice(1);
+            return renderPhotoToken(token, { ...context, [key]: context[key] || examples[token] });
+          }
+          return renderPhotoToken(token, context);
         }
         if (token === 'Original') {
           if (typeof context.original === 'string' && context.original) return clean(context.original);

@@ -96,10 +96,10 @@ function captureMember(exposureId, memberId, originalName, declaredBytes, provid
 }
 
 function cameraSnapshot(value = {}) {
-  only(value, ['model', 'bodyId', 'firmware', 'captureTime', 'iso', 'shutter', 'aperture', 'focalLength'], 'camera snapshot');
+  only(value, ['model', 'bodyId', 'firmware', 'captureTime', 'iso', 'shutter', 'aperture', 'focalLength', 'lens', 'focalLength35mm'], 'camera snapshot');
   const result = {};
-  for (const key of ['model', 'bodyId', 'firmware', 'captureTime']) if (value[key] !== undefined && value[key] !== null) result[key] = shortText(value[key], 128, key);
-  for (const key of ['iso', 'shutter', 'aperture', 'focalLength']) if (value[key] !== undefined && value[key] !== null) {
+  for (const key of ['model', 'bodyId', 'firmware', 'captureTime', 'lens']) if (value[key] !== undefined && value[key] !== null) result[key] = shortText(value[key], 128, key);
+  for (const key of ['iso', 'shutter', 'aperture', 'focalLength', 'focalLength35mm']) if (value[key] !== undefined && value[key] !== null) {
     if (typeof value[key] === 'number' ? !Number.isFinite(value[key]) : typeof value[key] !== 'string' || value[key].length > 32) fail('UNSUPPORTED', `Invalid ${key}.`, { field: key });
     result[key] = value[key];
   }
@@ -174,7 +174,7 @@ class TetherService {
   // The exposure a file in a capture folder was journaled as, once its size matches what the camera sent.
   captureExposure({ path: file, size }) {
     for (const { shoot, members } of this.ledgers.values()) for (const m of Object.values(members)) {
-      if (m.finalRelPath && ['reserved', 'published', 'ingested'].includes(m.status) && m.receivedBytes === size && this.absolute(shoot, m.finalRelPath) === file) return m.exposureId;
+      if (m.finalRelPath && ['reserved', 'published', 'ingested'].includes(m.status) && m.receivedBytes === size && this.memberPath(shoot, m) === file) return m.exposureId;
     }
     return null;
   }
@@ -211,10 +211,14 @@ class TetherService {
   tx(shootId, work) {
     const run = (this.queues.get(shootId) || Promise.resolve()).catch(() => {}).then(async () => {
       const draft = structuredClone(this.ledger(shootId)), events = [];
-      let result, failure;
-      try { result = await work(draft, events); } catch (error) { if (!error.persist) throw error; failure = error; }
-      await atomicWrite(this.ledgerFile(shootId), JSON.stringify(draft));
-      this.ledgers.set(shootId, draft);
+      let result, failure, committed = false;
+      const commit = async () => {
+        await atomicWrite(this.ledgerFile(shootId), JSON.stringify(draft));
+        this.ledgers.set(shootId, draft);
+        committed = true;
+      };
+      try { result = await work(draft, events, commit); } catch (error) { if (!error.persist) throw error; failure = error; }
+      if (!committed) await commit();
       for (const [event, payload] of events) this.send(event, { v: 1, shootId, ...payload });
       if (events.some(([event]) => event === 'tether-backup-changed')) this.wakeBackups();
       if (failure) throw failure;
@@ -226,6 +230,10 @@ class TetherService {
 
   libraryRoot(shoot) { return shoot.layout === 'session' ? path.join(shoot.canonicalRoot, 'Capture') : shoot.canonicalRoot; }
   absolute(shoot, relative) { return path.join(this.libraryRoot(shoot), ...relative.split('/').filter(Boolean)); }
+  // Camera receipts keep their original capture path after Library moves.
+  memberPath(shoot, member) {
+    return member.libraryRelPath ? path.join(shoot.canonicalRoot, ...member.libraryRelPath.split('/')) : this.absolute(shoot, member.finalRelPath);
+  }
   checkRev(shoot, expected) { if (revision(expected, 'expectedConfigRev') !== shoot.configRev) fail('STALE_REV', 'Tether settings changed elsewhere. Refresh and try again.', { currentRev: shoot.configRev, retryable: true }); }
 
   location(shoot) {
@@ -235,6 +243,62 @@ class TetherService {
   configEvent(ledger) {
     const { shoot } = ledger;
     return ['tether-config-changed', { session: shoot.session, configRev: shoot.configRev, location: this.location(shoot), counters: { ...shoot.counters }, config: structuredClone(shoot.config) }];
+  }
+
+  async verifyLayoutFolder(root, name, expected) {
+    const dir = path.join(root, name), stat = await fs.lstat(dir).catch(() => null);
+    if (!stat?.isDirectory() || stat.isSymbolicLink() || `${stat.dev}:${stat.ino}` !== expected || await fs.realpath(dir).catch(() => null) !== dir)
+      fail('DEST_CHANGED', `The ${name} folder changed or is unavailable.`);
+  }
+
+  movePhotos(shootId, sessionId, ids, from, history = null) {
+    return this.tx(shootId, async (ledger, events, commit) => {
+      const { shoot } = ledger;
+      if (shoot.session !== sessionId || (this.activeShoot !== shootId && (!history || this.activeShoot)))
+        fail('STALE_SESSION', 'Open the tethered shoot before moving photos.');
+      if (shoot.layout !== 'session') fail('UNSUPPORTED', 'Start a tethered shoot with session folders.');
+      if (!shoot.closedAt && this.busy()) fail('CAMERA_BUSY', 'Wait for tethered transfers to finish.');
+      const s = this.library.get(sessionId), destination = from === 'Capture' ? 'Selects' : 'Capture';
+      if (!history && !['Capture', 'Selects'].includes(from)) fail('UNSUPPORTED', 'Choose Capture or Selects.');
+      const verify = async moves => {
+        await this.verifyLayoutFolder(path.dirname(shoot.canonicalRoot), path.basename(shoot.canonicalRoot), shoot.folderId);
+        await this.verifyLayoutFolder(shoot.canonicalRoot, 'Capture', shoot.libraryFolderId);
+        await this.verifyLayoutFolder(shoot.canonicalRoot, 'Selects', shoot.selectsFolderId);
+        for (const dir of new Set(moves.flatMap(move => [path.dirname(move.from), path.dirname(move.to)]))) {
+          if (!['Capture', 'Selects'].includes(this.library.tetherFolder(s.folder, dir)) || await this.isCard(dir))
+            fail('UNSUPPORTED', 'Move photos only between the session folders on this computer.');
+          if (await fs.realpath(dir).catch(() => null) !== dir) fail('DEST_CHANGED', 'A photo folder changed or is unavailable.');
+        }
+      };
+      const persist = async (moves, rev) => {
+        const byPath = new Map(moves.map(move => [move.from, move]));
+        for (const member of Object.values(ledger.members)) {
+          if (member.status !== 'ingested') continue;
+          const move = byPath.get(this.memberPath(shoot, member));
+          if (!move || s.byId.get(move.row.id)?.exposureId !== member.exposureId) continue;
+          if (move.to === this.absolute(shoot, member.finalRelPath)) delete member.libraryRelPath;
+          else member.libraryRelPath = path.relative(shoot.canonicalRoot, move.to).split(path.sep).join('/');
+          const [dev, ino] = move.current.fileId.split(':').map(Number);
+          member.fileIdentity = { bytes: move.current.size, dev, ino };
+          if (member.backup?.sidecarName) {
+            const sidecar = path.join(path.dirname(move.from), member.backup.sidecarName);
+            const target = byPath.get(sidecar)?.to;
+            if (target) member.backup.sidecarName = path.basename(target);
+          }
+        }
+        shoot.libraryRev = rev;
+        await commit();
+      };
+      if (!history && (!Array.isArray(ids) || ids.length > 100_000 || ids.some(id => this.library.item(sessionId, id).tetherFolder !== from)))
+        fail('UNSUPPORTED', 'Select photos in the active session folder.');
+      const { rev, upserts, relocation } = await this.library.relocateTether(sessionId, ids, {
+        shootId, destination: path.join(shoot.canonicalRoot, destination), ...history, verify, persist
+      });
+      const delta = { shootId, session: sessionId, rev, upserts, relocation, removedIds: [], remap: [], firstArrival: false };
+      this.onDelta(delta);
+      events.push(['tether-library-delta', delta]);
+      return delta;
+    });
   }
 
   async directoryIdentity(shoot, relative) {
@@ -329,7 +393,7 @@ class TetherService {
       const saved = (await this.loadLedger(id(resumeShootId, 'resume')).catch(() => null))?.shoot;
       if (saved?.canonicalRoot !== root || saved.folderId !== folderId || saved.layout !== layout) fail('DEST_CHANGED', 'The capture folder changed since this session stopped. Start a new session instead.');
     }
-    let sessionCaptureId = null;
+    let sessionCaptureId = null, selectsFolderId = null;
     if (layout === 'session') {
       if (resumeShootId !== null) {
         await unchanged();
@@ -345,6 +409,7 @@ class TetherService {
         const info = await fs.lstat(dir);
         if (!info.isDirectory() || info.isSymbolicLink()) fail('IO_ERROR', `${dir} exists and is not a folder.`, { field: name });
         if (name === 'Capture') sessionCaptureId = `${info.dev}:${info.ino}`;
+        if (name === 'Selects') selectsFolderId = `${info.dev}:${info.ino}`;
       }
     }
     await unchanged();
@@ -356,7 +421,7 @@ class TetherService {
       ledger = { version: 1, shoot: { shootId, canonicalRoot: root, volumeId: rootIdentity?.volumeId ?? String(stat.dev), folderId, layout, recursive: layout === 'session',
         activeRelDir: '', activeDirId: null, exactShotFolderIds: true, recentRelDirs: [], configRev: 1, libraryRev: 0, nextOrdinal: 1,
         counters: { next: tether.counterStart, resetTo: tether.counterStart, step: tether.counterStep }, lastExposureId: null, lastBodyKey: null, lastCamera: null,
-        config: { jobName: path.basename(root).slice(0, 80) || 'Capture', ...structuredClone(Object.fromEntries(CONFIG_KEYS.map(k => [k, tether[k]]))) },
+        config: { jobName: tether.jobName || path.basename(root).slice(0, 80) || 'Capture', ...structuredClone(Object.fromEntries(CONFIG_KEYS.map(k => [k, tether[k]]))) },
         overlayAsset: null, pinnedRef: null, session: null, createdAt: this.now().toISOString(), closedAt: null },
         exposures: {}, members: {}, requests: {}, claims: {} };
       this.ledgers.set(shootId, ledger);
@@ -370,25 +435,28 @@ class TetherService {
         && await this.directoryIdentity(shoot, shoot.activeRelDir).catch(() => null) === shoot.activeDirId;
       if (!verified) fail('DEST_CHANGED', 'The capture folder changed since this session stopped. Start a new session instead.');
     }
+    if (layout === 'session' && shoot.selectsFolderId && shoot.selectsFolderId !== selectsFolderId) fail('DEST_CHANGED', 'The Selects folder changed since this session stopped.');
     for (const member of Object.values(ledger.members)) if (['reserved', 'published'].includes(member.status) && await this.occupied(shoot, member)) await this.excludeFromPair(ledger, member);
     const sameLibraryRoot = async () => {
       await unchanged();
       const now = await fs.lstat(libraryRoot).catch(() => null);
       if (!now?.isDirectory() || now.isSymbolicLink() || `${now.dev}:${now.ino}` !== captureFolderId) fail('DEST_CHANGED', 'The capture folder was moved or replaced while tethering started. Choose it again.');
+      if (layout === 'session') await this.verifyLayoutFolder(root, 'Selects', selectsFolderId);
     };
     await sameLibraryRoot();
     const current = existingSession ? (() => { try { return this.library.get(id(existingSession, 'session')); } catch { return null; } })() : null;
     // Shot subfolders are the shoot's own choice; a Library already showing subfolders does not change it.
     const scope = layout === 'session' || !!includeShots || shoot.recursive;
-    const opened = current && current.folder === libraryRoot && current.folderId === captureFolderId && (current.recursive || !scope)
-      ? this.library.publicSession(current) : await this.library.openEmptyOrExisting(libraryRoot, scope);
+    const folder = layout === 'session' ? root : libraryRoot;
+    const opened = current && current.folder === folder && current.folderId === folderId && !!current.tetherFolders === (layout === 'session') && (current.recursive || !scope)
+      ? this.library.publicSession(current) : await this.library.openEmptyOrExisting(folder, scope, { tetherFolders: layout === 'session' ? ['Capture', 'Selects'] : null });
     const bound = await this.tx(shoot.shootId, async (draft, events) => {
       const s = draft.shoot;
       await sameLibraryRoot();
       const library = this.library.get(opened.id);
-      if (library.folder !== libraryRoot || library.folderId !== captureFolderId) fail('DEST_CHANGED', 'The capture folder was moved or replaced while tethering started. Choose it again.');
+      if (library.folder !== folder || library.folderId !== folderId) fail('DEST_CHANGED', 'The capture folder was moved or replaced while tethering started. Choose it again.');
       if (!s.backfill || s.closedAt) s.backfill = { startedAt: wallClock(this.now()), synced: {} };
-      Object.assign(s, { session: opened.id, recursive: scope, closedAt: null, ...(layout === 'session' ? { libraryFolderId: captureFolderId } : {}) });
+      Object.assign(s, { session: opened.id, recursive: scope, closedAt: null, ...(layout === 'session' ? { libraryFolderId: captureFolderId, selectsFolderId } : {}) });
       if (s.activeRelDir || s.droppedShotDir || s.recentRelDirs.some(r => r.relative)) s.usedShotFolders = true;
       if (!s.recursive && s.activeRelDir) s.activeRelDir = '';
       const identity = await this.directoryIdentity(s, s.activeRelDir).catch(() => null);
@@ -403,6 +471,10 @@ class TetherService {
         s.backup.availability = 'checking';
         this.retryMembers(draft);
         events.push(this.backupEvent(draft));
+      }
+      if (layout === 'session') for (const item of library.items) {
+        const exposure = draft.exposures[item.exposureId];
+        if (exposure && !library.byId.has(exposure.currentItemId)) exposure.currentItemId = item.id;
       }
       const recoveries = await this.recover(draft, events);
       const session = this.library.get(opened.id);
@@ -606,7 +678,7 @@ class TetherService {
         await this.tx(shoot.shootId, async (draft, events) => {
           const latest = draft.members[member.memberId];
           if (this.activeShoot !== shoot.shootId || draft.shoot.closedAt || draft.shoot.backup?.generation !== backup.generation ||
-              !backupPublished(latest) || latest.finalRelPath !== member.finalRelPath || latest.backup.status !== 'pending') return;
+              !backupPublished(latest) || latest.finalRelPath !== member.finalRelPath || latest.libraryRelPath !== member.libraryRelPath || latest.backup.status !== 'pending') return;
           Object.assign(latest.backup, { status: 'failed', error: error.message, attempts: latest.backup.attempts + 1 });
           events.push(this.backupEvent(draft));
         });
@@ -628,7 +700,7 @@ class TetherService {
     const current = () => {
       const latest = this.ledger(shootId);
       return !this.closing && this.activeShoot === shootId && latest.shoot.backup?.generation === backup.generation &&
-        family.every(m => backupPublished(latest.members[m.memberId]) && latest.members[m.memberId].finalRelPath === m.finalRelPath);
+        family.every(m => backupPublished(latest.members[m.memberId]) && latest.members[m.memberId].finalRelPath === m.finalRelPath && latest.members[m.memberId].libraryRelPath === m.libraryRelPath);
     };
     const checkCurrent = () => { if (!current()) throw new Error('Backup paused.'); };
     const commit = (work, notify = true) => this.tx(shootId, async (draft, events) => {
@@ -653,7 +725,7 @@ class TetherService {
     try {
       const { dir, verify } = await backupDirectory(backup, relative, checkCurrent);
       const images = new Map();
-      for (const m of family) images.set(path.extname(m.finalRelPath), m.sha256 || m.backup.hash || (await hashFile(this.absolute(shoot, m.finalRelPath))).hash);
+      for (const m of family) images.set(path.extname(m.finalRelPath), m.sha256 || m.backup.hash || (await hashFile(this.memberPath(shoot, m))).hash);
       const base = path.basename(sourceStem), reserved = reservedStems(ledger, plan, sourceStem);
       prepared = await publishedReceipts(plan, dir);
       const previousStem = backupStem(base, plan?.suffix);
@@ -673,12 +745,12 @@ class TetherService {
       const options = { temp, verify, checkCurrent, remember, renameExclusive: this.renameExclusive };
       for (const m of family) {
         const file = path.join(dir, stem + path.extname(m.finalRelPath));
-        photos.set(m.memberId, await mirrorFile({ ...options, source: this.absolute(shoot, m.finalRelPath), file, hash: images.get(path.extname(m.finalRelPath)), previous: prepared.get(file) || m.backup }));
+        photos.set(m.memberId, await mirrorFile({ ...options, source: this.memberPath(shoot, m), file, hash: images.get(path.extname(m.finalRelPath)), previous: prepared.get(file) || m.backup }));
       }
       await this.library.flushSidecars();
       const owner = family.find(m => m.role === 'raw' && m.backup.sidecarName) || family.find(m => m.backup.sidecarName);
       if (owner) {
-        const xmp = sidecarPaths(this.absolute(shoot, owner.finalRelPath)).find(file => path.basename(file) === owner.backup.sidecarName);
+        const xmp = sidecarPaths(this.memberPath(shoot, owner)).find(file => path.basename(file) === owner.backup.sidecarName);
         const exists = xmp && await fs.lstat(xmp).catch(error => { if (error.code !== 'ENOENT') throw error; });
         if (exists?.isFile()) sidecar = await mirrorFile({ ...options, source: xmp, file: path.join(dir, stem + '.xmp'), previous: sidecar, sidecar: true });
       }
@@ -717,7 +789,7 @@ class TetherService {
     return this.tx(shootId, async (ledger, events) => {
       const shoot = ledger.shoot;
       this.checkRev(shoot, expectedRev);
-      const { jobName, ...rest } = only(patch, ['jobName', ...CONFIG_KEYS], 'tether config');
+      const { jobName, ...rest } = only(patch, ['jobName', 'counterStart', 'counterStep', ...CONFIG_KEYS], 'tether config');
       const base = { ...structuredClone(TETHER), ...structuredClone(Object.fromEntries(CONFIG_KEYS.map(k => [k, shoot.config[k]]))) };
       const naming = 'namingTemplate' in rest ? validateCaptureTemplate(rest.namingTemplate) : { valid: true };
       if (!naming.valid) fail('NAME_INVALID', naming.error, { field: 'namingTemplate' });
@@ -725,9 +797,11 @@ class TetherService {
       try { next = normalizeTether(rest, base); } catch (error) { fail('UNSUPPORTED', error.message, { field: Object.keys(rest)[0] }); }
       if (jobName !== undefined && (typeof jobName !== 'string' || !jobName.trim() || jobName.length > 80 || /[\x00-\x1f\x7f]/.test(jobName))) fail('NAME_INVALID', 'Enter a job name of 1–80 characters.', { field: 'jobName' });
       shoot.config = { ...shoot.config, ...Object.fromEntries(CONFIG_KEYS.map(k => [k, next[k]])), ...(jobName !== undefined ? { jobName: jobName.trim() } : {}) };
+      if ('counterStart' in rest) shoot.counters.resetTo = next.counterStart;
+      if ('counterStep' in rest) shoot.counters.step = next.counterStep;
       shoot.configRev++;
       events.push(this.configEvent(ledger));
-      return { configRev: shoot.configRev, config: structuredClone(shoot.config) };
+      return { configRev: shoot.configRev, config: structuredClone(shoot.config), counters: { ...shoot.counters } };
     });
   }
 
@@ -751,11 +825,12 @@ class TetherService {
     const { shoot } = this.ledger(shootId);
     only(input, ['jobName', 'namingTemplate', 'relativeShot', 'camera'], 'name preview');
     const relative = input.relativeShot === undefined || input.relativeShot === null ? shoot.activeRelDir : relativeDir(input.relativeShot);
-    const camera = input.camera ? cameraSnapshot(input.camera) : shoot.lastCamera || {};
+    const camera = { ...shoot.lastCamera, ...(input.camera ? cameraSnapshot(input.camera) : {}) };
     const { stem, ...preview } = renderCaptureName(input.namingTemplate ?? shoot.config.namingTemplate, {
       jobName: input.jobName ?? shoot.config.jobName, counter: shoot.counters.next, subfolder: relative.split('/').at(-1) || path.basename(this.libraryRoot(shoot)),
       cameraCounter: shoot.lastBodyKey ? this.cameraCounters.bodies[shoot.lastBodyKey] ?? 0 : null, hostTime: this.now(), camera: camera.model,
-      iso: camera.iso, shutter: camera.shutter, aperture: camera.aperture, focalLength: camera.focalLength }, { preview: true });
+      iso: camera.iso, shutter: camera.shutter, aperture: camera.aperture, focalLength: camera.focalLength,
+      lens: camera.lens, focalLength35mm: camera.focalLength35mm, parentFolder: path.basename(this.absolute(shoot, relative)) }, { preview: true });
     return preview;
   }
 
@@ -957,7 +1032,7 @@ class TetherService {
       if (members.some(m => m.exposureId === exposure.exposureId && m.role === role)) exposure = null;
       else if (exposure.currentItemId) {
         const item = this.sessionItem(ledger.shoot, exposure.currentItemId);
-        const final = existing?.finalRelPath && this.absolute(ledger.shoot, existing.finalRelPath);
+        const final = existing?.finalRelPath && this.memberPath(ledger.shoot, existing);
         const info = final && await fs.lstat(final).catch(() => null);
         separate = !item || item.trashed || !info?.isFile() || info.size !== existing.receivedBytes ||
           (existing.fileIdentity?.ino != null && (existing.fileIdentity.ino !== info.ino || existing.fileIdentity.dev !== info.dev));
@@ -1130,6 +1205,7 @@ class TetherService {
   async reserveStem(ledger, exposure, member, wanted, ext) {
     const shoot = ledger.shoot, dir = this.absolute(shoot, exposure.targetRelDir);
     const taken = await this.takenStems(shoot, dir, exposure.targetDirId, exposure);
+    if (member.separate && exposure.stem && Object.values(ledger.members).some(m => m.exposureId === exposure.exposureId && m.libraryRelPath)) taken.add(fold(exposure.stem));
     for (let n = 1; n < 100_000; n++) {
       const stem = n === 1 ? wanted : `${wanted}-${n}`;
       if (!validStem(stem, ext) || Buffer.byteLength(stem + ext) > 255) fail('NAME_INVALID', 'The capture filename is too long once made unique.');
@@ -1152,6 +1228,15 @@ class TetherService {
     exposure.status = 'needsAttention';
     events.push(['tether-issue', { session: ledger.shoot.session, exposureId: exposure.exposureId, memberId: member.memberId, code, message, retryable, actions }]);
     return Object.assign(coded(code, message, { retryable, actions }), { persist: true });
+  }
+
+  async readNamingMetadata(file, shot) {
+    const tags = await this.exif?.readRaw(file, { readArgs: ['-fast', '-LensModel', '-LensID', '-FocalLengthIn35mmFormat#', '-FocalLength35efl#'] }).catch(() => null);
+    if (!tags) return;
+    const lens = tags.LensModel || tags.LensID;
+    if (typeof lens === 'string' && lens.trim()) shot.lens = lens;
+    const focalLength35mm = Number(tags.FocalLengthIn35mmFormat) || Number(tags.FocalLength35efl);
+    if (focalLength35mm > 0) shot.focalLength35mm = focalLength35mm;
   }
 
   reserve(shootId, memberId, stagedReceipt, shotMetadata = null) {
@@ -1177,14 +1262,17 @@ class TetherService {
       if (shotMetadata && !exposure.shot) exposure.shot = cameraSnapshot(shotMetadata);
       const dir = this.absolute(shoot, exposure.targetRelDir), ext = path.extname(member.originalName);
       if (await this.directoryIdentity(shoot, exposure.targetRelDir).catch(() => null) !== exposure.targetDirId) throw this.hold(ledger, events, member, 'DEST_CHANGED', 'The capture folder changed or is unavailable.', ['retry']);
+      if (Object.values(ledger.members).some(m => m.exposureId === exposure.exposureId && m.libraryRelPath)) member.separate = true;
       let stem;
       if (member.separate || !exposure.stem) {
         let wanted = exposure.stemOverride ?? exposure.stem;
         if (!wanted) {
           const shot = { ...exposure.camera, ...exposure.shot }, policy = exposure.frozenPolicy;
+          if (/\{(?:Lens|FocalLength35mm)\}/.test(policy.namingTemplate)) await this.readNamingMetadata(path.join(shoot.canonicalRoot, member.stageRelPath), shot);
           try {
             wanted = renderCaptureName(policy.namingTemplate, { jobName: policy.jobName, counter: exposure.captureCounter, cameraCounter: exposure.cameraCounter, captureTime: shot.captureTime ?? exposure.captureTime, hostTime: exposure.hostTime,
               iso: shot.iso, shutter: shot.shutter, aperture: shot.aperture, focalLength: shot.focalLength, camera: shot.model, subfolder: exposure.targetRelDir.split('/').at(-1) || path.basename(this.libraryRoot(shoot)),
+              lens: shot.lens, focalLength35mm: shot.focalLength35mm, parentFolder: path.basename(dir),
               original: path.basename(member.originalName, ext), extension: ext, allowedExtensions: SUPPORTED }).stem;
           } catch (error) { throw this.hold(ledger, events, member, 'NAME_INVALID', `Needs name: ${error.message}`, ['repairName']); }
         }

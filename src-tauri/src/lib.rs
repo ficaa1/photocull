@@ -91,6 +91,7 @@ const RENDERER_METHODS: &[&str] = &[
     "export-plan",
     "tether-state",
     "tether-library",
+    "tether-move",
     "tether-config",
     "tether-counter",
     "tether-name-preview",

@@ -77,3 +77,26 @@ test('culling bindings and Compare actions participate in customization and conf
  assert.equal(C.conflicts(C.table,{},'flag-pick',['A'])[0].id,'focus-overlay');
  const compare=fixture('compare');assert.equal(compare.press('z'),'zoom-toggle');assert.equal(compare.press('0',{ctrlKey:true}),'fit');assert.equal(compare.press('p'),'flag-pick');assert.equal(compare.press('ArrowRight'),'navigate-right');
 });
+
+test('Speed Edit bindings select one control in photo workspaces and preserve existing custom keys',()=>{
+  const mappings = { q:'light.exposure', w:'light.contrast', h:'light.highlights', k:'light.shadows',
+    v:'wb.temp', n:'wb.tint', '[':'color.saturation' };
+  for (const [key,control] of Object.entries(mappings)) {
+    const command = C.table.find(c => c.hold === control);
+    assert.ok(command,control);
+    assert.deepEqual(C.conflicts(C.table,{},command.id,command.shortcuts.default,{ defaults:true }),[]);
+    for (const mode of ['develop','review','tether']) {
+      const f = fixture(mode);
+      assert.equal(f.press(key),command.id);
+      assert.equal(f.press(key,{}, { typing:true }),null);
+    }
+    for (const mode of ['grid','compare','stage']) assert.equal(fixture(mode).press(key),null);
+  }
+  const saved = C.migrateCustom({'view-compare':['Q']});
+  assert.deepEqual(saved,{'view-compare':['Q'],'speed-edit-exposure':[]});
+  const custom = C.validateCustom({'speed-edit-exposure':['Shift+Q']});
+  const f = fixture('review',custom);
+  assert.equal(f.press('q'),null);
+  assert.equal(f.press('Q',{ shiftKey:true }),'speed-edit-exposure');
+  assert.throws(()=>C.validateCustom({'speed-edit-exposure':['P']}),/conflict/i);
+});

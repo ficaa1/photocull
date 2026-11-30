@@ -9,6 +9,7 @@ const { descriptive, textFields } = require('./renderer/metadata-filter.js');
 const { DEFAULTS, text } = require('./preferences.cjs');
 const { readXmp, writeXmp, atomicWrite, sidecarPaths, portableDevelop, resolveDevelop, shouldWriteSidecars, normalizeCaptureMetadata } = require('./xmp.cjs');
 const { developState, checkSettings } = require('./develop.cjs');
+const { speedEditSpecs, speedEditChange } = require('./renderer/histogram.js');
 
 const RAW = new Set(['.arw', '.cr2', '.cr3', '.nef', '.nrw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.3fr', '.fff', '.iiq', '.rwl']);
 const JPEG = new Set(['.jpg', '.jpeg']);
@@ -165,6 +166,30 @@ function unindexItem(s, item) {
 }
 
 const developSummary = develop => ({ developed: !!develop?.tiff && !develop?.missing, externalEdit: !!develop?.editedBy && !develop?.missing, editedBy: develop?.editedBy ?? null, tiff: develop?.tiff ?? null, handoffLinked: !!develop?.handoffs.some(r => r.path === develop.tiff && r.linked), handoffMissing: !!develop?.missing, developRevision: develop?.revision ?? 0, recipe: develop?.recipe ?? null, adjusted: !!develop?.settings });
+const developAdjustments = item => ({ recipe: item.develop?.recipe ?? null, settings: item.develop?.settings ?? null });
+function setDevelopAdjustments(item, value, revision = item.develop?.revision) {
+  const missing = item.develop?.missing;
+  item.develop = developState({ ...item.develop, ...value, revision });
+  if (item.develop && missing) item.develop.missing = true;
+}
+function restoreDevelopAdjustment(item, entry, group, redo) {
+  const from = redo ? entry.before : entry.after, to = redo ? entry.after : entry.before;
+  const current = developAdjustments(item);
+  if (isDeepStrictEqual(current, from)) return to;
+  if (!current.settings || current.recipe !== entry.after.recipe) return current;
+  const afterValues = entry.after.settings[group];
+  const fromValues = redo ? entry.beforeValues : afterValues, toValues = redo ? afterValues : entry.beforeValues;
+  const values = { ...current.settings[group] };
+  if (group === 'wb' && !isDeepStrictEqual(values, fromValues)) return current;
+  for (const key of entry.keys) {
+    if (!isDeepStrictEqual(values[key], fromValues[key])) continue;
+    if (Object.hasOwn(toValues, key)) values[key] = toValues[key];
+    else delete values[key];
+  }
+  const settings = { ...current.settings, [group]: values };
+  if (!Object.keys(values).length) delete settings[group];
+  return { ...current, settings };
+}
 
 class Library {
   constructor(dataDir, { settings = () => DEFAULTS, recipeSettings = () => null, onWarning = () => {}, keepSessions = 1, linkedHandoffs = () => new Set(), pairingExclusions = () => [], captureExposure = () => null, embeddedMetadata = async () => ({}), cardRoots = async () => [] } = {}) {
@@ -181,7 +206,7 @@ class Library {
     this.pendingSidecars = new Map(); this.sidecarWrites = Promise.resolve();
   }
 
-  async scan(folder, recursive = false, { removable = false } = {}) {
+  async scan(folder, recursive = false, { removable = false, tetherFolders = null } = {}) {
     const generation = ++this.scanGeneration;
     const superseded = () => this.keepSessions === 1 && generation !== this.scanGeneration;
     await this.flushSidecars();
@@ -210,26 +235,35 @@ class Library {
         }
       }
     };
-    await visit(folder);
+    if (tetherFolders) {
+      for (const name of tetherFolders) {
+        const dir = path.join(folder, name);
+        if (await fs.realpath(dir) !== dir) throw problem(dir);
+        await visit(dir);
+      }
+    } else await visit(folder);
     const stats = await mapLimit(files, 8, async f => {
       try { const s = await fs.stat(f.path); return { ...f, size: s.size, mtimeMs: s.mtimeMs, fileId: `${s.dev}:${s.ino}` }; }
       catch (e) { warnings.push(`${f.name}: ${e.message}`); return null; }
     });
     const items = groupFiles(stats.filter(Boolean), { exclude: exclusionMap(this.pairingExclusions(folder)) });
     let imported = false; const unsynced = [];
-    const store = path.join(this.dataDir, 'sessions', hash(folder + ':' + recursive) + '.json');
+    const store = this.sessionStore(folder, recursive, tetherFolders);
     const existing = [...this.sessions.values()].find(s => s.store === store);
     const previous = this.keepSessions > 1 ? existing : null;
     if (existing) await this.writes.catch(() => {});
     let saved = {};
     try { saved = JSON.parse(await fs.readFile(store, 'utf8')).decisions ?? {}; }
     catch (e) { if (e.code !== 'ENOENT') warnings.push('Saved session could not be read; existing XMP will be used.'); }
+    const captureDecisions = tetherFolders ? { ...await this.savedCaptureDecisions(path.join(folder, 'Capture')), ...saved } : saved;
     await mapLimit(items, 8, async item => {
+      if (tetherFolders) item.tetherFolder = this.tetherFolder(folder, item.path);
       item.removable = removable || protectedRoots.some(root => inside(root, item.path));
       let needsMetadataSync = false;
-      let cached = saved[item.id], valid = cached?.fingerprint === item.fingerprint;
+      const decisions = item.tetherFolder === 'Capture' ? captureDecisions : saved;
+      let cached = decisions[item.id], valid = cached?.fingerprint === item.fingerprint;
       // A RAW published after its JPEG but before the session save still owns the JPEG's capture decisions.
-      const provisional = !valid && item.companion ? saved[hash(item.companion).slice(0, 24)] : null;
+      const provisional = !valid && item.companion ? decisions[hash(item.companion).slice(0, 24)] : null;
       if (provisional?.exposureId && provisional.fingerprint === `${item.companionSize}:${item.companionMtimeMs}::`) { cached = { ...provisional, contentRev: (provisional.contentRev || 0) + 1 }; valid = true; }
       // Likewise a RAW saved alone keeps its decisions once the tether proves the new JPEG is the same exposure.
       else if (!valid && item.companion && cached?.exposureId && cached.fingerprint === `${item.size}:${item.mtimeMs}::`
@@ -284,7 +318,7 @@ class Library {
     if (superseded()) throw new Error('Folder scan was superseded.');
     const root = await fs.stat(folder);
     const session = { id: previous?.id ?? randomUUID(), folder, folderId: `${root.dev}:${root.ino}`, items, byId: new Map(items.map(item => [item.id,item])), store, warnings, recursive, removable: !!removable, undo: [], redo: [], linkedPaths: this.linkedHandoffs(),
-      rev: 0, aliases: new Map(), byPath: new Map(), byGroup: new Map() };
+      rev: 0, tetherFolders, aliases: new Map(), byPath: new Map(), byGroup: new Map() };
     for (const item of items) indexItem(session, item);
     // Image jobs already in flight retain their own file references.
     this.sessions.delete(previous?.id);
@@ -295,11 +329,28 @@ class Library {
     return this.publicSession(session);
   }
 
+  sessionStore(folder, recursive, tetherFolders = null) {
+    return path.join(this.dataDir, 'sessions', hash(folder + ':' + recursive + (tetherFolders ? ':tether' : '')) + '.json');
+  }
+
+  async savedCaptureDecisions(folder) {
+    const read = async recursive => {
+      try { return JSON.parse(await fs.readFile(this.sessionStore(folder, recursive), 'utf8')).decisions ?? {}; }
+      catch { return {}; }
+    };
+    const [narrow, wide] = await Promise.all([read(false), read(true)]);
+    const saved = { ...narrow, ...wide };
+    for (const [id, item] of Object.entries(narrow)) if (item.modified > (saved[id]?.modified || 0)) saved[id] = item;
+    return saved;
+  }
+
+  tetherFolder(folder, file) { return path.relative(folder, file).split(path.sep)[0]; }
+
   publicItem(item) {
     const { id, name, size, raw, companion, flag, rating, color, trashed, source, edited, develop, contentRev, exposureId, ordinal, captureMetadata, sidecarMetadata } = item;
     return { id, name, size, fingerprint: item.fingerprint, modified: item.modified, raw, paired: !!companion, flag, rating, color, trashed: !!trashed, source, edited, ...developSummary(develop), contentRev: contentRev || 0,
       ...(sidecarMetadata ? { sidecarMetadata } : {}), ...metadataState(item),
-      ...(exposureId ? { exposureId, ordinal } : {}), ...(captureMetadata ? { captureMetadata } : {}) };
+      ...(exposureId ? { exposureId, ordinal } : {}), ...(captureMetadata ? { captureMetadata } : {}), ...(item.tetherFolder ? { tetherFolder: item.tetherFolder } : {}) };
   }
 
   publicSession(s) {
@@ -358,10 +409,45 @@ class Library {
     if (!Array.isArray(ids) || !ids.length || ids.length > 100_000) throw new Error('Select photos to rename.');
     const items = [...new Set(ids.map(id => this.item(sessionId, id)))];
     await this.flushSidecars();
-    const plan = await rename.plan(s, items, config, captureDate, undo);
+    const plan = await rename.plan(s, items, config, captureDate, undo, { colors: this.settings().colors });
     const signature = hash(JSON.stringify(plan.rows));
     if (action === 'preview') return { rows: plan.rows, valid: plan.valid, signature };
     if (config?.signature && config.signature !== signature && plan.valid) throw new Error('The preview changed. Review the filenames again.');
+    const result = await this.commitRename(s, items, plan);
+    s.renameUndo = undo ? null : result.reverse;
+    return { items: result.items, canUndo: !!s.renameUndo };
+  }
+
+  async relocateTether(sessionId, ids, { shootId, destination, direction, action, verify, persist }) {
+    const s = this.get(sessionId);
+    if (!s.tetherFolders || s.removable) throw new Error('Start a tethered session with session folders.');
+    const undo = action?.paths;
+    if (undo) ids = [...undo.keys()];
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100_000) throw new Error('Select photos to move.');
+    const items = [...new Set(ids.map(id => this.item(sessionId, id)))];
+    if (items.some(item => item.removable || !action && item.trashed)) throw new Error('Select available photos in the session folders.');
+    await this.flushSidecars();
+    const plan = await rename.plan(s, items, {}, null, undo, { destination, relocating: true });
+    await verify(plan.moves);
+    const result = await this.commitRename(s, items, plan, async () => {
+      await verify(plan.moves);
+      await persist(plan.moves, (s.rev || 0) + 1);
+    });
+    s.rev = (s.rev || 0) + 1;
+    const entry = { relocation: action?.relocation || randomUUID(), shootId, paths: result.reverse };
+    if (action) {
+      const from = direction === 'redo' ? s.redo : s.undo, to = direction === 'redo' ? s.undo : s.redo;
+      from.pop();
+      to.push(entry);
+    } else {
+      s.undo.push(entry);
+      if (s.undo.length > 500) s.undo.shift();
+      s.redo = [];
+    }
+    return { rev: s.rev, upserts: result.items, relocation: entry.relocation };
+  }
+
+  async commitRename(s, items, plan, persist) {
     const paths = new Map(plan.moves.map(m => [m.from, m.to])), reverse = new Map();
     const changedIds = new Set(plan.moves.filter(m => m.from !== m.to).map(m => m.row.id));
     const changed = items.filter(item => changedIds.has(item.id));
@@ -370,7 +456,7 @@ class Library {
       const shared = new Map(rename.sideNames(item).filter(key => plan.owners.get(key)?.size > 1).map(key => [key, plan.owners.get(key)]));
       reverse.set(item.id, { primary: paths.get(item.path), companion: paths.get(item.companion) || null, pairs: new Map(), shared });
       before.set(item, { path: item.path, companion: item.companion, name: item.name, group: item.group, storageId: item.storageId,
-        sidecar: item.sidecar, sidecars: item.sidecars, renameSidecars: item.renameSidecars, exclusiveSidecar: item.exclusiveSidecar, contentRev: item.contentRev });
+        sidecar: item.sidecar, sidecars: item.sidecars, renameSidecars: item.renameSidecars, exclusiveSidecar: item.exclusiveSidecar, contentRev: item.contentRev, tetherFolder: item.tetherFolder });
     }
     const recordIdentities = (committed) => {
       for (const { row, from, to, current, expected, restored, variableFileIds } of plan.moves) {
@@ -394,6 +480,7 @@ class Library {
       for (const item of s.items) indexItem(s, item);
     };
     const cleanup = await rename.execute(plan, async () => {
+      let saved = false;
       try {
         for (const item of changed) {
           const sidecarIndex = item.sidecars.indexOf(item.sidecar);
@@ -402,6 +489,7 @@ class Library {
           item.name = path.basename(item.path);
           item.storageId = hash(item.path).slice(0, 24);
           item.group = groupKey(item.path);
+          if (s.tetherFolders) item.tetherFolder = this.tetherFolder(s.folder, item.path);
           item.sidecars = sidecarPaths(item.path).map((candidate, i) => paths.get(item.sidecars[i]) || candidate);
           item.sidecar = item.sidecars[Math.max(0, sidecarIndex)];
           item.renameSidecars = new Map([...item.renameSidecars].map(([file, stamp]) => [paths.get(file), stamp]));
@@ -411,25 +499,27 @@ class Library {
         recordIdentities(true);
         reindex();
         await this.save(s);
+        saved = true;
+        await persist?.();
       } catch (error) {
         for (const [item, original] of before) Object.assign(item, original);
         reindex();
+        if (saved) await this.save(s).catch(rollbackError => { error.message += '\n' + rollbackError.message; });
         throw error;
       }
     }).catch(error => {
       if (error.code === 'RENAME_RECOVERY') {
-        this.sessions.delete(sessionId);
+        this.sessions.delete(s.id);
         throw coded(error.code, error.message, { sessionClosed: true });
       }
       recordIdentities(false);
       throw error;
     });
-    s.renameUndo = undo ? null : reverse;
     if (cleanup.length) {
       const message = 'Renamed files saved. Could not remove staging files:\n' + cleanup.join('\n');
       s.warnings.push(message); this.onWarning({ session: s.id, message });
     }
-    return { items: changed.map(i => this.publicItem(i)), canUndo: !!s.renameUndo };
+    return { items: changed.map(i => this.publicItem(i)), reverse };
   }
 
   sidecarItem(s, item) {
@@ -515,13 +605,13 @@ class Library {
   // Opens a folder for tethering without rescanning a session that already covers it. Widening a
   // nonrecursive session to recursive carries its decisions by verified path and fingerprint,
   // including ones only ever stored in the session file (writeSidecars: never).
-  async openEmptyOrExisting(folder, recursive = false, { removable = false } = {}) {
+  async openEmptyOrExisting(folder, recursive = false, { removable = false, tetherFolders = null } = {}) {
     folder = await fs.realpath(folder);
-    const covering = [...this.sessions.values()].find(s => s.folder === folder && (s.recursive || !recursive));
+    const covering = [...this.sessions.values()].find(s => s.folder === folder && !!s.tetherFolders === !!tetherFolders && (s.recursive || !recursive));
     if (covering) return this.publicSession(covering);
     await this.flushSidecars(); await this.writes.catch(() => {});
-    const opened = await this.scan(folder, recursive, { removable });
-    if (!recursive) return opened;
+    const opened = await this.scan(folder, recursive, { removable, tetherFolders });
+    if (!recursive || tetherFolders) return opened;
     let narrow = {};
     try { narrow = JSON.parse(await fs.readFile(path.join(this.dataDir, 'sessions', hash(folder + ':false') + '.json'), 'utf8')).decisions ?? {}; } catch {}
     const s = this.get(opened.id), carried = [];
@@ -550,7 +640,7 @@ class Library {
     if (!SUPPORTED.has(path.extname(name).toLowerCase())) throw coded('UNSUPPORTED', `${name}: unsupported capture file type.`);
     const root = await fs.stat(s.folder).catch(() => null);
     if (!root || `${root.dev}:${root.ino}` !== s.folderId) throw coded('DEST_CHANGED', 'The capture folder has changed or is no longer available.');
-    if (await fs.realpath(dir).catch(() => null) !== dir || !inside(s.folder, dir) || !s.recursive && dir !== s.folder) throw coded('DEST_CHANGED', `${name} is outside the open folder.`);
+    if (await fs.realpath(dir).catch(() => null) !== dir || !inside(s.folder, dir) || !s.recursive && dir !== s.folder || s.tetherFolders && this.tetherFolder(s.folder, file) !== 'Capture') throw coded('DEST_CHANGED', `${name} is outside the open folder.`);
     const stat = await fs.lstat(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw coded('IO_ERROR', `${name} is not a regular file.`);
     const receipt = p.fileIdentity;
@@ -660,6 +750,7 @@ class Library {
         unindexItem(s, old); s.byId.delete(old.id); s.items.splice(s.items.indexOf(old), 1); removedIds.push(old.id);
       }
     }
+    if (s.tetherFolders) for (const item of upserts) item.tetherFolder = 'Capture';
     if (upserts.length || remap.length || removedIds.length) {
       s.rev = (s.rev || 0) + 1;
       const touched = upserts.filter(relevant);
@@ -684,26 +775,61 @@ class Library {
     this.pendingSidecars.delete(s.id + ':' + from.id);
   }
 
-  // Develop state (see develop.cjs). Not part of undo: it is edited in the develop view, not by culling keys.
+  // Develop settings and external-editor hand-offs share the per-photo state.
   developGet(sessionId, imageId) {
     const item = this.item(sessionId, imageId);
     const linked = item.develop?.handoffs.some(r => r.path === item.develop.tiff && r.linked) || !!item.develop?.tiff && this.linkedHandoffs().has(path.resolve(item.develop.tiff).toLowerCase());
     return { id: item.id, name: item.name, raw: item.raw, ...(item.develop || { recipe: null, settings: null, tiff: null, editedBy: null }), linked: !!linked, edited: !!item.develop?.editedBy, missing: !!item.develop?.missing };
   }
 
-  async developSet(sessionId, ids, { recipe = null, settings = null } = {}) {
+  async developSet(sessionId, ids, { recipe = null, settings = null, adjustment } = {}) {
     const s = this.get(sessionId);
     if (!Array.isArray(ids) || !ids.length || ids.length > 100_000) throw new Error('Choose photos to develop.');
-    if (recipe !== null && (typeof recipe !== 'string' || recipe.length > 80)) throw new Error('Unknown recipe.');
-    settings = settings === null ? null : checkSettings(settings);
-    const items = [...new Set(ids.map(id => this.item(sessionId, id)))];
-    for (const item of items) {
-      const missing = item.develop?.missing;
-      item.develop = developState({ ...item.develop, recipe, settings, tiff: item.develop?.tiff ?? null, editedBy: item.develop?.editedBy ?? null });
-      if (item.develop && missing) item.develop.missing = true;
+    let items = [...new Set(ids.map(id => this.item(sessionId, id)))], rollback;
+    if (adjustment !== undefined) {
+      const { control, delta, asShot } = adjustment || {};
+      const spec = speedEditSpecs.find(spec => spec.id === control);
+      if (!spec || !Number.isFinite(delta) || Math.abs(delta) > spec.max - spec.min || items.some(item => !item.raw || item.trashed)) throw new Error('Invalid Speed Edit adjustment.');
+      const group = control.split('.')[0], defaultRecipe = this.settings().defaultRecipe;
+      const batch = items.flatMap(item => {
+        const before = developAdjustments(item), wb = group === 'wb' ? asShot?.[item.id] : null;
+        if (group === 'wb' && ![wb?.temp, wb?.tint].every(Number.isFinite)) throw new Error('Photo white balance is unavailable.');
+        const recipe = [before.recipe, defaultRecipe].find(id => id && this.recipeSettings(id)) || 'neutral';
+        const settings = before.settings ?? this.recipeSettings(recipe) ?? {};
+        const next = speedEditChange(spec, settings, wb && { temp:wb.temp, tint:wb.tint }, delta).settings;
+        if (next === settings) return [];
+        const beforeValues = settings[group] || {};
+        const keys = Object.keys(next[group]).filter(key => !isDeepStrictEqual(next[group][key], beforeValues[key]));
+        return [{ id: item.id, before, after: { recipe, settings: checkSettings(next) }, beforeValues, keys }];
+      });
+      if (!batch.length) return { items: [] };
+      const changes = batch.map(entry => {
+        const item = this.item(sessionId, entry.id);
+        const before = item.develop;
+        setDevelopAdjustments(item, entry.after, (item.develop?.revision || 0) + 1);
+        return { item, before, after:item.develop };
+      });
+      items = changes.map(change => change.item);
+      const action = { batch, developGroup:group }, redo = s.redo, emptyRedo = [];
+      s.undo.push(action);
+      const oldest = s.undo.length > 500 ? s.undo.shift() : null;
+      s.redo = emptyRedo;
+      rollback = () => {
+        const index = s.undo.indexOf(action), reverted = [];
+        if (index < 0) return;
+        if (index === s.undo.length - 1 && s.redo === emptyRedo) s.redo = redo;
+        s.undo.splice(index,1);
+        if (oldest && s.undo.length < 500) s.undo.unshift(oldest);
+        for (const { item, before, after } of changes) if (item.develop === after) { item.develop = before; reverted.push(item); }
+        this.changed(s,reverted);
+      };
+    } else {
+      if (recipe !== null && (typeof recipe !== 'string' || recipe.length > 80)) throw new Error('Unknown recipe.');
+      settings = settings === null ? null : checkSettings(settings);
+      for (const item of items) setDevelopAdjustments(item, { recipe, settings });
     }
     this.changed(s, items);
-    await this.save(s);
+    try { await this.save(s); } catch (error) { rollback?.(); throw error; }
     return { items: items.map(item => ({ id: item.id, ...developSummary(item.develop) })) };
   }
 
@@ -829,11 +955,17 @@ class Library {
     const s = this.get(sessionId);
     const from = direction === 'redo' ? s.redo : s.undo;
     const to = direction === 'redo' ? s.undo : s.redo;
-    const action = from.pop();
-    if (!action) return null;
+    const action = from.at(-1);
+    if (!action || action.relocation) return null;
+    from.pop();
     to.push(action);
     const items = (action.batch || [action]).map(entry => {
       const item = this.item(sessionId, entry.id);
+      if (action.developGroup) {
+        const next = restoreDevelopAdjustment(item, entry, action.developGroup, direction === 'redo');
+        if (!isDeepStrictEqual(next, developAdjustments(item))) setDevelopAdjustments(item, next, (item.develop?.revision || 0) + 1);
+        return { id: item.id, ...developSummary(item.develop) };
+      }
       const patch = direction === 'redo' ? entry.after : entry.before;
       if (Object.hasOwn(patch, 'metadataOverrides')) return applyMetadataOverrides(item, patch.metadataOverrides);
       Object.assign(item, patch, { edited: true });
@@ -843,7 +975,7 @@ class Library {
     });
     this.changed(s, items.map(i => this.item(sessionId, i.id)));
     await this.save(s);
-    return action.batch ? { items } : items[0];
+    return action.developGroup ? { items, develop: true } : action.batch ? { items } : items[0];
   }
 
   async exportXmp(sessionId, settings = this.settings()) {
@@ -924,9 +1056,10 @@ class Library {
     for (const id of gone) { const item = s.byId.get(id); if (item) unindexItem(s, item); s.byId.delete(id); }
     for (const [from, to] of s.aliases) if (gone.has(to)) s.aliases.delete(from);
     const keep = actions => actions.flatMap(action => {
+      if (action.relocation) return [...action.paths.keys()].some(id => gone.has(id)) ? [] : [action];
       if (!action.batch) return gone.has(action.id) ? [] : [action];
       const batch = action.batch.filter(entry => !gone.has(entry.id));
-      return batch.length ? [{ batch }] : [];
+      return batch.length ? [{ ...action, batch }] : [];
     });
     s.undo = keep(s.undo); s.redo = keep(s.redo);
     await this.save(s);

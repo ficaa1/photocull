@@ -16,7 +16,7 @@ async function fixture(t, names, removable = false) {
   const session = await lib.scan(dir, false, { removable });
   const ids = session.items.map(i => i.id);
   return { lib, dir, session, ids, run: (action, config = {}, picked = ids) =>
-    lib.batchRename(session.id, picked, config, action, async () => '2026:04:07') };
+    lib.batchRename(session.id, picked, config, action, async () => ({ captured: '2026:04:07', lens: 'FE 24/2.8', focalLength35mm: 36 })) };
 }
 
 test('rename preview formats tokens, plain text and regex with per-row validation', async t => {
@@ -34,6 +34,20 @@ test('rename preview formats tokens, plain text and regex with per-row validatio
   }
   const unchanged = await run('preview');
   assert.equal(unchanged.valid, false); assert.ok(unchanged.rows.every(r => r.unchanged));
+});
+
+test('batch rename uses photo metadata, its parent folder and decisions in case-sensitive tokens', async t => {
+  const { lib, session, ids, run } = await fixture(t, ['one.jpg', 'two.jpg']);
+  await lib.decide(session.id, ids[0], { rating: 4, color: '3' });
+  const template = '{Lens}_{FocalLength35mm}_{ParentFolder}_{Rating}_{ColorLabel}';
+  const selected = await run('preview', { template }, [ids[0]]);
+  assert.equal(selected.valid, true);
+  assert.equal(selected.rows[0].after, 'FE 24-2.8_36mm_photos_4_Green.jpg');
+  assert.equal((await run('preview', { template: '{Rating}-{filename}' }, [ids[1]])).rows[0].after, '0-two.jpg');
+  assert.equal((await run('preview', { template }, [ids[1]])).rows[0].error, 'Color label unavailable.');
+  assert.equal((await run('preview', { template: '{lens}' }, [ids[0]])).rows[0].error, 'Unknown filename token.');
+  const missing = await lib.batchRename(session.id, [ids[0]], { template }, 'preview', async () => ({}));
+  assert.equal(missing.rows[0].error, 'Lens unavailable.');
 });
 
 test('reserved Windows device stems are invalid even with a suffix', async t => {

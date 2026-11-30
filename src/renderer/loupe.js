@@ -153,12 +153,18 @@
       const target = this.el.image;
       const changed = this.item?.id !== item.id || target.dataset.itemId !== item.id;
       if (changed) {
+        this.clearSpeedPreview(false);
         this.abandon(item.id);
         this.item = item; this.shown = null; target.dataset.itemId = item.id;
         this.badge(null);
       }
       this.requestDims(ctx, item);
       this.updateSource();
+      if (this.speedFrame) {
+        if (this.shown !== this.speedFrame) this.display(item, this.speedFrame);
+        this.renderControls(); this.renderNavigator();
+        return;
+      }
       const want = this.want(), stamp = `${ctx.session.id}:${item.id}:${want}:${ctx.revision}`;
       if (target.dataset.stamp === stamp && (target.dataset.complete || Number(target.dataset.generation) === this.generation)) { this.renderControls(); this.renderNavigator(); return; }
       const generation = ++this.generation;
@@ -233,12 +239,26 @@
       for (const url of this.retired) { if (this.el.image.getAttribute('src') === url) this.el.image.removeAttribute('src'); URL.revokeObjectURL(url); }
       this.retired.clear();
     }
+    speedPreview(id, { url, width, height, wb }) {
+      if (this.item?.id !== id) return false;
+      this.release(this.speedFrame);
+      this.speedFrame = { kind:'preview', url, width, height, wb, source:this.sourceFor(this.item), owned:true, info:{ type:'developed' } };
+      this.display(this.item, this.speedFrame);
+      if (!this.el.image.dataset.complete) this.complete(this.item);
+      return true;
+    }
+    clearSpeedPreview(restore = true) {
+      if (!this.speedFrame) return;
+      this.release(this.speedFrame); this.speedFrame = null; this.shown = null;
+      this.el.image.dataset.stamp = '';
+      if (restore && this.item) this.show(this.item);
+    }
     // A developed frame replaces the camera preview as this photo's preview-size rendition.
     develop(item, { url, width, height, wb, stamp }) {
       if (this.item?.id !== item.id) return false;
       this.drop(item.id, 'preview');
       this.store(item.id, { kind: 'preview', url, width, height, wb, owned: true, info: { type: 'developed', stamp } });
-      this.display(item, this.reps.get(item.id).get('preview'));
+      if (!this.speedFrame) this.display(item, this.reps.get(item.id).get('preview'));
       return true;
     }
     // Forgets a developed frame; returns true when the photo on screen needs showing again.
@@ -246,6 +266,7 @@
       if (this.reps.get(id)?.get('preview')?.info?.type !== 'developed') return false;
       this.drop(id, 'preview');
       if (this.item?.id !== id) return false;
+      if (this.speedFrame) return false;
       this.shown = null; this.el.image.dataset.stamp = ''; this.el.previewSource.textContent = 'Finding RAW preview…'; this.badge(null);
       return true;
     }
@@ -255,7 +276,7 @@
     hasAtLeast(id, kind) { return this.repList(id).some(rep => KIND_RANK[rep.kind] >= KIND_RANK[kind]); }
     repList(id) { return [...(this.reps.get(id)?.values() ?? [])]; }
     offer(item) {
-      if (this.item?.id !== item.id) return;
+      if (this.item?.id !== item.id || this.speedFrame) return;
       this.updateSource();
       const choice = chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want());
       if (choice.show && choice.show !== this.shown) this.display(item, choice.show);
@@ -338,6 +359,7 @@
       const full = reps.find(rep => rep.kind === 'full');
       if (full && (!known || longEdge(full) > longEdge(known))) return { size: full, exact: true };
       if (known) return { size: known, exact: true };
+      if (this.item?.id === item.id && this.speedFrame?.source) return this.speedFrame.source;
       const largest = reps.reduce((best, rep) => !best || longEdge(rep) > longEdge(best) ? rep : best, null);
       return largest ? { size: largest, exact: false } : null;
     }
@@ -500,6 +522,7 @@
     // A new folder: back to Fit and forget everything loaded.
     reset() {
       this.prefetcher.set([]); this.abandon(null); clearTimeout(this.timer);
+      this.clearSpeedPreview(false);
       this.dropAll(); this.flushRetired(); this.dims.clear(); this.item = null; this.shown = null; this.lastId = null; this.lastChange = -Infinity; this.direction = 1;
       this.base = 'fit'; this.cancelHand(); this.el.image.dataset.stamp = ''; delete this.el.image.dataset.itemId;
       this.view.reset();

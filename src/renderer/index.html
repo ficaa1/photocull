@@ -69,6 +69,13 @@
         <div class="tether-capture-row"><button id="tether-capture" class="button primary tether-capture" type="button" aria-describedby="tether-capture-reason"><span class="tether-capture-label">Capture <kbd>T</kbd></span><span class="tether-recycle tabular"></span></button><button id="tether-composition-toggle" class="button toggle tether-test-toggle" type="button" aria-pressed="false" title="Test Shot Mode: preview shots here without saving them">Test Shot</button></div>
         <p id="tether-capture-reason" class="subtle small tether-reason" aria-live="polite"></p>
         <p id="tether-destination-warning" class="tether-warning" hidden>Camera Only: choose a destination that sends files to this computer.</p>
+        <div id="tether-session-folders" hidden>
+          <div class="tether-row" role="group" aria-label="Session folder">
+            <button id="tether-folder-capture" class="button toggle" type="button" aria-pressed="true">Capture</button>
+            <button id="tether-folder-selects" class="button toggle" type="button" aria-pressed="false">Selects</button>
+          </div>
+          <button id="tether-move-photo" class="button quiet" type="button">Move to Selects</button>
+        </div>
       </header>
       <div class="tether-dock-tools">
       <details class="tether-tool" open><summary>Exposure &amp; shooting</summary><div class="tether-tool-body">
@@ -141,11 +148,18 @@
         </div></details>
         <details class="tether-tool" id="tether-tool-naming" open><summary>Next Capture Naming</summary><div class="tether-tool-body">
           <div class="field-row"><label for="tether-job-name">Name</label><input id="tether-job-name" maxlength="80" autocomplete="off"></div>
-          <div class="field-row"><label for="tether-format">Format</label><input id="tether-format" maxlength="200" autocomplete="off" spellcheck="false" aria-describedby="tether-sample"></div>
+          <div class="field-row"><label for="tether-format">Format</label><input id="tether-format" maxlength="180" autocomplete="off" spellcheck="false" aria-describedby="tether-sample"></div>
           <div id="tether-tokens" class="tether-tokens" role="group" aria-label="Insert token"></div>
           <p id="tether-sample" class="tether-sample small" aria-live="polite"></p>
           <div class="tether-counter"><label for="tether-counter-next">Next</label><input id="tether-counter-next" type="number" step="1" class="tabular"><label for="tether-counter-step">Step</label><input id="tether-counter-step" type="number" step="1" class="tabular"></div>
           <div class="tether-row"><button id="tether-counter-minus" class="button quiet" type="button" aria-label="Decrease counter">−</button><button id="tether-counter-plus" class="button quiet" type="button" aria-label="Increase counter">+</button><button id="tether-counter-reset" class="button quiet" type="button">Reset</button></div>
+          <div class="field-row"><label for="tether-naming-preset">Preset</label><select id="tether-naming-preset"></select><button id="tether-preset-apply" class="button quiet" type="button">Apply</button></div>
+          <div class="field-row"><label for="tether-preset-name">Preset name</label><input id="tether-preset-name" maxlength="80" autocomplete="off"></div>
+          <div class="tether-row" role="group" aria-label="Manage Capture Naming presets">
+            <button id="tether-preset-save" class="button quiet" type="button">Save as preset</button>
+            <button id="tether-preset-rename" class="button quiet" type="button">Rename</button>
+            <button id="tether-preset-delete" class="button quiet" type="button">Delete</button>
+          </div>
         </div></details>
         <details class="tether-tool" id="tether-tool-adjustments"><summary>Next Capture Adjustments &amp; Metadata</summary><div class="tether-tool-body">
           <div class="field-row"><label for="tether-adjust-mode">Adjustments</label><select id="tether-adjust-mode"><option value="last">Copy from Last</option><option value="primary">Copy from Primary</option><option value="default">Default</option><option value="recipe">Specific Recipe</option></select></div>
@@ -240,7 +254,7 @@
       <div id="empty" class="empty-state">
         <div class="empty-symbol"><svg class="brand-symbol" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9.5 3.4 6 10.4M18.2 5.4l-6 10.4m8.6-4.4h-12m6.9 9.2-6-10.4M5.8 18.6l6-10.4m-8.6 4.4h12"/></svg></div><p class="empty-title">Open a folder or a camera card to start culling</p><button id="empty-open" class="button primary"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span>Open folder</span></button><button data-palette-action="include-subfolders" id="empty-subfolders" class="button" type="button" hidden>Include subfolders</button><p class="empty-hint">Ctrl/Cmd+O opens a folder · Ctrl/Cmd+K finds any command</p>
       </div>
-      <div id="no-matches" class="no-matches" hidden>No matches.<button id="reset-filter" class="text-button">Clear filter</button></div>
+      <div id="no-matches" class="no-matches" hidden><span id="no-matches-message">No matches.</span><button id="reset-filter" class="text-button">Clear filter</button></div>
       <section id="compare" class="compare" hidden aria-label="Compare photographs"></section>
       <section id="review" class="review" hidden aria-label="Photo review">
         <div class="image-stage" id="image-stage">
@@ -413,8 +427,8 @@
     <div class="dialog-header"><h2 id="rename-title">Batch Rename</h2><button id="rename-close" aria-label="Close batch rename">×</button></div>
     <label class="field-row">Naming method<select id="rename-mode"><option value="template">Template</option><option value="find-replace">Find &amp; replace</option><option value="both">Template, then find &amp; replace</option></select></label>
     <div id="rename-template-fields">
-      <label class="field-row">Template<input id="rename-template" value="{filename}" maxlength="180" spellcheck="false"></label>
-      <p class="subtle small">{filename} · {text} · {seq} · {date} · {capturedate} · {year} · {month} · {day}</p>
+      <label class="field-row">Template<input id="rename-template" value="{filename}" maxlength="180" spellcheck="false" aria-describedby="rename-template-tokens"></label>
+      <p id="rename-template-tokens" class="subtle small">{filename} · {text} · {seq} · {date} · {capturedate} · {year} · {month} · {day} · {Lens} · {FocalLength35mm} · {ParentFolder} · {Rating} · {ColorLabel}</p>
       <div class="image-export-grid"><label>Custom text<input id="rename-text" maxlength="80"></label><label>Start sequence<input id="rename-start" type="number" min="1" max="999999999" value="1"></label><label>Sequence digits<input id="rename-padding" type="number" min="1" max="6" value="4"></label></div>
     </div>
     <div id="rename-find-fields" hidden>

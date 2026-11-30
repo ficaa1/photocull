@@ -7,10 +7,16 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 ### Tether
 
 - **Recover from card…** in Tether previews and imports missed Sony ARW and JPEG captures from a mounted card while the shoot stays open. Tether also tries listing all USB storages when the camera reports no logical card volume.
+- Switch between **Capture** and **Selects** in the Tether dock. Move selected photos with their JPEGs and XMP sidecars and undo the move to restore their original paths.
+- Save and reuse named Capture Naming presets. Templates now support lens, 35 mm equivalent focal length and parent folder. Batch Rename also supports rating and color label.
 
 ### Export finished images
 
 - Turn on **Export multiple presets** to create several versions of the same photos in one run. Each preset writes to its own subfolder, and the summary shows what each preset exported, skipped or failed to write.
+
+### Develop
+
+- Hold a **Speed Edit** shortcut and drag or scroll over a RAW photo in Develop, Review or the Tether loupe. See the value as you adjust it and undo the whole gesture in one step.
 
 ## [0.9.8] - 2026-11-27
 

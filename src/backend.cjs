@@ -112,12 +112,12 @@ async function start() {
   const onCard = async (folder, { cameraOnly = false } = {}) => {
     const real = await fs.realpath(folder);
     const within = list => list.some(device => (!cameraOnly || device.camera !== false) && inside(device.root, real));
-    return within(devices.devices) || within(await cards());
+    return !cameraOnly && settings.value.manualCards.some(root => inside(root, real)) || within(devices.devices) || within(await cards());
   };
   // Copying and deleting must not overlap: a copy could read a photo that a
   // deletion is removing. The shell brackets each deletion with
   // deletion-plan (which takes the lock) and deletion-end.
-  let deleting = false, renaming = null;
+  let deleting = false, renaming = null, relocationMessage;
   const recipes = new RecipeStore(settings.folder);
   await recipes.init();
   const bundles = new SettingsBundles(settings, recipes);
@@ -155,32 +155,39 @@ async function start() {
   let importing=false;
   const previewPhoto = photo => photo.develop?.missing ? { ...photo, develop: null } : photo;
   let fileRequests = 0;
-  const renameBatch = async (action, session, ids, config) => {
+  const relocateFiles = async (session, ids, run, { allowedRequests = 0, kind = 'move' } = {}) => {
     if (closing) throw new Error('PhotoCull is closing.');
     requireIdle();
-    requireUntethered('Stop tethering before renaming photos.');
-    if (scans.size || fileRequests) throw new Error('Wait for the current file operation to finish.');
-    const applying = action !== 'preview';
+    if (scans.size || fileRequests > allowedRequests) throw new Error('Wait for the current file operation to finish.');
+    if (!Array.isArray(ids) || ids.length > 100_000) throw new Error('Select photos first.');
     let finish, items;
-    if (applying) renaming = new Promise(resolve => { finish = resolve; });
+    renaming = new Promise(resolve => { finish = resolve; });
+    relocationMessage = kind === 'rename' ? 'Wait for the batch rename to finish.' : 'Wait for the photos to finish moving.';
     try {
       const folder = library.get(session);
-      if (applying && !folder.removable) {
+      if (!folder.removable) {
         const roots = [...new Set([...devices.devices, ...await cards()].map(d => d.root).concat(settings.value.manualCards))];
-        const selected = action === 'undo' ? [...(folder.renameUndo?.keys() || [])] : ids;
-        if (!Array.isArray(selected) || selected.length > 100_000) throw new Error('Select photos to rename.');
-        const photos = selected.map(id => library.item(session, id));
-        if (photos.some(photo => roots.some(root => inside(root, photo.path))))
-          throw new Error('Batch rename is unavailable on camera cards.');
+        const photos = ids.map(id => library.item(session, id));
+        if (photos.some(photo => roots.some(root => inside(root, photo.path)))) throw new Error('Moving or renaming photos is unavailable on camera cards.');
         items = photos;
         await previews.suspendHandoffs(items);
         await Promise.allSettled([...previews.metadataJobs.values(), previews.sources.idle(), previews.renders.queue.idle()]);
       }
-      return await library.batchRename(session, ids, config, action, item => previews.metadata(item).then(m => m.captured));
+      return await run();
     } finally {
       if (items) previews.resumeHandoffs(items);
-      if (finish) { renaming = null; finish(); }
+      renaming = null; finish();
     }
+  };
+  const renameBatch = (action, session, ids, config) => {
+    if (closing) throw new Error('PhotoCull is closing.');
+    requireIdle();
+    requireUntethered('Stop tethering before renaming photos.');
+    if (scans.size || fileRequests) throw new Error('Wait for the current file operation to finish.');
+    const run = () => library.batchRename(session, ids, config, action, item => previews.metadata(item));
+    if (action === 'preview') return run();
+    const selected = action === 'undo' ? [...(library.get(session).renameUndo?.keys() || [])] : ids;
+    return relocateFiles(session, selected, run, { kind: 'rename' });
   };
   const methods = {
     'app-info': async () => ({ name: 'PhotoCull', version: require('../package.json').version, license: 'MIT',
@@ -321,7 +328,13 @@ async function start() {
     'analysis-source': (session,id) => culling.source(session,id),
     'analysis-store': (session,id,key,score) => culling.store(session,id,key,score),
     'keep-sharpest': (session,ids) => deleting ? Promise.reject(new Error('Wait for the deletion to finish.')) : culling.keep(session,ids),
-    'history': (session, direction, fields) => library.history(session, direction, fields),
+    'history': (session, direction, fields, expectedMove) => {
+      const s = library.get(session), action = (direction === 'redo' ? s.redo : s.undo).at(-1);
+      if (expectedMove && action?.relocation !== expectedMove) throw new Error('Undo more recent changes first.');
+      if (!action?.relocation) return library.history(session, direction, fields);
+      const ids = [...action.paths.keys()];
+      return relocateFiles(session, ids, () => tether.movePhotos(action.shootId, session, ids, null, { direction, action }), { allowedRequests: 1 });
+    },
     'metadata': (session, id, kind = 'preview') => previews.metadata(previewPhoto(library.item(session, id)), kind),
     // size: the photo's real oriented pixel size (or null), for loupe zoom percentages.
     'preview-status': async (session, id, kind = 'preview', original = false) => {
@@ -389,10 +402,11 @@ async function start() {
     },
     'deletion-end': () => { deleting = false; },
     'forget': (session, ids) => library.forget(session, ids),
-    // Tethering (src/tether.cjs). The renderer may call only these seven.
+    // Tethering (src/tether.cjs). Camera and ingest methods stay private to the native shell.
     'tether-state': session => tether.state(session),
     'tether-shoots': () => tether.recentShoots(),
     'tether-library': (shootId, session) => tether.libraryState(shootId, session),
+    'tether-move': (shootId, session, ids, from) => relocateFiles(session, ids, () => tether.movePhotos(shootId, session, ids, from)),
     'tether-config': (shootId, configRev, patch) => tether.config(shootId, configRev, patch),
     'tether-counter': (shootId, configRev, op, value) => tether.counter(shootId, configRev, op, value),
     'tether-name-preview': (shootId, input) => tether.namePreview(shootId, input ?? {}),
@@ -487,14 +501,14 @@ async function start() {
     'history', 'metadata', 'preview-status', 'settings', 'save-preset', 'delete-preset', 'preview-settings', 'preview-cache', 'retry-preview',
     'focus', 'visible', 'export-xmp', 'forget', 'stats', 'delete-photos', 'recipes', 'handoff-usage', 'develop-get']);
   const renameConflicts = new Set(['scan', 'open-device', 'copy-picks', 'deletion-plan', 'tether-bind', 'manual-card', 'backup-start',
-    'export-xmp', 'decide', 'decide-many', 'history', 'keep-sharpest', 'develop-set', 'develop-mark', 'handoff-clean',
+    'export-xmp', 'decide', 'decide-many', 'edit-metadata', 'history', 'keep-sharpest', 'develop-set', 'develop-mark', 'handoff-clean',
     'handoff-exported', 'external-edit-decide', 'forget', 'settings-bundle-apply']);
   const sourceReads = new Set(['metadata', 'preview-status', 'retry-preview', 'naming-preview', 'analysis-source', 'analysis-store',
     'export-plan', 'develop-plan', 'develop-context', 'external-edit-proposals', 'batch-rename-preview']);
   const call = async (method, params) => {
     if (renaming && sourceReads.has(method)) await renaming;
     const conflicts = renameConflicts.has(method);
-    if (conflicts && renaming) throw new Error('Wait for the batch rename to finish.');
+    if (conflicts && renaming) throw new Error(relocationMessage);
     if (serverMode && !SERVER_METHODS.has(method)) throw new Error(`${method} is not available on the server.`);
     if(importing && ['settings','save-preset','delete-preset','save-recipe','delete-recipe','duplicate-recipe','import-recipes'].includes(method) && params?.[0] !== undefined)throw new Error('Wait for settings import to finish.');
     if (!Object.hasOwn(methods, method)) throw new Error(`Unknown request: ${method}`);

@@ -10,7 +10,7 @@ const FOLDERS = { mode: 'flat', name: '' };
 const exportLogic = require('./renderer/export.js');
 const { validateCaptureTemplate } = require('./renderer/naming.js');
 const TETHER_GROUPS = ['wb', 'light', 'curve', 'detailColor', 'optics', 'orientation'];
-const TETHER = { version: 1, layout: 'single', namingTemplate: '{Name}-{Counter:4}', counterStart: 1, counterStep: 1,
+const TETHER = { version: 1, layout: 'single', namingTemplate: '{Name}-{Counter:4}', jobName: null, counterStart: 1, counterStep: 1, namingPresets: [],
   adjustments: { mode: 'last', recipeId: null, entireRecipe: true, groups: TETHER_GROUPS },
   metadataPresetId: null, initial: { rating: null, color: null, pick: null },
   follow: { mode: 'whenReady', pauseOnInspect: true, developedReview: false }, chime: false, autoReconnect: true, autoBackfill: true,
@@ -49,6 +49,8 @@ function tetherField(key, value, base) {
   switch (key) {
     case 'layout': return oneOf('single', 'session');
     case 'namingTemplate': { const check = validateCaptureTemplate(value); if (!check.valid) throw new Error(check.error); return value; }
+    case 'jobName': return value === null ? null : captureNamingText(value, 'Enter a job name of 1–80 characters.');
+    case 'namingPresets': return normalizeCaptureNamingPresets(value);
     case 'counterStart': return number(-999999999, 999999999, true);
     case 'counterStep': if (value === 0) fail(); return number(-9999, 9999, true);
     case 'adjustments.mode': return oneOf('default', 'last', 'primary', 'recipe');
@@ -79,6 +81,23 @@ function tetherField(key, value, base) {
   if (/\.(opacity|matte|sensitivity)$/.test(key)) return number(0, 1);
   if (typeof base === 'boolean') { if (typeof value !== 'boolean') fail(); return value; }
   fail();
+}
+function captureNamingText(value, message) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 80 || /[\x00-\x1f\x7f]/.test(value)) throw new Error(message);
+  return value.trim();
+}
+function normalizeCaptureNamingPresets(value) {
+  if (!Array.isArray(value) || value.length > 100) throw new Error('Save up to 100 Capture Naming presets.');
+  const keys = ['name', 'jobName', 'namingTemplate', 'counterStart', 'counterStep'], names = new Set();
+  return value.map(preset => {
+    if (!isPlain(preset) || Object.keys(preset).length !== keys.length || keys.some(key => !Object.hasOwn(preset, key))) throw new Error('Invalid Capture Naming preset.');
+    const name = captureNamingText(preset.name, 'Enter a preset name of 1–80 characters.').normalize('NFC');
+    const folded = name.toLowerCase();
+    if (names.has(folded)) throw new Error('A Capture Naming preset already uses that name.');
+    names.add(folded);
+    const jobName = captureNamingText(preset.jobName, 'Enter a job name of 1–80 characters.');
+    return { name, jobName, ...Object.fromEntries(keys.slice(2).map(key => [key, tetherField(key, preset[key])])) };
+  });
 }
 function mergeTether(value, base, prefix) {
   if (!isPlain(value)) throw new Error('Invalid tether setting: ' + (prefix || 'tether'));

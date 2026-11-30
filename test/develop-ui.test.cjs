@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { smooth, histogramData, zoneAt, dragged, quantize, clippingMask, merge, RenderQueue } = require('../src/renderer/histogram.js');
+const { speedEditSpecs, speedEditMotion, speedEditWheel, speedEditChange } = require('../src/renderer/histogram.js');
 const bins = () => Array(256).fill(0);
 const histogram = () => ({r:bins(),g:bins(),b:bins(),luma:bins(),total:1000});
 test('histogram averages truncate at endpoints and scale against the interior RGB peak', () => {
@@ -27,6 +28,35 @@ test('fine drag is one tenth, accumulates fractions, clamps, and rejects hostile
   assert.equal(dragged(s,99,200,200,false),100);assert.equal(dragged(s,5,NaN,200,false),5);assert.equal(dragged(s,5,20,0,false),5);
   let value=0;for(let i=0;i<10;i++)value=dragged(s,value,.4,200,true);assert.equal(quantize(s,value),0);assert.ok(value>.39);
   assert.equal(quantize(s,NaN),0);assert.equal(quantize({...s,step:.01},.454),.45);
+});
+test('Speed Edit accumulates drag and wheel motion in slider steps and restores the untouched baseline', () => {
+  const exposure = speedEditSpecs.find(spec => spec.id === 'light.exposure');
+  const before = { light:{ exposure:1.25, contrast:4 } };
+  const delta = speedEditMotion(exposure,0,100/exposure.dragPixels,false,1.25);
+  assert.deepEqual(speedEditChange(exposure,before,null,delta),{ settings:{ light:{ exposure:1.75, contrast:4 } }, value:1.75 });
+  let fine = 0;
+  for (let i = 0; i < 7; i++) fine = speedEditMotion(exposure,fine,1/exposure.dragPixels,true,1.25);
+  assert.equal(speedEditChange(exposure,before,null,fine).value,1.25);
+  for (let i = 0; i < 3; i++) fine = speedEditMotion(exposure,fine,1/exposure.dragPixels,true,1.25);
+  assert.equal(speedEditChange(exposure,before,null,fine).value,1.26);
+  const edge = speedEditMotion(exposure,0,900,false,1.25);
+  assert.equal(speedEditChange(exposure,before,null,edge).value,5);
+  assert.equal(speedEditChange(exposure,before,null,speedEditMotion(exposure,edge,-1,false,1.25)).value,4.99);
+  assert.equal(speedEditChange(exposure,before,null,0).settings,before);
+  let wheel = { steps:0, pending:0 };
+  for (let i = 0; i < 3; i++) {
+    wheel = speedEditWheel({deltaMode:0,deltaX:0,deltaY:-25},wheel.pending);
+    assert.equal(wheel.steps,0);
+  }
+  assert.deepEqual(speedEditWheel({deltaMode:0,deltaX:0,deltaY:-25},wheel.pending),{steps:1,pending:0});
+  assert.deepEqual(speedEditWheel({deltaMode:1,deltaX:0,deltaY:3},0),{steps:-1,pending:0});
+});
+test('Speed Edit starts white balance from the photo and keeps its other setting when switching to Custom', () => {
+  const temp = speedEditSpecs.find(spec => spec.id === 'wb.temp');
+  const before = { wb:{ mode:'asShot', temp:6100, tint:-3 } }, asShot = { temp:5076, tint:4.6 };
+  assert.equal(speedEditChange(temp,before,asShot,0).value,5076);
+  assert.deepEqual(speedEditChange(temp,before,asShot,50),{ settings:{ wb:{ mode:'custom',temp:5150,tint:4.6 } },value:5150 });
+  assert.equal(speedEditChange(temp,before,asShot,0).settings,before);
 });
 test('clipping mask preserves normal pixels as transparent and paints black blue / white red', () => {
   assert.deepEqual([...clippingMask([0,0,0,255,255,10,1,255,20,30,40,255])],[0,0,255,210,255,0,0,210,0,0,0,0]);

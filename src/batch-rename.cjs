@@ -9,7 +9,7 @@ const fold = file => path.join(path.dirname(file), path.basename(file).normalize
 const stemOf = file => path.basename(file, path.extname(file));
 const sideNames = item => [...new Set([item.path, item.companion].filter(Boolean).flatMap(sidecarPaths).map(fold))];
 
-function format(config) {
+function format(config, colors) {
   const { mode = 'template', template = '{filename}', text = '', start = 1, padding = 4, find = '', replace = '' } = config;
   if (!['template', 'find-replace', 'both'].includes(mode) || typeof template !== 'string' || template.length > 180 ||
       typeof text !== 'string' || text.length > 80 || !Number.isInteger(start) || start < 1 || start > 999999999 || !Number.isInteger(padding) || padding < 1 || padding > 6)
@@ -35,11 +35,14 @@ function format(config) {
   }
   const naming = { template: template.replaceAll('{seq}', `{seq:${padding}}`), text, start };
   const now = new Date();
-  return async (item, index, captureDate) => {
+  const readsMetadata = needsCapture(template) || /\{(?:Lens|FocalLength35mm)\}/.test(template);
+  return async (item, index, metadata) => {
     let stem = stemOf(item.path);
     if (mode !== 'find-replace') {
-      const captured = needsCapture(template) ? await captureDate(item) : null;
-      stem = renderName(item.name, naming, index, { captured, now }).stem;
+      const { captured, lens, focalLength35mm } = readsMetadata ? await metadata(item) : {};
+      const photoTokens = { lens, focalLength35mm, parentFolder: path.basename(path.dirname(item.path)),
+        rating: item.rating, colorLabel: colors?.find(color => color.id === item.color)?.label };
+      stem = renderName(item.name, naming, index, { captured, now, photoTokens }).stem;
     }
     if (substitute) stem = substitute(stem);
     if (!validStem(stem, path.extname(item.name)) || /^[.]|[. ]$/.test(stem) || Buffer.byteLength(stem + path.extname(item.name)) > 255) throw new Error('Invalid filename.');
@@ -58,10 +61,25 @@ async function directory(dir) {
   return entries;
 }
 
-async function plan(session, items, config, captureDate, undo) {
+function familyKeys(file) {
+  const stem = path.join(path.dirname(file), stemOf(file)), keys = [fold(stem)];
+  if (path.extname(file).toLowerCase() === '.xmp' && path.extname(stem)) keys.push(fold(stem.slice(0, -path.extname(stem).length)));
+  return keys;
+}
+
+async function plan(session, items, config, metadata, undo, { colors, destination, relocating = false } = {}) {
   const root = await fs.stat(session.folder);
   if (`${root.dev}:${root.ino}` !== session.folderId) throw problem(session.folder);
   const existing = new Map(), directories = new Map(), rows = [], moves = [], targets = new Map(), owners = new Map();
+  const families = new Map(), reserved = new Set();
+  async function readDirectory(dir) {
+    if (!directories.has(dir)) {
+      const entries = await directory(dir);
+      directories.set(dir, entries);
+      for (const [key, files] of entries) existing.set(key, files);
+    }
+    return directories.get(dir);
+  }
   const handoffs = new Set([...session.linkedPaths].map(f => f.toLowerCase()));
   for (const item of session.items) {
     if (item.develop?.tiff) handoffs.add(item.develop.tiff.toLowerCase());
@@ -76,36 +94,45 @@ async function plan(session, items, config, captureDate, undo) {
   }
   const selected = new Set(items.map(i => i.id));
   let formatter, configError;
-  try { if (!undo) formatter = format(config); } catch (error) { configError = error.message; }
+  try { if (!undo && !relocating) formatter = format(config, colors); } catch (error) { configError = error.message; }
   for (const [index, item] of items.entries()) {
     const row = { id: item.id, before: item.name, after: '', error: '', unchanged: false };
     rows.push(row);
     try {
       if (configError) throw new Error(configError);
       const dir = path.dirname(item.path);
-      if (!directories.has(dir)) {
-        const entries = await directory(dir);
-        directories.set(dir, entries);
-        for (const [key, paths] of entries) existing.set(key, paths);
-      }
-      const entries = directories.get(dir);
+      const entries = await readDirectory(dir);
       const prior = undo?.get(item.id);
       if (undo && (!prior || prior.primary !== item.path || prior.companion !== item.companion)) throw problem(item.path);
-      const stem = prior ? stemOf(prior.pairs.get(item.path).from) : await formatter(item, index, captureDate);
-      const dest = prior ? prior.pairs.get(item.path).from : path.join(dir, stem + path.extname(item.path));
+      const original = prior?.pairs.get(item.path).from;
+      const targetDir = original ? path.dirname(original) : destination || dir;
+      let stem = original ? stemOf(original) : relocating ? stemOf(item.path) : await formatter(item, index, metadata);
+      if (relocating) {
+        const targetEntries = await readDirectory(targetDir);
+        if ((await fs.stat(dir)).dev !== (await fs.stat(targetDir)).dev) throw new Error('Choose session folders on the same drive.');
+        if (!families.has(targetDir)) families.set(targetDir, new Set([...targetEntries.values()].flat().flatMap(familyKeys)));
+        const taken = families.get(targetDir), base = stem;
+        if (original && (taken.has(fold(path.join(targetDir, stem))) || reserved.has(fold(path.join(targetDir, stem))))) throw new Error('The original filename is in use.');
+        for (let n = 1; !original && (taken.has(fold(path.join(targetDir, stem))) || reserved.has(fold(path.join(targetDir, stem)))); n++) stem = base + '_' + n;
+        reserved.add(fold(path.join(targetDir, stem)));
+      }
+      const dest = original || path.join(targetDir, stem + path.extname(item.path));
       row.after = path.basename(dest);
       row.unchanged = dest === item.path;
       const target = (file, suffix) => {
-        if (prior) return prior.pairs.get(file).from;
-        return row.unchanged ? file : path.join(dir, stem + suffix);
+        if (prior?.pairs.has(file)) return prior.pairs.get(file).from;
+        if (row.unchanged) return file;
+        return path.join(targetDir, relocating && !prior && stem === stemOf(item.path) ? path.basename(file) : stem + suffix);
       };
       const companions = item.companion ? [{ file: item.companion, to: target(item.companion, path.extname(item.companion)),
         expected: { fileId: item.companionFileId, size: item.companionSize, mtimeMs: item.companionMtimeMs } }] : [];
       const files = [{ file: item.path, to: dest, expected: item }, ...companions];
       const sides = new Set(sideNames(item).flatMap(key => entries.get(key) || []));
-      if (sides.size !== item.renameSidecars.size || prior && files.length + sides.size !== prior.pairs.size) throw problem(item.path);
+      if (sides.size !== item.renameSidecars.size || prior && (relocating
+        ? [...prior.pairs.keys()].some(file => !files.some(m => m.file === file) && !sides.has(file))
+        : files.length + sides.size !== prior.pairs.size)) throw problem(item.path);
       for (const file of sides) {
-        if (!item.renameSidecars.has(file) || prior && (!prior.pairs.has(file) || prior.pairs.get(file).invalid)) throw problem(file);
+        if (!item.renameSidecars.has(file) || prior && !relocating && (!prior.pairs.has(file) || prior.pairs.get(file).invalid)) throw problem(file);
         if (owners.get(fold(file)).size > 1) throw new Error('This XMP is shared by multiple photos.');
         const ext = path.extname(file), base = file.slice(0, -ext.length);
         const suffix = fold(base) === fold(path.join(dir, stemOf(item.path))) ? ext : path.extname(base) + ext;
@@ -120,7 +147,7 @@ async function plan(session, items, config, captureDate, undo) {
       }
       for (const member of files) {
         const { file, to } = member;
-        const expected = prior ? prior.pairs.get(file).expected : member.expected;
+        const expected = prior && !relocating ? prior.pairs.get(file).expected : member.expected;
         if (file !== to && (handoffs.has(file.toLowerCase()) || handoffs.has(to.toLowerCase()))) throw new Error('This filename is in use by a Develop hand-off.');
         if (Buffer.byteLength(path.basename(to)) > 255) throw new Error('Filename exceeds the filesystem limit.');
         if (!entries.get(fold(file))?.includes(file) || !matches(await fs.lstat(file), expected)) throw problem(file);
@@ -141,7 +168,7 @@ async function plan(session, items, config, captureDate, undo) {
     const collision = users.size > 1 && (!undo || destinations.has(key)) || existing.get(key)?.some(file => !sources.has(file));
     if (collision) for (const row of users) row.error ||= 'Filename collision.';
   }
-  return { rows, moves, owners, targets, valid: !rows.some(row => row.error) && moves.some(m => m.from !== m.to) };
+  return { rows, moves, owners, targets, reserved, valid: !rows.some(row => row.error) && moves.some(m => m.from !== m.to) };
 }
 
 async function verify(file, expected) {
@@ -151,7 +178,10 @@ async function verify(file, expected) {
 async function verifyTargets(plan) {
   const actual = new Map(), physical = new Map(plan.moves.map(m => [fold(m.to), m.to]));
   for (const dir of new Set(plan.moves.map(m => path.dirname(m.to)))) {
-    for (const [key, files] of await directory(dir)) actual.set(key, files);
+    for (const [key, files] of await directory(dir)) {
+      if (plan.reserved.size && !physical.has(key) && files.some(file => familyKeys(file).some(stem => plan.reserved.has(stem)))) throw new Error(`Filename collision: ${key}`);
+      actual.set(key, files);
+    }
   }
   for (const key of plan.targets.keys()) {
     const entries = actual.get(key) || [], file = physical.get(key);

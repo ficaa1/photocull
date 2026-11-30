@@ -373,15 +373,16 @@ class PreviewService {
     const key = this.baseKey(item);
     if (!this.metadataJobs.has(key)) {
       const job = (async () => {
-        const file=path.join(this.cacheDir,key+'.metadata-v5.json');
+        const file=path.join(this.cacheDir,key+'.metadata-v6.json');
         try { return JSON.parse(await fs.readFile(file,'utf8')); } catch {}
-        const tags=await this.exif.readRaw(item.path, { readArgs: ['-fast', '-MIMEType', '-Error', '-Warning', '-Make', '-Model', '-SerialNumber', '-InternalSerialNumber', '-LensModel', '-FocalLength#', '-XMP-dc:Title', '-XMP-dc:Description', '-XMP-dc:Creator', '-XMP-dc:Rights', '-XMP-dc:Subject',
+        const tags=await this.exif.readRaw(item.path, { readArgs: ['-fast', '-MIMEType', '-Error', '-Warning', '-Make', '-Model', '-SerialNumber', '-InternalSerialNumber', '-LensModel', '-LensID', '-FocalLength#', '-FocalLengthIn35mmFormat#', '-FocalLength35efl#', '-XMP-dc:Title', '-XMP-dc:Description', '-XMP-dc:Creator', '-XMP-dc:Rights', '-XMP-dc:Subject',
           '-IPTC:ObjectName', '-IPTC:Caption-Abstract', '-IPTC:By-line', '-IPTC:CopyrightNotice', '-IPTC:Keywords', '-Artist', '-ImageDescription', '-Copyright', '-FNumber', '-ExposureTime', '-ISO', '-Flash', '-FlashExposureComp', '-DateTimeOriginal', '-SubSecTimeOriginal', '-OffsetTimeOriginal', '-ImageWidth', '-ImageHeight', '-ExifImageWidth', '-ExifImageHeight', '-Orientation#', '-DefaultCropOrigin', '-DefaultCropSize', '-FocusLocation', '-FocusLocation2', '-FocusFrameSize#', '-FocalPlaneAFPoint*', '-AFPointsUsed', '-AFCoordinatesAvailable#', '-AFImageWidth', '-AFImageHeight', '-AFAreaXPosition*', '-AFAreaYPosition*', '-AFAreaWidth*', '-AFAreaHeight*', '-AFPointsInFocus', '-FocusPixel', '-AFPointSelected#', '-AFPointPosition#'] });
         const failure = tags.errors?.[0] || tags.warnings?.find(message => !/^\[minor\]/i.test(message));
         if (failure || !tags.MIMEType?.startsWith('image/')) throw new Error(failure || 'Could not read image metadata.');
         const focal = Number(tags.FocalLength);
-        const data={index:fromExif(tags),camera:[tags.Make,tags.Model].filter(Boolean).join(' '),cameraKey:[tags.Make,tags.Model,tags.SerialNumber || tags.InternalSerialNumber].filter(Boolean).join(':'),lens:tags.LensModel || '',
+        const data={index:fromExif(tags),camera:[tags.Make,tags.Model].filter(Boolean).join(' '),cameraKey:[tags.Make,tags.Model,tags.SerialNumber || tags.InternalSerialNumber].filter(Boolean).join(':'),lens:tags.LensModel || (typeof tags.LensID === 'string' ? tags.LensID : ''),
           focalLength:Number.isFinite(focal) && focal > 0 ? `${Math.round(focal * 10) / 10} mm` : String(tags.FocalLength || ''),aperture:tags.FNumber ? `f/${tags.FNumber}` : '',shutter:String(tags.ExposureTime || ''),iso:tags.ISO || '',
+          focalLength35mm: Number(tags.FocalLengthIn35mmFormat) || Number(tags.FocalLength35efl) || null,
           flash:String(tags.Flash || ''),
           flashFired:tags.Flash ? (/\bfired\b/i.test(String(tags.Flash)) && !/\bdid not fire\b/i.test(String(tags.Flash))) : null,
           flashComp:tags.FlashExposureComp === undefined || tags.FlashExposureComp === null ? '' : String(tags.FlashExposureComp),

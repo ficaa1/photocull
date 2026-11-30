@@ -78,9 +78,15 @@
   add('tether-focus-mask','Toggle focus mask','Tether',['M'],['review','tether']);
   add('tether-exposure-warning','Toggle exposure warning','Tether',['J'],['tether','tether-review','stage']);
   add('tether-jump-latest','Jump to latest capture','Tether',['Y'],TETHER);
+  add('tether-move-selects','Move to Selects / Capture','Tether',['/'],['tether'],{desktop:true});
   for(const [id,title,desktop] of [['tether-start','Start tethered session…',true],['tether-stop','Stop tethered session',true],['tether-aids','Configure composition and review aids…'],['tether-follow-pause','Pause / resume following new captures'],['tether-pin-reference','Pin reference shot for Compare'],['tether-new-shot','New capture shot folder…',true],['tether-guides-toggle','Toggle composition guides'],['tether-aspect-toggle','Toggle aspect ratio mask'],['tether-af','Autofocus (AF-On)',true],['tether-counter-reset','Reset capture counter',true],['tether-composition','Toggle Test Shot (Composition) Mode',true]])
     add(id,title,'Tether',[],TETHER,desktop?{desktop:true}:{});
   add('wb-pick','White balance eyedropper','Develop',[],['develop','tether'],{desktop:true});
+  for (const [name, title, key, hold] of [
+    ['exposure','Exposure','Q','light.exposure'], ['contrast','Contrast','W','light.contrast'],
+    ['highlights','Highlights','H','light.highlights'], ['shadows','Shadows','K','light.shadows'],
+    ['temperature','Temperature','V','wb.temp'], ['tint','Tint','N','wb.tint'], ['saturation','Saturation','[','color.saturation']
+  ]) add('speed-edit-'+name, 'Speed Edit '+title+' (hold)', 'Develop', [key], ['develop','review','tether'], { hold, desktop:true, ignoreShift:true });
   function normalize(binding) {
     if (typeof binding !== 'string' || !binding || binding.length>80) throw new Error('Invalid shortcut.');
     const parts=binding.split('+'), key=parts.pop() || '+', mods=new Set(parts.filter(Boolean).map(p=>({Control:'Ctrl',Command:'Meta',Cmd:'Meta',Option:'Alt'}[p]||p)));
@@ -129,12 +135,12 @@
     for(const id of Object.keys(out))if(table.some(c=>c.id===id)&&conflicts(table,out,id,out[id]).length)throw new Error('Shortcut conflict for '+id+'.');
     return out;
   }
-  // A saved binding takes precedence over defaults introduced by tethering or slideshow.
+  // A saved binding takes precedence over defaults introduced by newer commands.
   function migrateCustom(value) {
     let custom;
     try{custom=Object.fromEntries(Object.entries(value).map(([id,keys])=>[id,[...new Set(keys.map(normalize))]]));}catch{return validateCustom(value);}
     for(const id of Object.keys(custom))if(table.some(c=>c.id===id))
-      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.id.startsWith('tether-') || clash.id==='slideshow')&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
+      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.hold || clash.id.startsWith('tether-') || clash.id==='slideshow')&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
     return validateCustom(custom);
   }
   function fuzzy(query,text) {
