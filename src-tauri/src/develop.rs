@@ -16,14 +16,14 @@ use lightcraft_engine::export::{
 };
 use lightcraft_lensdb::LensDb;
 use lightcraft_pipeline::{RenderRequest, SourceInfo, StageCache};
-use lightcraft_raster::{Rgb32f, Rgba8};
+use lightcraft_raster::{Image, Plane, Rgb32f, Rgba8};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::backend::Backend;
-use crate::export_encode::{self, ExtraOptions};
+use crate::export_encode::{self, CheckCancelled, ExtraOptions};
 use crate::export_icc::{self, TargetProfile};
 
 /// Preview sizes: a quick one while a slider moves, a sharper one once it settles.
@@ -43,7 +43,10 @@ pub struct Engine {
     lens_db: Mutex<Option<Arc<LensDb>>>,
     lens_downloading: AtomicBool,
     cancel: Arc<AtomicBool>,
+    latest_proof: AtomicU64,
     cancelled_proof: AtomicU64,
+    export_work: Arc<tokio::sync::Mutex<()>>,
+    exporting: AtomicBool,
     busy: AtomicBool,
 }
 
@@ -256,7 +259,10 @@ impl Engine {
             lens_db: Mutex::default(),
             lens_downloading: AtomicBool::new(false),
             cancel: Arc::default(),
+            latest_proof: AtomicU64::new(0),
             cancelled_proof: AtomicU64::new(0),
+            export_work: Arc::default(),
+            exporting: AtomicBool::new(false),
             busy: AtomicBool::new(false),
         }
     }
@@ -285,6 +291,21 @@ impl Engine {
 
     pub(crate) fn reserve_file_job(&self) -> Result<Busy<'_>, String> {
         Busy::take(&self.busy)
+    }
+
+    pub(crate) fn cancel_proofs(&self) {
+        self.cancelled_proof
+            .fetch_max(self.latest_proof.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    async fn begin_export(
+        &self,
+    ) -> Result<(Busy<'_>, Busy<'_>, tokio::sync::OwnedMutexGuard<()>), String> {
+        let busy = self.reserve_file_job()?;
+        let exporting = Busy::take(&self.exporting)?;
+        self.cancel.store(false, Ordering::SeqCst);
+        self.cancel_proofs();
+        Ok((busy, exporting, self.export_work.clone().lock_owned().await))
     }
 
     pub fn clear_photo_cache(&self) {
@@ -938,6 +959,50 @@ fn resize_rgba(img: &Rgba8, w: usize, h: usize) -> Rgba8 {
     out
 }
 
+fn resize_working(
+    image: Rgb32f,
+    alpha: Option<Plane>,
+    resize: Option<Resize>,
+) -> (Rgb32f, Option<Plane>) {
+    use lightcraft_raster::resample::{resize as resample, Filter};
+    let Some(resize) = resize else {
+        return (image, alpha);
+    };
+    let (width, height) = resize.apply(image.width as f64, image.height as f64);
+    if (width, height) == (image.width, image.height) {
+        return (image, alpha);
+    }
+    let Some(alpha) = alpha else {
+        return (resample(&image, width, height, Filter::Lanczos3), None);
+    };
+    let premultiplied = Image {
+        width: image.width,
+        height: image.height,
+        data: image
+            .data
+            .into_iter()
+            .zip(alpha.data)
+            .map(|([r, g, b], a)| {
+                let a = a.clamp(0.0, 1.0);
+                [r * a, g * a, b * a, a]
+            })
+            .collect(),
+    };
+    let resized = resample(&premultiplied, width, height, Filter::Lanczos3);
+    drop(premultiplied);
+    let mut image = Rgb32f::new(width, height);
+    let mut alpha = Plane::new(width, height);
+    for ((rgb, coverage), [r, g, b, a]) in
+        image.data.iter_mut().zip(&mut alpha.data).zip(resized.data)
+    {
+        if a > 1e-6 {
+            *rgb = [r / a, g / a, b / a];
+        }
+        *coverage = a.clamp(0.0, 1.0);
+    }
+    (image, Some(alpha))
+}
+
 /// Convert decoded, already finished pixels without running the develop tone/color pipeline again.
 fn encode_finished(
     bytes: &[u8],
@@ -945,10 +1010,12 @@ fn encode_finished(
     extra: &crate::export_encode::ExtraOptions,
     meta: Option<&lightcraft_meta::Metadata>,
     profile: Option<&TargetProfile>,
+    check: CheckCancelled<'_>,
 ) -> Result<Vec<u8>, String> {
     use lightcraft_engine::export::{DeepImage, DeepSamples};
-    let decoded =
+    let mut decoded =
         lightcraft_codecs::decode(bytes, Default::default()).map_err(|e| e.to_string())?;
+    check()?;
     let orientation = lightcraft_geom::Orientation::from_exif(decoded.orientation);
     // Profileless Dehancer TIFFs are interpreted as sRGB by the decoder. Honor a real ICC when present.
     if profile.is_none()
@@ -956,6 +1023,7 @@ fn encode_finished(
         && o.effective_space() == OutputSpace::Srgb
     {
         let img = decoded.to_srgb8().into_oriented(orientation);
+        check()?;
         let img = match o.resize {
             Some(r) => {
                 let (w, h) = r.apply(img.width as f64, img.height as f64);
@@ -963,22 +1031,26 @@ fn encode_finished(
             }
             None => img,
         };
-        return crate::export_encode::encode_pixels(&img, o, extra, meta);
+        check()?;
+        return export_encode::encode_pixels(&img, o, extra, meta, check);
     }
+    // Lightcraft composites any alpha left on the decoded image into the working RGB.
+    let alpha = if profile.is_some()
+        && (matches!(o.format, ExportFormat::Png | ExportFormat::Tiff)
+            || o.format == ExportFormat::Jxl && o.jxl_lossless)
+    {
+        decoded
+            .alpha
+            .take()
+            .map(|alpha| alpha.into_oriented(orientation))
+    } else {
+        None
+    };
     let img = decoded.to_working().into_oriented(orientation);
     drop(decoded);
-    let img = match o.resize {
-        Some(r) => {
-            let (w, h) = r.apply(img.width as f64, img.height as f64);
-            lightcraft_raster::resample::resize(
-                &img,
-                w,
-                h,
-                lightcraft_raster::resample::Filter::Lanczos3,
-            )
-        }
-        None => img,
-    };
+    check()?;
+    let (img, alpha) = resize_working(img, alpha, o.resize);
+    check()?;
     if let Some(profile) = profile {
         let deep = DeepImage {
             width: img.width,
@@ -986,7 +1058,15 @@ fn encode_finished(
             space: OutputSpace::Rec2020,
             samples: DeepSamples::F32(img.data.into_flattened()),
         };
-        return crate::export_encode::encode_profile(&deep, o, extra, profile, meta);
+        return export_encode::encode_profile(
+            &deep,
+            alpha.as_ref(),
+            o,
+            extra,
+            profile,
+            meta,
+            check,
+        );
     }
     let space = o.effective_space();
     let matrix = space.from_working();
@@ -1025,9 +1105,9 @@ fn encode_finished(
         samples,
     };
     if o.effective_depth() == OutputDepth::U8 {
-        crate::export_encode::encode_pixels(&deep.to_rgba8(), o, extra, meta)
+        export_encode::encode_pixels(&deep.to_rgba8(), o, extra, meta, check)
     } else {
-        crate::export_encode::encode_deep(&deep, o, extra, meta)
+        export_encode::encode_deep(&deep, o, extra, meta, check)
     }
 }
 
@@ -1138,6 +1218,79 @@ fn publish_export(partial: &Path, dest: &Path, overwrite: bool) -> Result<(), St
     }
 }
 
+pub(crate) async fn export_card_roots(backend: &Backend) -> Result<Vec<PathBuf>, String> {
+    #[derive(Deserialize)]
+    struct Device {
+        root: PathBuf,
+        camera: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot {
+        devices: Vec<Device>,
+    }
+    let snapshot: Snapshot = serde_json::from_value(backend.call("devices", json!([])).await?)
+        .map_err(|e| e.to_string())?;
+    let settings = backend.call("settings", json!([])).await?;
+    let mut roots: Vec<PathBuf> =
+        serde_json::from_value(settings["manualCards"].clone()).map_err(|e| e.to_string())?;
+    roots.extend(
+        snapshot
+            .devices
+            .into_iter()
+            .filter(|d| d.camera != Some(false))
+            .map(|d| d.root),
+    );
+    roots.retain(|root| root.is_absolute());
+    Ok(roots)
+}
+
+fn resolve_export_folder(folder: &Path) -> Result<PathBuf, String> {
+    match dunce::canonicalize(folder) {
+        Ok(resolved) => Ok(resolved),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = folder.parent().ok_or_else(|| e.to_string())?;
+            Ok(resolve_export_folder(parent)?
+                .join(folder.file_name().ok_or("Invalid export folder.")?))
+        }
+        Err(e) => Err(format!("{}: {e}", folder.display())),
+    }
+}
+
+async fn resolved_card_roots(backend: &Backend) -> Result<Arc<Vec<PathBuf>>, String> {
+    let mut roots = export_card_roots(backend).await?;
+    let resolved = roots
+        .iter()
+        .filter_map(|root| resolve_export_folder(root).ok())
+        .collect::<Vec<_>>();
+    roots.extend(resolved);
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(Arc::new(roots))
+}
+
+fn checked_export_folder(folder: &Path, card_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let on_card = |dir: &Path| {
+        card_roots.iter().any(|root| {
+            dir.starts_with(root)
+                || cfg!(windows)
+                    && dir.ancestors().any(|parent| {
+                        parent
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&root.to_string_lossy())
+                    })
+        })
+    };
+    let error = "Choose a destination that isn't on a camera card.";
+    if on_card(folder) {
+        return Err(error.into());
+    }
+    let resolved = resolve_export_folder(folder)?;
+    if on_card(&resolved) {
+        return Err(error.into());
+    }
+    Ok(resolved)
+}
+
 /// Exports photos to the given destinations (planned by the Node backend). Existing files follow `conflict`:
 /// "skip" leaves them, "overwrite" replaces them; unique names are planned beforehand.
 #[tauri::command]
@@ -1151,8 +1304,8 @@ pub async fn export_photos(
     overwrite: bool,
     metadata_overrides: Option<Value>,
 ) -> Result<Value, String> {
-    let _busy = engine.reserve_file_job()?;
-    engine.cancel.store(false, Ordering::SeqCst);
+    let (_busy, _exporting, _work) = engine.begin_export().await?;
+    let card_roots = resolved_card_roots(&backend).await?;
     let (options, profile) = blocking(move || {
         let profile = export_icc::prepare(&options)?;
         Ok((options, profile))
@@ -1161,6 +1314,7 @@ pub async fn export_photos(
     check_export_destinations(
         items.iter().map(|item| item.dest.as_str()),
         profile.iter().map(|p| p.path.as_path()),
+        &card_roots,
     )?;
     let (results, exported) = run_export(
         &app,
@@ -1172,6 +1326,7 @@ pub async fn export_photos(
             options,
             overwrite,
             profile,
+            card_roots,
         },
         metadata_overrides,
         None,
@@ -1197,8 +1352,8 @@ pub async fn export_photo_batch(
     {
         return Err("Invalid export preset batch.".into());
     }
-    let _busy = engine.reserve_file_job()?;
-    engine.cancel.store(false, Ordering::SeqCst);
+    let (_busy, _exporting, _work) = engine.begin_export().await?;
+    let card_roots = resolved_card_roots(&backend).await?;
     let (presets, profiles) = blocking(move || {
         let profiles = export_icc::prepare_batch(presets.iter().map(|p| &p.options))?;
         Ok((presets, profiles))
@@ -1212,6 +1367,7 @@ pub async fn export_photo_batch(
             .iter()
             .flatten()
             .map(|profile| profile.path.as_path()),
+        &card_roots,
     )?;
     let preset_count = presets.len();
     let mut completed = Vec::with_capacity(preset_count);
@@ -1238,6 +1394,7 @@ pub async fn export_photo_batch(
             options: preset.options,
             overwrite: preset.overwrite,
             profile,
+            card_roots: Arc::clone(&card_roots),
         };
         match run_export(
             &app,
@@ -1283,10 +1440,11 @@ pub async fn export_photo_batch(
 fn check_export_destinations<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     profile_paths: impl IntoIterator<Item = &'a Path>,
+    card_roots: &[PathBuf],
 ) -> Result<(), String> {
     let protected: std::collections::HashSet<_> = profile_paths
         .into_iter()
-        .map(|p| p.to_string_lossy().to_lowercase())
+        .map(|p| dunce::simplified(p).to_string_lossy().to_lowercase())
         .collect();
     let mut destinations = std::collections::HashSet::new();
     for file in paths {
@@ -1295,8 +1453,7 @@ fn check_export_destinations<'a>(
             return Err("Export destinations must be absolute and unique.".into());
         }
         let parent = dest.parent().ok_or("Invalid export destination.")?;
-        let resolved = std::fs::canonicalize(parent)
-            .unwrap_or_else(|_| parent.to_path_buf())
+        let resolved = checked_export_folder(parent, card_roots)?
             .join(dest.file_name().ok_or("Invalid export filename.")?);
         let key = resolved.to_string_lossy().to_lowercase();
         if protected.contains(&key) {
@@ -1350,6 +1507,7 @@ struct ExportJob {
     options: Value,
     overwrite: bool,
     profile: Option<Arc<TargetProfile>>,
+    card_roots: Arc<Vec<PathBuf>>,
 }
 
 struct PreparedExport {
@@ -1437,6 +1595,7 @@ struct EncodedExport {
 }
 
 struct ProofJob<'a> {
+    latest: &'a AtomicU64,
     cancelled: &'a AtomicU64,
     request_id: u64,
     screen_edge: u32,
@@ -1444,7 +1603,9 @@ struct ProofJob<'a> {
 
 impl ProofJob<'_> {
     fn check(&self) -> Result<(), String> {
-        if self.cancelled.load(Ordering::Relaxed) == self.request_id {
+        if self.cancelled.load(Ordering::SeqCst) >= self.request_id
+            || self.latest.load(Ordering::SeqCst) > self.request_id
+        {
             return Err("Proof cancelled.".into());
         }
         Ok(())
@@ -1512,6 +1673,7 @@ impl PreparedExport {
         };
         check()?;
         let source = std::fs::read(&ctx.file).map_err(|e| format!("{}: {e}", ctx.file))?;
+        check()?;
         let meta = lightcraft_meta::extract(&source);
         let profile = self.profile.as_deref();
         let (bytes, size, capped, meta) = if edited || !ctx.raw {
@@ -1534,13 +1696,16 @@ impl PreparedExport {
             };
             let (o, size, capped) = options(native)?;
             let meta = export_metadata(meta, &o, metadata_overrides, size);
-            let bytes = encode_finished(&data, &o, &self.extra, meta.as_ref(), profile)?;
+            check()?;
+            let bytes = encode_finished(&data, &o, &self.extra, meta.as_ref(), profile, &check)?;
             (bytes, size, capped, meta)
         } else {
             drop(source);
             check()?;
             let photo = engine.photo(Path::new(&ctx.file))?;
+            check()?;
             let (src, info) = photo.source(usize::MAX)?;
+            check()?;
             let settings = settings_for(&info, settings)?;
             let native = lightcraft_pipeline::native_output_size(src.width, src.height, &settings);
             let (o, size, capped) = options(native)?;
@@ -1555,9 +1720,17 @@ impl PreparedExport {
                     .deep
                     .as_ref()
                     .ok_or("ICC export needs a full-precision render.")?;
-                export_encode::encode_profile(deep, &o, &self.extra, profile, meta.as_ref())?
+                export_encode::encode_profile(
+                    deep,
+                    None,
+                    &o,
+                    &self.extra,
+                    profile,
+                    meta.as_ref(),
+                    &check,
+                )?
             } else {
-                export_encode::encode_rendered(&r, &o, &self.extra, meta.as_ref())?
+                export_encode::encode_rendered(&r, &o, &self.extra, meta.as_ref(), &check)?
             };
             (bytes, size, capped, meta)
         };
@@ -1589,18 +1762,26 @@ pub struct ProofRequest {
     request_id: u64,
 }
 
+impl ProofRequest {
+    fn job<'a>(&self, engine: &'a Engine) -> ProofJob<'a> {
+        ProofJob {
+            latest: &engine.latest_proof,
+            cancelled: &engine.cancelled_proof,
+            request_id: self.request_id,
+            screen_edge: self.screen_edge,
+        }
+    }
+}
+
 fn render_proof(
     engine: &Arc<Engine>,
     ctx: &Context,
     request: ProofRequest,
 ) -> Result<Vec<u8>, String> {
-    let job = ProofJob {
-        cancelled: &engine.cancelled_proof,
-        request_id: request.request_id,
-        screen_edge: request.screen_edge,
-    };
+    let job = request.job(engine);
     job.check()?;
     let profile = export_icc::prepare(&request.options)?;
+    job.check()?;
     let (preset, _) = prepare_export(engine, request.options, profile)?;
     let EncodedExport {
         bytes,
@@ -1615,7 +1796,7 @@ fn render_proof(
         request.metadata_overrides.as_ref(),
         Some(&job),
     )?;
-    let (mime, bytes) = export_encode::proof_frame(preset.options.format, bytes)?;
+    let (mime, bytes) = export_encode::proof_frame(preset.options.format, bytes, &|| job.check())?;
     job.check()?;
     Ok(pack(
         &json!({ "width": size.0, "height": size.1, "capped": capped, "mime": mime }),
@@ -1629,14 +1810,33 @@ pub async fn proof_render(
     backend: State<'_, Backend>,
     request: ProofRequest,
 ) -> Result<Response, String> {
-    let ctx = Engine::context(&backend, &request.session, &request.id).await?;
     let engine = engine.inner().clone();
-    blocking(move || render_proof(&engine, &ctx, request).map(Response::new)).await
+    engine
+        .latest_proof
+        .fetch_max(request.request_id, Ordering::SeqCst);
+    let job = request.job(&engine);
+    job.check()?;
+    if engine.exporting.load(Ordering::SeqCst) {
+        return Err("Proof cancelled.".into());
+    }
+    let work = engine.export_work.clone().lock_owned().await;
+    job.check()?;
+    if engine.exporting.load(Ordering::SeqCst) {
+        return Err("Proof cancelled.".into());
+    }
+    let ctx = Engine::context(&backend, &request.session, &request.id).await?;
+    blocking(move || {
+        let _work = work;
+        render_proof(&engine, &ctx, request).map(Response::new)
+    })
+    .await
 }
 
 #[tauri::command]
 pub fn proof_cancel(engine: State<'_, Arc<Engine>>, request_id: u64) {
-    engine.cancelled_proof.store(request_id, Ordering::Relaxed);
+    engine
+        .cancelled_proof
+        .fetch_max(request_id, Ordering::SeqCst);
 }
 
 async fn run_export(
@@ -1653,6 +1853,7 @@ async fn run_export(
         options,
         overwrite,
         profile,
+        card_roots,
     } = job;
     if items.is_empty() && preset_index.is_some() {
         return Ok((vec![], vec![]));
@@ -1660,7 +1861,7 @@ async fn run_export(
     let (preset, logo_file) = prepare_export(engine, options, profile)?;
     let mut protected = Vec::new();
     if let Some(file) = logo_file {
-        protected.push(std::fs::canonicalize(file).map_err(|_| "Choose the watermark PNG again.")?);
+        protected.push(dunce::canonicalize(file).map_err(|_| "Choose the watermark PNG again.")?);
     }
     let mut jobs = Vec::new();
     let mut edited_exports = Vec::new();
@@ -1674,7 +1875,7 @@ async fn run_export(
                 .push(json!({"id": item.id, "path": ctx.tiff, "stamp": ctx.handoff_stamp}));
         }
         for file in std::iter::once(&ctx.file).chain(ctx.tiff.iter()) {
-            if let Ok(path) = std::fs::canonicalize(file) {
+            if let Ok(path) = dunce::canonicalize(file) {
                 protected.push(path);
             }
         }
@@ -1690,29 +1891,40 @@ async fn run_export(
             if engine.cancel.load(Ordering::SeqCst) {
                 return json!({ "id": item.id, "status": "cancelled" });
             }
-            let dest = PathBuf::from(&item.dest);
             let t = Instant::now();
-            let partial = dest.with_file_name(format!("{}.partial", dest.file_name().unwrap_or_default().to_string_lossy()));
             let result = (|| -> Result<&'static str, String> {
+                let requested = Path::new(&item.dest);
+                if !requested.is_absolute() { return Err("Choose an absolute export destination.".into()); }
+                let filename = requested.file_name().ok_or("Invalid export filename.")?;
+                let parent = checked_export_folder(requested.parent().ok_or("Invalid export destination.")?, &card_roots)?;
+                let dest = parent.join(filename);
                 if dest.exists() && !overwrite {
                     return Ok("exists");
                 }
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-                if !dest.is_absolute() { return Err("Choose an absolute export destination.".into()); }
+                let verify_parent = || {
+                    if checked_export_folder(&parent, &card_roots)? == parent {
+                        Ok(())
+                    } else {
+                        Err("The export destination changed. Choose the folder again.".into())
+                    }
+                };
+                std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                verify_parent()?;
                 if let Ok(existing) = std::fs::symlink_metadata(&dest) {
                     if !existing.is_file() || existing.file_type().is_symlink() { return Err("Destination is not a regular file.".into()); }
                 }
-                let parent = std::fs::canonicalize(dest.parent().ok_or("Invalid export destination.")?).map_err(|e| e.to_string())?;
-                let resolved = parent.join(dest.file_name().ok_or("Invalid export filename.")?);
-                if protected.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&resolved.to_string_lossy())) {
+                if protected.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&dest.to_string_lossy())) {
                     return Err("Export cannot replace a source image or developed TIFF.".into());
                 }
                 let EncodedExport { bytes, staged_xmp, .. } = preset.render(
                     &engine, &ctx, &item.settings, item.edited, metadata_overrides.as_ref(), None,
                 )?;
                 if engine.cancel.load(Ordering::SeqCst) { return Ok("cancelled"); }
+                verify_parent()?;
+                let partial = parent.join(format!("{}.partial", filename.to_string_lossy()));
+                let discard = || {
+                    if verify_parent().is_ok() { let _ = std::fs::remove_file(&partial); }
+                };
                 // Exclusive staging creation never clobbers a stale partial file or follows its symlink.
                 let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
                 let write = (|| -> Result<(), String> {
@@ -1721,19 +1933,20 @@ async fn run_export(
                     drop(file);
                     // Lightcraft's AVIF muxer omits XMP. Embed it on the staging file before publication.
                     if let Some(xmp) = &staged_xmp {
+                        verify_parent()?;
                         let backend = progress_app.state::<Backend>();
                         tauri::async_runtime::block_on(backend.call("export-embed-xmp", json!([partial.to_string_lossy(), xmp])))?;
                     }
                     Ok(())
                 })();
-                if write.is_err() { let _ = std::fs::remove_file(&partial); }
+                if write.is_err() { discard(); }
                 write?;
                 if engine.cancel.load(Ordering::SeqCst) {
-                    let _ = std::fs::remove_file(&partial);
+                    discard();
                     return Ok("cancelled");
                 }
-                let published = publish_export(&partial, &dest, overwrite);
-                if published.is_err() { let _ = std::fs::remove_file(&partial); }
+                let published = verify_parent().and_then(|_| publish_export(&partial, &dest, overwrite));
+                if published.is_err() { discard(); }
                 published?;
                 Ok("exported")
             })();
@@ -2101,7 +2314,8 @@ mod export_tests {
                 color_space: OutputSpace::Rec2020,
                 ..Default::default()
             };
-            let bytes = encode_finished(&source, &o, &extra, None, Some(&profile)).unwrap();
+            let bytes =
+                encode_finished(&source, &o, &extra, None, Some(&profile), &|| Ok(())).unwrap();
             let decoded = decode(&bytes, Default::default()).unwrap();
             assert_eq!(
                 decoded.icc.as_deref(),
@@ -2118,6 +2332,7 @@ mod export_tests {
                 &extra,
                 None,
                 None,
+                &|| Ok(()),
             )
             .unwrap();
             let built_in = decode(&built_in, Default::default()).unwrap();
@@ -2144,6 +2359,55 @@ mod export_tests {
                         (f32::from(actual) - f32::from(expected)).abs() / 255.0 < tolerance,
                         "{format:?}: {actual} vs {expected}"
                     );
+                }
+            }
+        }
+
+        let mut transparent = Rgba8::new(64, 32);
+        for (i, pixel) in transparent.data.iter_mut().enumerate() {
+            let alpha = match i % 64 {
+                0..=15 => 0,
+                16..=47 => 96,
+                _ => 255,
+            };
+            *pixel = [210, 42, 78, alpha];
+        }
+        let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+            orientation: Some(lightcraft_geom::Orientation::Rotate90),
+            ..Default::default()
+        });
+        let source = lightcraft_codecs::encode_png(
+            &lightcraft_codecs::EncodeImage::rgba8(&transparent),
+            &lightcraft_codecs::EncodeMeta {
+                exif: Some(&exif),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for format in [ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jxl] {
+            for depth in [8, 16] {
+                let o = ExportOptions {
+                    format,
+                    bit_depth: Some(depth),
+                    jxl_lossless: format == ExportFormat::Jxl,
+                    resize: Some(Resize::long_edge(32)),
+                    ..Default::default()
+                };
+                let bytes =
+                    encode_finished(&source, &o, &extra, None, Some(&profile), &|| Ok(())).unwrap();
+                let decoded = decode(&bytes, Default::default()).unwrap();
+                assert_eq!(
+                    (decoded.width, decoded.height, decoded.bit_depth),
+                    (16, 32, depth)
+                );
+                assert_eq!(decoded.icc.as_deref(), Some(icc.as_slice()));
+                let image = decoded.to_srgb8();
+                for (y, expected) in [(3, 0), (16, 96), (28, 255)] {
+                    assert_eq!(image.get(8, y)[3], expected, "{format:?} {depth}-bit");
+                }
+                let partial = image.get(8, 16);
+                for (&actual, expected) in partial[..3].iter().zip([210, 42, 78]) {
+                    assert!(actual.abs_diff(expected) <= 2, "{format:?} {depth}-bit");
                 }
             }
         }
@@ -2190,7 +2454,8 @@ mod export_tests {
             }),
             ..Default::default()
         };
-        let bytes = encode_finished(&source, &o, &Default::default(), None, None).unwrap();
+        let bytes =
+            encode_finished(&source, &o, &Default::default(), None, None, &|| Ok(())).unwrap();
         let decoded = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
         assert_eq!(
             (decoded.width, decoded.height, decoded.bit_depth),

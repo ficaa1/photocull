@@ -476,13 +476,17 @@ impl TargetProfile {
     pub(crate) fn convert<T>(
         &self,
         values: &[f32],
+        alpha: Option<&[f32]>,
         quantize: impl Fn(f32) -> T,
+        check: crate::export_encode::CheckCancelled<'_>,
     ) -> Result<Vec<T>, String> {
         const CHUNK: usize = 4096 * 3;
         let mut compensated = Vec::new();
         let mut output = vec![0.0; CHUNK.min(values.len())];
-        let mut samples = Vec::with_capacity(values.len());
+        let mut samples = Vec::with_capacity(values.len() + alpha.map_or(0, <[f32]>::len));
+        let mut alpha = alpha.map(|values| values.iter().copied());
         for chunk in values.chunks(CHUNK) {
+            check()?;
             let input: &[f32] =
                 if self.black > 0.0 || chunk.iter().any(|v| !(0.0..=1.0).contains(v)) {
                     compensated.clear();
@@ -505,7 +509,14 @@ impl TargetProfile {
             .ok()
             .and_then(Result::ok)
             .ok_or_else(|| format!("Could not convert pixels to “{}”.", self.description))?;
-            samples.extend(dst.iter().copied().map(&quantize));
+            if let Some(alpha) = &mut alpha {
+                for (rgb, coverage) in dst.chunks_exact(3).zip(alpha) {
+                    samples.extend(rgb.iter().copied().map(&quantize));
+                    samples.push(quantize(coverage));
+                }
+            } else {
+                samples.extend(dst.iter().copied().map(&quantize));
+            }
         }
         Ok(samples)
     }

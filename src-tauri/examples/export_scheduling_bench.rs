@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ..Default::default()
                     };
                     let encode_start = Instant::now();
-                    let bytes = export_encode::encode_rendered(&r, &o, &extra, None)?;
+                    let bytes = export_encode::encode_rendered(&r, &o, &extra, None, &|| Ok(()))?;
                     let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
                     std::fs::write(
                         out.join(format!(

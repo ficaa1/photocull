@@ -39,7 +39,20 @@ type Reply = Result<Value, Failure>;
 
 struct Pending {
     reply: oneshot::Sender<Reply>,
-    renaming: bool,
+    moves_files: bool,
+}
+
+impl Pending {
+    fn new(method: &str, reply: oneshot::Sender<Reply>) -> Self {
+        Self {
+            reply,
+            // Only the sidecar knows whether the next history entry moves photos.
+            moves_files: matches!(
+                method,
+                "batch-rename-apply" | "batch-rename-undo" | "tether-move" | "history"
+            ),
+        }
+    }
 }
 
 pub struct Backend {
@@ -212,13 +225,10 @@ impl Backend {
     pub async fn call_detail(&self, method: &str, params: Value) -> Reply {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(
-            id,
-            Pending {
-                reply: tx,
-                renaming: matches!(method, "batch-rename-apply" | "batch-rename-undo"),
-            },
-        );
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(id, Pending::new(method, tx));
         let line = json!({ "id": id, "method": method, "params": params }).to_string() + "\n";
         let written = match self.stdin.lock().unwrap().as_mut() {
             Some(stdin) => stdin
@@ -235,7 +245,7 @@ impl Backend {
             .unwrap_or_else(|_| Err("PhotoCull's backend stopped.".into()))
     }
 
-    /// Renames must settle before the shutdown timeout can start.
+    /// File moves must settle before the shutdown timeout can start.
     pub fn shutdown(&self) {
         self.stdin.lock().unwrap().take();
         let Some(mut child) = self.child.lock().unwrap().take() else {
@@ -246,7 +256,7 @@ impl Backend {
             if let Ok(Some(_)) = child.try_wait() {
                 return;
             }
-            if self.pending.lock().unwrap().values().any(|p| p.renaming) {
+            if self.pending.lock().unwrap().values().any(|p| p.moves_files) {
                 deadline = Instant::now() + Duration::from_secs(10);
             } else if Instant::now() >= deadline {
                 break;
@@ -255,5 +265,31 @@ impl Backend {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_file_moves_extend_shutdown() {
+        for method in [
+            "batch-rename-apply",
+            "batch-rename-undo",
+            "tether-move",
+            "history",
+        ] {
+            assert!(
+                Pending::new(method, oneshot::channel().0).moves_files,
+                "{method}"
+            );
+        }
+        for method in ["batch-rename-preview", "tether-library", "develop-get"] {
+            assert!(
+                !Pending::new(method, oneshot::channel().0).moves_files,
+                "{method}"
+            );
+        }
     }
 }

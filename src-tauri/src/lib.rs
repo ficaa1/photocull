@@ -105,10 +105,19 @@ async fn backend(
     engine: State<'_, std::sync::Arc<develop::Engine>>,
     state: State<'_, Backend>,
     method: String,
-    params: Vec<Value>,
+    mut params: Vec<Value>,
 ) -> Result<Value, Value> {
     if !RENDERER_METHODS.contains(&method.as_str()) {
         return Err(format!("Unknown request: {method}").into());
+    }
+    if method == "export-plan" {
+        if let Some(options) = params.get_mut(2).and_then(Value::as_object_mut) {
+            engine.cancel_proofs();
+            options.insert(
+                "cardRoots".into(),
+                json!(develop::export_card_roots(&state).await?),
+            );
+        }
     }
     let renaming = matches!(method.as_str(), "batch-rename-apply" | "batch-rename-undo");
     let _busy = if renaming {

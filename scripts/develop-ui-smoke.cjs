@@ -213,8 +213,21 @@ async function main(){
   await page.waitForFunction(() => !document.querySelector('.develop-controls').disabled && developView.own.geometry?.vertical === undefined);
   await page.locator('#develop-crop').click();
   await page.locator('#develop-crop-effective').waitFor({ state: 'visible' });
-  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Rotate right' }).click();
+  await page.waitForFunction(() => window.__developMock.calls.some(({ preview, settings }) =>
+    preview === 'crop' && settings.orientation === 'Rotate90' && Math.abs(settings.geometry?.guides?.[0]?.[0]?.x - .8) < .01));
+  await page.locator('#develop-crop-done').click();
   await cropTool.waitFor({ state: 'hidden' });
+  await page.waitForFunction(async () => (await api.developGet(state.session.id,state.selected)).settings.orientation === 'Rotate90');
+  for (const [i, line] of (await readGeometry()).guides.entries()) {
+    for (const [j, point] of line.entries()) {
+      assert.ok(Math.abs(point.x - [.80, .20][j]) < .01);
+      assert.ok(Math.abs(point.y - [[.32, .22], [.68, .78]][i][j]) < .01);
+    }
+  }
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(async () => !(await api.developGet(state.session.id,state.selected)).settings.orientation);
+  assert.deepEqual(await readGeometry(), guided);
   await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('settled') && !document.querySelector('.develop-controls').disabled);
   await page.keyboard.press('Escape');
   await page.evaluate(()=>document.activeElement?.blur());await page.keyboard.press('\\');await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('Before'));

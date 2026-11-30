@@ -1,8 +1,10 @@
 //! Export codec options missing from the pinned Lightcraft export layer.
 use lightcraft_engine::export::{ExportFormat, ExportOptions, OutputDepth};
 use lightcraft_pipeline::{DeepSamples, Rendered};
-use lightcraft_raster::Rgba8;
+use lightcraft_raster::{Plane, Rgba8};
 use serde::Deserialize;
+
+pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> Result<(), String>;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,18 +45,20 @@ pub fn encode_rendered(
     o: &ExportOptions,
     extra: &ExtraOptions,
     meta: Option<&lightcraft_meta::Metadata>,
+    check: CheckCancelled<'_>,
 ) -> Result<Vec<u8>, String> {
     if o.effective_depth() != OutputDepth::U8 {
         if let Some(deep) = &r.deep {
-            return encode_deep(deep, o, extra, meta);
+            return encode_deep(deep, o, extra, meta, check);
         }
     }
-    encode_pixels(&r.image, o, extra, meta)
+    encode_pixels(&r.image, o, extra, meta, check)
 }
 
 pub(crate) fn proof_frame(
     format: ExportFormat,
     bytes: Vec<u8>,
+    check: CheckCancelled<'_>,
 ) -> Result<(&'static str, Vec<u8>), String> {
     use lightcraft_codecs::{EncodeImage, EncodeMeta, NamedSpace, Samples, SpaceOrigin};
     let mime = match format {
@@ -71,6 +75,7 @@ pub(crate) fn proof_frame(
     // TIFF and JPEG XL need a display format that all webviews can load.
     let decoded =
         lightcraft_codecs::decode(&bytes, Default::default()).map_err(|e| e.to_string())?;
+    check()?;
     drop(bytes);
     if decoded.space.origin == SpaceOrigin::IccUnsupported {
         return Err("The exported ICC profile could not be read for display.".into());
@@ -137,6 +142,7 @@ pub(crate) fn proof_frame(
         icc: Some(&icc),
         ..Default::default()
     };
+    check()?;
     lightcraft_codecs::encode_png(&image, &meta)
         .map(|png| ("image/png", png))
         .map_err(|e| e.to_string())
@@ -144,14 +150,15 @@ pub(crate) fn proof_frame(
 
 pub(crate) fn encode_profile(
     deep: &lightcraft_pipeline::DeepImage,
+    alpha: Option<&Plane>,
     o: &ExportOptions,
     extra: &ExtraOptions,
     profile: &crate::export_icc::TargetProfile,
     meta: Option<&lightcraft_meta::Metadata>,
+    check: CheckCancelled<'_>,
 ) -> Result<Vec<u8>, String> {
     use lightcraft_codecs::{
-        encode_jpeg, encode_jxl, encode_png, encode_tiff, EncodeImage, EncodeMeta, JxlOptions,
-        Samples,
+        encode_jxl, encode_png, encode_tiff, EncodeImage, EncodeMeta, JxlOptions, Samples,
     };
     let mut deep = std::borrow::Cow::Borrowed(deep);
     if let Some(mark) = &extra.watermark {
@@ -172,13 +179,11 @@ pub(crate) fn encode_profile(
         ppi: Some(o.ppi),
     };
     let encode = |samples: Samples<'_>| {
-        let img = EncodeImage::new(deep.width as u32, deep.height as u32, 3, samples);
+        check()?;
+        let channels = if alpha.is_some() { 4 } else { 3 };
+        let img = EncodeImage::new(deep.width as u32, deep.height as u32, channels, samples);
         match o.format {
-            ExportFormat::Jpeg => {
-                return jpeg_in_profile(o, |quality, subsampling| {
-                    encode_jpeg(&img, quality, subsampling, &meta)
-                });
-            }
+            ExportFormat::Jpeg => return encode_jpeg_checked(&img, o, &meta, check),
             ExportFormat::Tiff => encode_tiff(&img, o.tiff_compression, &meta),
             ExportFormat::Png => encode_png(&img, &meta),
             ExportFormat::Jxl => encode_jxl(
@@ -196,29 +201,46 @@ pub(crate) fn encode_profile(
         }
         .map_err(|e| e.to_string())
     };
+    let alpha = alpha.map(|plane| plane.data.as_slice());
     if o.effective_depth() == OutputDepth::U8 {
-        let samples = profile.convert(values, |v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)?;
+        let samples = profile.convert(
+            values,
+            alpha,
+            |v| (v.clamp(0.0, 1.0) * 255.0).round() as u8,
+            check,
+        )?;
         encode(Samples::U8(&samples))
     } else {
-        let samples = profile.convert(values, |v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)?;
+        let samples = profile.convert(
+            values,
+            alpha,
+            |v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16,
+            check,
+        )?;
         encode(Samples::U16(&samples))
     }
 }
 
-fn jpeg_in_profile(
+fn encode_jpeg_checked(
+    image: &lightcraft_codecs::EncodeImage<'_>,
     o: &ExportOptions,
-    jpeg: impl Fn(u8, lightcraft_codecs::ChromaSubsampling) -> lightcraft_codecs::Result<Vec<u8>>,
+    meta: &lightcraft_codecs::EncodeMeta<'_>,
+    check: CheckCancelled<'_>,
 ) -> Result<Vec<u8>, String> {
-    use lightcraft_codecs::ChromaSubsampling;
+    use lightcraft_codecs::{encode_jpeg, ChromaSubsampling};
     let Some(kb) = o.limit_kb else {
-        return jpeg(o.quality, ChromaSubsampling::S444).map_err(|e| e.to_string());
+        check()?;
+        return encode_jpeg(image, o.quality, ChromaSubsampling::S444, meta)
+            .map_err(|e| e.to_string());
     };
     let limit = u64::from(kb) * 1024;
-    let (mut low, mut high) = (1, o.quality);
+    let (mut low, mut high) = (1, o.quality.min(100));
     let mut best = None;
     while low <= high {
+        check()?;
         let quality = low + (high - low) / 2;
-        let bytes = jpeg(quality, ChromaSubsampling::S420).map_err(|e| e.to_string())?;
+        let bytes = encode_jpeg(image, quality, ChromaSubsampling::S420, meta)
+            .map_err(|e| e.to_string())?;
         if bytes.len() as u64 <= limit {
             best = Some(bytes);
             low = quality + 1;
@@ -234,12 +256,14 @@ pub fn encode_deep(
     o: &ExportOptions,
     extra: &ExtraOptions,
     meta: Option<&lightcraft_meta::Metadata>,
+    check: CheckCancelled<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut deep = std::borrow::Cow::Borrowed(deep);
     if let Some(mark) = &extra.watermark {
         mark.deep(deep.to_mut());
     }
     if o.format != ExportFormat::Avif {
+        check()?;
         return lightcraft_engine::export::encode_deep(&deep, o, meta);
     }
     if o.sharpen != lightcraft_engine::export::SharpenFor::None {
@@ -253,6 +277,7 @@ pub fn encode_deep(
         exif: exif.as_deref(),
         ..Default::default()
     };
+    check()?;
     lightcraft_codecs::encode_avif(
         &lightcraft_codecs::EncodeImage::new(
             deep.width as u32,
@@ -272,14 +297,18 @@ pub fn encode_pixels(
     o: &ExportOptions,
     extra: &ExtraOptions,
     meta: Option<&lightcraft_meta::Metadata>,
+    check: CheckCancelled<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut img = std::borrow::Cow::Borrowed(img);
     if let Some(mark) = &extra.watermark {
         mark.rgba(img.to_mut());
     }
-    if !matches!(o.format, ExportFormat::Webp | ExportFormat::Avif)
-        || o.format == ExportFormat::Webp && extra.webp_lossless
+    let jpeg_limit = o.format == ExportFormat::Jpeg && o.limit_kb.is_some();
+    if !jpeg_limit
+        && (!matches!(o.format, ExportFormat::Webp | ExportFormat::Avif)
+            || o.format == ExportFormat::Webp && extra.webp_lossless)
     {
+        check()?;
         return lightcraft_engine::export::encode_with_metadata(&img, o, meta);
     }
     if o.sharpen != lightcraft_engine::export::SharpenFor::None {
@@ -296,6 +325,10 @@ pub fn encode_pixels(
         xmp: xmp.as_deref(),
         ppi: Some(o.ppi),
     };
+    check()?;
+    if jpeg_limit {
+        return encode_jpeg_checked(&lightcraft_codecs::EncodeImage::rgba8(&img), o, &em, check);
+    }
     if o.format == ExportFormat::Avif {
         return lightcraft_codecs::encode_avif(
             &lightcraft_codecs::EncodeImage::rgba8(&img),
@@ -451,7 +484,7 @@ mod tests {
                 watermark: Some(mark),
                 ..Default::default()
             };
-            let bytes = encode_rendered(&rendered, &options, &extra, None).unwrap();
+            let bytes = encode_rendered(&rendered, &options, &extra, None, &|| Ok(())).unwrap();
             let pixels = lightcraft_codecs::decode(&bytes, Default::default())
                 .unwrap()
                 .to_srgb8();
@@ -528,13 +561,14 @@ mod tests {
                     image,
                     deep,
                 };
-                let bytes = encode_rendered(&r, &o, &extra, None).unwrap();
+                let bytes = encode_rendered(&r, &o, &extra, None, &|| Ok(())).unwrap();
                 if format == Avif {
                     // AVIF is encode-only in Lightcraft.
                     assert_eq!(&bytes[4..12], b"ftypavif");
                     assert_ne!(
                         bytes,
-                        encode_rendered(&r, &o, &ExtraOptions::default(), None).unwrap()
+                        encode_rendered(&r, &o, &ExtraOptions::default(), None, &|| Ok(()))
+                            .unwrap()
                     );
                     continue;
                 }
@@ -652,7 +686,8 @@ mod tests {
             artist: Some("PhotoCull test".into()),
             ..Default::default()
         };
-        let bytes = encode_pixels(&img, &o, &ExtraOptions::default(), Some(&meta)).unwrap();
+        let bytes =
+            encode_pixels(&img, &o, &ExtraOptions::default(), Some(&meta), &|| Ok(())).unwrap();
         assert!(bytes.windows(4).any(|s| s == b"VP8 "));
         let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
         assert_eq!((d.width, d.height), (128, 96));
@@ -678,6 +713,7 @@ mod tests {
             },
             &ExtraOptions::default(),
             None,
+            &|| Ok(()),
         )
         .unwrap();
         assert!(low.len() < bytes.len());
@@ -689,6 +725,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            &|| Ok(()),
         )
         .unwrap();
         assert_eq!(

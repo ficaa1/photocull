@@ -190,7 +190,6 @@ async function verifyExportProfile(profile) {
 
 async function planExportBatch(items, input) {
   const { folder, presets, captureDate, protectedPaths = [] } = input;
-  if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('Choose an export folder.');
   if (!Array.isArray(presets) || presets.length < 2) throw new Error('Choose at least two export presets.');
   const jobs = normalizeSettings({ exportPresets: presets }).exportPresets.slice(0, presets.length);
   const profiles = new Map();
@@ -230,7 +229,7 @@ async function planExportBatch(items, input) {
   const now = new Date(), plan = [];
   for (const preset of jobs) {
     const subfolder = assigned.get(preset.id), { naming, conflict, options } = preset;
-    const rows = await planExportFiles(items, { folder, subfolder, naming, conflict, extension: FORMATS[options.format].extension, captureDate }, sources, now);
+    const rows = await planExportFiles(items, { folder, subfolder, naming, conflict, extension: FORMATS[options.format].extension, captureDate, cardRoots: input.cardRoots }, sources, now);
     plan.push({ ...preset, subfolder, rows });
   }
   return plan;
@@ -239,6 +238,13 @@ async function planExportBatch(items, input) {
 // Destination paths for an export: the naming template, an extension, an optional subfolder, and unique names
 // when asked ("unique" adds -2, -3 … to names that exist or repeat; otherwise duplicates are reported).
 async function planExport(items, input) {
+  if (typeof input.folder !== 'string' || !path.isAbsolute(input.folder)) throw new Error('Choose an export folder.');
+  const roots = Array.isArray(input.cardRoots) ? input.cardRoots.filter(root => typeof root === 'string' && path.isAbsolute(root)) : [];
+  const absoluteRoots = roots.map(root => path.resolve(root));
+  const resolvedRoots = await Promise.all(absoluteRoots.map(root => resolveExportFolder(root).catch(() => root)));
+  const cardRoots = [...new Set([...absoluteRoots, ...resolvedRoots])];
+  await checkExportFolder(input.folder, cardRoots);
+  input = { ...input, cardRoots };
   if ('presets' in input) return planExportBatch(items, input);
   if (input.preset) {
     const preset = normalizeSettings({ exportPresets: [input.preset] }).exportPresets.find(p => p.id === input.preset.id);
@@ -253,6 +259,27 @@ async function planExport(items, input) {
 }
 
 const exportPathKey = file => path.resolve(file).toLowerCase();
+async function resolveExportFolder(folder) {
+  try { return await fs.realpath(folder); }
+  catch (error) {
+    const parent = path.dirname(folder);
+    if (error.code !== 'ENOENT' || parent === folder) throw error;
+    return path.join(await resolveExportFolder(parent), path.basename(folder));
+  }
+}
+
+async function checkExportFolder(folder, cardRoots) {
+  const onCard = dir => cardRoots.some(root => {
+    const rel = path.relative(root, dir);
+    return rel === '' || rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  });
+  const error = "Choose a destination that isn't on a camera card.";
+  if (onCard(folder)) throw new Error(error);
+  const resolved = await resolveExportFolder(folder);
+  if (onCard(resolved)) throw new Error(error);
+  return resolved;
+}
+
 async function resolveExportSources(items, protectedPaths) {
   const sourcePaths = [...new Set([...protectedPaths, ...items.flatMap(i => [i.path, i.companion, i.develop?.tiff])].filter(Boolean))];
   const sources = new Set(sourcePaths.map(exportPathKey));
@@ -267,8 +294,7 @@ async function resolveExportSources(items, protectedPaths) {
 }
 
 async function planExportFiles(items, input, sources, now = new Date()) {
-  let { folder, naming, subfolder = '', extension, conflict = 'unique', captureDate, protectedPaths = [] } = input;
-  if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('Choose an export folder.');
+  let { folder, naming, subfolder = '', extension, conflict = 'unique', captureDate, protectedPaths = [], cardRoots } = input;
   if (!['jpg', 'jxl', 'tif', 'png', 'avif', 'webp'].includes(extension)) throw new Error('Invalid export format.');
   if (!['unique', 'skip', 'overwrite'].includes(conflict)) throw new Error('Invalid conflict option.');
   naming = normalizeSettings({ naming: naming || {} }).naming;
@@ -279,11 +305,7 @@ async function planExportFiles(items, input, sources, now = new Date()) {
   const taken = new Map(), plan = [];
   const stat = async file => fs.lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
   // Resolve the existing parent to detect output folders aliased onto a source folder.
-  let realDir;
-  try { realDir = await fs.realpath(dir); } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
-    try { realDir = path.join(await fs.realpath(folder), subfolder); } catch (e) { if (e.code !== 'ENOENT') throw e; realDir = dir; }
-  }
+  const realDir = await checkExportFolder(dir, cardRoots);
   const diskNames = new Map((await fs.readdir(dir).catch(e => { if (e.code === 'ENOENT') return []; throw e; })).map(name => [key(path.join(dir, name)), path.join(dir, name)]));
   for (const [index, item] of items.entries()) {
     const row = { id: item.id, name: item.name };

@@ -1,5 +1,5 @@
 const test = require('node:test'), assert = require('node:assert/strict');
-const { guidePreviewSettings, guidePoint, displayPoint, setGuide } = require('../src/renderer/perspective-geometry.js');
+const { guidePreviewSettings, guidePoint, displayPoint, setGuide, reorientPerspective } = require('../src/renderer/perspective-geometry.js');
 
 test('guides use the full, lens-corrected portrait frame after user orientation and before crop flips', () => {
   const settings = { orientation: 'Rotate90', optics: { lens_profile: true }, geometry: { vertical: 30 },
@@ -26,4 +26,24 @@ test('dragging a guide endpoint clamps it to the photo and can replace a guide w
   assert.equal(setGuide(guides, 4, next[1]), guides);
   assert.equal(setGuide(guides, 1, [moved, moved]), guides);
   assert.deepEqual(setGuide(guides.slice(0, 3), 3, next[1]).at(-1), next[1]);
+});
+
+test('quarter turns carry normalized guides and the centred Upright homography into the new frame', () => {
+  const guides = [[{ x: .25, y: .125 }, { x: .125, y: .75 }]];
+  const upright_transform = [2, 3, 5, 7, 11, 13, 17, 19, 23];
+  const geometry = { guides, upright: 'vertical', upright_transform, constrain_crop: true, vertical: -17 };
+  const right = { ...geometry, guides: [[{ x: .875, y: .25 }, { x: .25, y: .125 }]],
+    upright_transform: [11, -7, -13, -3, 2, 5, -19, 17, 23] };
+  const left = { ...geometry, guides: [[{ x: .125, y: .75 }, { x: .75, y: .875 }]],
+    upright_transform: [11, -7, 13, -3, 2, -5, 19, -17, 23] };
+  assert.deepEqual(reorientPerspective(geometry, undefined, 'Rotate90'), right);
+  assert.deepEqual(reorientPerspective(geometry, 'Normal', 'Rotate270'), left);
+  assert.deepEqual(reorientPerspective(geometry, 'Transpose', 'FlipH'), right);
+  assert.deepEqual(reorientPerspective(geometry, 'FlipH', 'Transpose'), left);
+  assert.deepEqual(reorientPerspective(right, 'Rotate90', 'Normal'), geometry);
+  assert.deepEqual(reorientPerspective(geometry, 'Normal', 'FlipH'), {
+    ...geometry, guides: [[{ x: .75, y: .125 }, { x: .875, y: .75 }]],
+    upright_transform: [2, -3, -5, -7, 11, 13, -17, 19, 23],
+  });
+  assert.equal(reorientPerspective(geometry, 'Rotate90', 'Rotate90'), geometry);
 });

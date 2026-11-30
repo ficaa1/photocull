@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const vm = require('node:vm');
 const { createHash } = require('node:crypto');
 const { options, FORMATS, MODES, PRESETS, proofRequest, proofBadge } = require('../src/renderer/export.js');
 const { planExport } = require('../src/develop.cjs');
@@ -57,12 +58,87 @@ test('proof uses export preset options, live settings and bounded device pixels'
     'Proof: Web 2048 px JPEG · sRGB · 1901×1267 · Proof at screen size');
 });
 
+test('changing photos sends the next Proof while the cancelled native reply is still pending', async () => {
+  const calls = [], cancels = [], shown = [];
+  let timer;
+  const element = () => ({
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {}, prepend() {}, append() {}, replaceChildren() {},
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+  });
+  const window = { addEventListener() {} };
+  const source = await fs.readFile(require.resolve('../src/renderer/export.js'), 'utf8');
+  vm.runInNewContext(source, {
+    window, document: { createElement: element }, URL,
+    Image: class { async decode() {} },
+    setTimeout: callback => { timer = callback; },
+    clearTimeout: () => { timer = null; },
+  });
+  const slot = () => ({
+    toolbar: element(), stage: element(), view: { dpr: () => 1 },
+    show: frame => shown.push(frame?.image.alt),
+  });
+  const proof = window.PhotoCullExport.createProof({
+    settings: () => ({}), review: slot(), develop: slot(),
+    api: {
+      proofRender: request => new Promise(resolve => calls.push({ request, resolve })),
+      proofCancel: async id => { cancels.push(id); },
+    },
+  });
+  const select = id => proof.sync({ slot: 'review', session: 'folder', item: { id, name: id + '.jpg' } });
+  const run = async () => { timer(); await new Promise(setImmediate); };
+  select('first');
+  proof.toggle();
+  await run();
+  select('second');
+  await run();
+  assert.deepEqual(calls.map(({ request }) => request.id), ['first', 'second']);
+  assert.deepEqual(cancels, [calls[0].request.requestId]);
+  const frame = { blob: new Blob(), width: 800, height: 600, capped: false };
+  calls[1].resolve(frame);
+  await new Promise(setImmediate);
+  calls[0].resolve(frame);
+  await new Promise(setImmediate);
+  assert.deepEqual(shown, ['Export proof of second.jpg']);
+  proof.sync(null);
+});
+
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-plan-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const items = [{ id: 'a', name: 'IMG.ARW', path: path.join(root, 'IMG.ARW') }, { id: 'b', name: 'img.NEF', path: path.join(root, 'img.NEF') }];
   return { root, items, plan: opts => planExport(items, { folder: root, extension: 'jpg', ...opts }) };
 }
+
+test('single and multiple presets refuse camera card destinations under every conflict policy', async t => {
+  const { root, items } = await fixture(t);
+  const card = path.join(root, 'card'), cameraFolder = path.join(card, 'DCIM');
+  const alias = path.join(root, 'alias'), manualCard = path.join(root, 'manual');
+  const photo = path.join(cameraFolder, '100CAM', 'IMG.jpg');
+  await fs.mkdir(path.dirname(photo), { recursive: true });
+  await fs.writeFile(photo, 'original');
+  await fs.symlink(card, alias, 'junction');
+  const cardRoots = [card, manualCard];
+  const error = { message: "Choose a destination that isn't on a camera card." };
+  for (const folder of [cameraFolder, path.join(alias, 'DCIM', 'new', 'nested'), manualCard]) {
+    for (const conflict of ['overwrite', 'skip', 'unique']) {
+      const input = { folder, cardRoots };
+      const presets = [
+        { id: 'web', name: 'Web', subfolder: '100CAM', conflict },
+        { id: 'archive', name: 'Archive', conflict },
+      ];
+      await assert.rejects(planExport(items.slice(0, 1), { ...input, preset: presets[0] }), error);
+      await assert.rejects(planExport(items.slice(0, 1), { ...input, presets }), error);
+    }
+  }
+  const [local] = await planExport(items.slice(0, 1), { folder: path.join(root, 'card-backup'), extension: 'jpg', cardRoots });
+  assert.equal(local.dest, path.join(root, 'card-backup', 'IMG.jpg'));
+  await assert.rejects(planExport(items.slice(0, 1), { folder: root, subfolder: 'alias', extension: 'jpg', cardRoots }), error);
+  const presets = [{ id: 'web', name: 'Web', subfolder: 'card' }, { id: 'archive', name: 'Archive' }];
+  await assert.rejects(planExport(items.slice(0, 1), { folder: root, presets, cardRoots }), error);
+  assert.equal(await fs.readFile(photo, 'utf8'), 'original');
+  await assert.rejects(fs.access(manualCard), { code: 'ENOENT' });
+});
 
 test('custom ICC selections and rendering intents survive preset normalization', () => {
   const iccProfile = { path: '/profiles/Lab.icc', description: 'Lab Gloss', size: 132, sha256: 'a'.repeat(64) };

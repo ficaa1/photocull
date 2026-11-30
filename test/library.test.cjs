@@ -3,6 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const readline = require('node:readline');
 const { Library, groupFiles } = require('../src/library.cjs');
 const { updateXmp, readXmp, writeXmp } = require('../src/xmp.cjs');
 
@@ -11,6 +14,71 @@ async function temp(t) {
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   return root;
 }
+
+test('sidecar shutdown drains Move to Selects and commits the Library and shoot journal', { timeout: 15000 }, async t => {
+  const root = await fs.realpath(await temp(t)), shoot = path.join(root, 'Shoot'), data = path.join(root, 'data');
+  const capture = path.join(shoot, 'Capture'), selects = path.join(shoot, 'Selects');
+  await fs.mkdir(shoot);
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs')], {
+    stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, PHOTOCULL_DATA_DIR: data, PHOTOCULL_SMOKE_TEST: '1' },
+  });
+  const exited = once(child, 'exit');
+  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let seq = 0;
+  const receive = async matches => {
+    for (;;) {
+      const line = await lines.next();
+      assert.equal(line.done, false, 'The sidecar closed before replying.');
+      const entry = JSON.parse(line.value);
+      if (matches(entry)) return entry;
+    }
+  };
+  const call = async (method, params, quit = false) => {
+    const id = ++seq, line = JSON.stringify({ id, method, params }) + '\n';
+    if (quit) child.stdin.end(line + JSON.stringify({ id: ++seq, method: 'shutdown' }) + '\n');
+    else child.stdin.write(line);
+    const result = await receive(entry => entry.id === id);
+    assert.equal(result.ok, true, result.error);
+    return result.value;
+  };
+  try {
+    await receive(entry => entry.ready);
+    await call('settings', [{ writeSidecars: 'except-cards' }]);
+    const { shootId, session } = await call('tether-bind', [shoot, null, 'session', false]);
+    const { exposureId } = await call('tether-accept', [shootId, 1, null, { key: 'fixture' }, ['raw', 'jpeg'], {}]);
+    const names = [];
+    let itemId;
+    for (const [role, ext] of [['raw', 'ARW'], ['jpeg', 'JPG']]) {
+      const { memberId, stageRelPath } = await call('tether-member', [shootId, exposureId, { role, originalName: 'fixture.' + ext }]);
+      const stage = path.join(shoot, stageRelPath), bytes = Buffer.byteLength(role);
+      await fs.mkdir(path.dirname(stage), { recursive: true });
+      await fs.writeFile(stage, role);
+      const { claimId, finalRelPath } = await call('tether-reserve', [shootId, memberId, { bytes }]);
+      await fs.rename(stage, path.join(capture, finalRelPath));
+      ({ itemId } = await call('tether-ingest', [shootId, memberId, claimId, { finalRelPath, bytes }]));
+      names.push(finalRelPath);
+    }
+    await call('decide', [session.id, itemId, { rating: 4 }]);
+    const moved = await call('tether-move', [shootId, session.id, [itemId], 'Capture'], true);
+    assert.deepEqual(await exited, [0, null]);
+    assert.equal(moved.upserts[0].tetherFolder, 'Selects');
+    const xmp = path.parse(names[0]).name + '.xmp';
+    assert.deepEqual(await fs.readdir(capture), []);
+    assert.deepEqual((await fs.readdir(selects)).sort(), [...names, xmp].sort());
+    assert.deepEqual(await Promise.all(names.map(name => fs.readFile(path.join(selects, name), 'utf8'))), ['raw', 'jpeg']);
+    assert.equal(readXmp(await fs.readFile(path.join(selects, xmp), 'utf8')).rating, 4);
+    const journal = JSON.parse(await fs.readFile(path.join(data, 'tether', 'shoots', shootId + '.json'), 'utf8'));
+    assert.equal(journal.shoot.libraryRev, moved.rev);
+    assert.deepEqual(Object.values(journal.members).map(m => m.libraryRelPath).sort(), names.map(name => 'Selects/' + name).sort());
+    const sessions = path.join(data, 'sessions'), [sessionFile] = await fs.readdir(sessions);
+    const saved = JSON.parse(await fs.readFile(path.join(sessions, sessionFile), 'utf8'));
+    assert.deepEqual(Object.values(saved.decisions).map(i => [i.path, i.rating, i.exposureId]),
+      [[path.join('Selects', names[0]), 4, exposureId]]);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  }
+});
 
 test('RAW + JPEG pairs are grouped without losing same-stem extra RAWs or JPEGs', () => {
   const make = name => ({ path: `/photos/${name}`, name, size: 42, mtimeMs: 100 });
@@ -132,6 +200,23 @@ test('crop commits only the active RAW and each gesture undoes without losing la
   await library.history(id, 'redo');
   await library.history(id, 'redo');
   assert.deepEqual(read(a), { ...second, light });
+
+  const geometry = { upright: 'auto', upright_transform: [1, 0, 0, 0, 1, 0, 0, .125, 1],
+    guides: [[{ x: .25, y: .125 }, { x: .125, y: .75 }]] };
+  await library.developSet(id, [a.id], { recipe: 'neutral', settings: { ...second, geometry, light } });
+  const flipped = { ...second, crop: { ...second.crop, flip_h: true } };
+  const turned = { orientation: 'Rotate90', crop: { geometry: { angle: 2, rect: { x0: .1, y0: .2, x1: .9, y1: .8 } },
+    aspect: [5, 4], flip_h: false, flip_v: true } };
+  const turnedGeometry = { ...geometry, upright_transform: [1, 0, 0, 0, 1, 0, -.125, 0, 1],
+    guides: [[{ x: .875, y: .25 }, { x: .25, y: .125 }]] };
+  await library.developSet(id, [a.id], { cropEdits: [flipped, turned] });
+  assert.deepEqual(read(a), { ...turned, geometry: turnedGeometry, light });
+  const laterLight = { contrast: 18 };
+  await library.developSet(id, [a.id], { recipe: 'neutral', settings: { ...turned, geometry: turnedGeometry, light: laterLight } });
+  assert.equal((await library.history(id, 'undo')).crop, true);
+  assert.deepEqual(read(a), { ...flipped, geometry, light: laterLight });
+  assert.equal((await library.history(id, 'redo')).crop, true);
+  assert.deepEqual(read(a), { ...turned, geometry: turnedGeometry, light: laterLight });
   assert.equal(await fs.readFile(path.join(photos, 'a.ARW'), 'utf8'), 'fixture');
   await library.close();
 });

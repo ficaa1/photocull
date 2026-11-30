@@ -132,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let encoder_start = Instant::now();
                 let bytes = if after {
-                    export_encode::encode_rendered(&r, &o, &extra, None)?
+                    export_encode::encode_rendered(&r, &o, &extra, None, &|| Ok(()))?
                 } else {
                     lightcraft_engine::export::encode_rendered(&r, &o, None)?
                 };

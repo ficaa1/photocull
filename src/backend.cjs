@@ -119,7 +119,7 @@ async function start() {
   // Copying and deleting must not overlap: a copy could read a photo that a
   // deletion is removing. The shell brackets each deletion with
   // deletion-plan (which takes the lock) and deletion-end.
-  let deleting = false, renaming = null, relocationMessage;
+  let deleting = false, relocating = null, relocationMessage;
   const recipes = new RecipeStore(settings.folder);
   await recipes.init();
   const bundles = new SettingsBundles(settings, recipes);
@@ -132,7 +132,7 @@ async function start() {
     dimensions: (session, id) => previews.dimensions(previewPhoto(library.item(session, id))),
     onDelta: delta => { for (const id of [...delta.upserts.map(i => i.id), ...delta.remap.map(r => r.from)]) previews.invalidatePhoto({ id }); } });
   await tether.init();
-  const requireIdle = () => { if(importing || renaming || deleting || transfers.active || backups.active || tether.busy())throw new Error('Wait for the current file operation to finish.'); };
+  const requireIdle = () => { if(importing || relocating || deleting || transfers.active || backups.active || tether.busy())throw new Error('Wait for the current file operation to finish.'); };
   // A bound shoot owns the open Library: another folder, a card or a settings import waits until tethering stops.
   const requireUntethered = message => { if (tether.active()) throw new Error(message); };
   // Opening a folder or card and binding a shoot never overlap: a scan waits for every bind
@@ -163,7 +163,7 @@ async function start() {
     if (scans.size || fileRequests > allowedRequests) throw new Error('Wait for the current file operation to finish.');
     if (!Array.isArray(ids) || ids.length > 100_000) throw new Error('Select photos first.');
     let finish, items;
-    renaming = new Promise(resolve => { finish = resolve; });
+    relocating = new Promise(resolve => { finish = resolve; });
     relocationMessage = kind === 'rename' ? 'Wait for the batch rename to finish.' : 'Wait for the photos to finish moving.';
     try {
       const folder = library.get(session);
@@ -178,7 +178,7 @@ async function start() {
       return await run();
     } finally {
       if (items) previews.resumeHandoffs(items);
-      renaming = null; finish();
+      relocating = null; finish();
     }
   };
   const renameBatch = (action, session, ids, config) => {
@@ -502,15 +502,15 @@ async function start() {
     'sharpness', 'analysis-source', 'keep-sharpest', 'devices', 'open-device', 'test-destination', 'copy-picks', 'naming-preview', 'cancel-copy', 'decide', 'decide-many', 'edit-metadata',
     'history', 'metadata', 'preview-status', 'settings', 'save-preset', 'delete-preset', 'preview-settings', 'preview-cache', 'retry-preview',
     'focus', 'visible', 'export-xmp', 'forget', 'stats', 'delete-photos', 'recipes', 'handoff-usage', 'develop-get']);
-  const renameConflicts = new Set(['scan', 'open-device', 'copy-picks', 'deletion-plan', 'tether-bind', 'manual-card', 'backup-start',
+  const relocationConflicts = new Set(['scan', 'open-device', 'copy-picks', 'deletion-plan', 'tether-bind', 'manual-card', 'backup-start',
     'export-xmp', 'decide', 'decide-many', 'edit-metadata', 'history', 'keep-sharpest', 'develop-set', 'develop-mark', 'handoff-clean',
     'handoff-exported', 'external-edit-decide', 'forget', 'settings-bundle-apply']);
   const sourceReads = new Set(['metadata', 'preview-status', 'retry-preview', 'naming-preview', 'analysis-source', 'analysis-store',
     'export-plan', 'develop-plan', 'develop-context', 'external-edit-proposals', 'batch-rename-preview']);
   const call = async (method, params) => {
-    if (renaming && sourceReads.has(method)) await renaming;
-    const conflicts = renameConflicts.has(method);
-    if (conflicts && renaming) throw new Error(relocationMessage);
+    if (relocating && sourceReads.has(method)) await relocating;
+    const conflicts = relocationConflicts.has(method);
+    if (conflicts && relocating) throw new Error(relocationMessage);
     if (serverMode && !SERVER_METHODS.has(method)) throw new Error(`${method} is not available on the server.`);
     if(importing && ['settings','save-preset','delete-preset','save-recipe','delete-recipe','duplicate-recipe','import-recipes'].includes(method) && params?.[0] !== undefined)throw new Error('Wait for settings import to finish.');
     if (!Object.hasOwn(methods, method)) throw new Error(`Unknown request: ${method}`);
@@ -537,7 +537,7 @@ async function start() {
     }
     try {
       if (route === 'image' && authorized) {
-        if (renaming) await renaming;
+        if (relocating) await relocating;
         const [session, id, kind] = rest;
         const photo = library.item(session, id), proposal = url.searchParams.get('proposal');
         if (proposal && serverMode) throw new Error('External edits need the desktop app.');
@@ -593,7 +593,7 @@ async function start() {
       contactSheet.controller.abort(new Error('Contact sheet export canceled.'));
       await contactSheet.job.catch(() => {});
     }
-    await renaming;
+    await relocating;
     await Promise.allSettled([externalEdits.decisions, externalEdits.writes, tether.close()]);
     await Promise.allSettled([library.close(), settings.writes, previews.close(), transfers.close(), backups.close(), devices.close()]);
     process.exit(0);

@@ -361,8 +361,12 @@
     }
     requestCrop() {
       const { session, photo } = this.context;
-      const settings = { ...this.own, ...this.crop.state, orientation: this.crop.orientation() };
+      const settings = { ...this.own, ...this.cropPatch({ ...this.crop.state, orientation: this.crop.orientation() }) };
       this.queue.request({ session: session.id, id: photo.id, preview: 'crop', settings });
+    }
+    cropPatch(edit) {
+      const geometry = PhotoCullPerspectiveGeometry.reorientPerspective(this.own.geometry, this.own.orientation, edit.orientation);
+      return geometry === this.own.geometry ? edit : { ...edit, geometry };
     }
     closeCrop() {
       if (!this.crop.state) return;
@@ -378,7 +382,8 @@
       const edits = commit ? this.crop.edits() : [];
       this.closeCrop();
       this.cropButton.focus();
-      this.saveFraming(edits.length && { cropEdits: edits }, edits.at(-1));
+      if (edits.length) this.saveFraming({ cropEdits: edits }, this.cropPatch(edits.at(-1)));
+      else this.saveFraming();
     }
     openPerspective() {
       if (!this.canFrame() || this.editingFrame()) return;

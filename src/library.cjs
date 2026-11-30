@@ -10,7 +10,7 @@ const { DEFAULTS, text } = require('./preferences.cjs');
 const { readXmp, writeXmp, atomicWrite, sidecarPaths, portableDevelop, resolveDevelop, shouldWriteSidecars, normalizeCaptureMetadata } = require('./xmp.cjs');
 const { developState, checkSettings } = require('./develop.cjs');
 const { speedEditSpecs, speedEditChange } = require('./renderer/histogram.js');
-const { validGeometryEdit } = require('./renderer/perspective-geometry.js');
+const { validGeometryEdit, reorientPerspective } = require('./renderer/perspective-geometry.js');
 
 const RAW = new Set(['.arw', '.cr2', '.cr3', '.nef', '.nrw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.3fr', '.fff', '.iiq', '.rwl']);
 const JPEG = new Set(['.jpg', '.jpeg']);
@@ -173,14 +173,15 @@ function setDevelopAdjustments(item, value, revision = item.develop?.revision) {
   item.develop = developState({ ...item.develop, ...value, revision });
   if (item.develop && missing) item.develop.missing = true;
 }
-function cropPatch(edit) {
+function cropPatch(edit, base) {
   const { crop, orientation } = edit || {}, { rect, angle } = crop?.geometry || {};
   if (!['Normal', 'FlipH', 'Rotate180', 'FlipV', 'Transpose', 'Rotate90', 'Transverse', 'Rotate270'].includes(orientation) ||
       !rect || ![rect.x0, rect.y0, rect.x1, rect.y1, angle].every(Number.isFinite) || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 ||
       Math.abs(angle) > 45 || typeof crop.flip_h !== 'boolean' || typeof crop.flip_v !== 'boolean' ||
       crop.aspect !== null && !(Array.isArray(crop.aspect) && crop.aspect.length === 2 &&
         crop.aspect.every(v => Number.isInteger(v) && v > 0 && v <= 0xffffffff))) throw new Error('Invalid crop settings.');
-  return { crop, orientation };
+  const geometry = reorientPerspective(base.geometry, base.orientation, orientation);
+  return { crop, orientation, ...(geometry !== base.geometry && { geometry }) };
 }
 function restoreDevelopAdjustment(item, entry, group, redo) {
   const from = redo ? entry.before : entry.after, to = redo ? entry.after : entry.before;
@@ -824,7 +825,7 @@ class Library {
         actions = edits.flatMap(edit => {
           const base = before.settings ?? this.recipeSettings(recipe) ?? {};
           if (!cropping && !validGeometryEdit(edit)) throw new Error('Invalid perspective settings.');
-          const patch = cropping ? cropPatch(edit) : { geometry: { ...base.geometry, ...edit } };
+          const patch = cropping ? cropPatch(edit, base) : { geometry: { ...base.geometry, ...edit } };
           const settings = checkSettings({ ...base, ...patch });
           if (isDeepStrictEqual(base, settings)) return [];
           const after = { recipe, settings };

@@ -150,10 +150,8 @@
     };
     const clear = () => {
       clearTimeout(timer); timer = null;
-      if (work && !work.cancelled) {
-        work.cancelled = true;
-        if (work.native) void api.proofCancel(work.id).catch(() => {});
-      }
+      if (work?.native) void api.proofCancel(work.id).catch(() => {});
+      work = null;
       setStatus('');
       if (frame) {
         active.stage.classList.remove('showing-proof');
@@ -203,7 +201,7 @@
       setStatus('Preparing proof…');
       timer = setTimeout(() => {
         timer = null;
-        if (!work) void render(target);
+        void render(target);
       }, 180);
     }
 
@@ -235,11 +233,13 @@
         active.show(frame);
         setStatus(proofBadge(preset, request.options, frame));
       } catch (error) {
-        if (current()) setStatus(`Proof unavailable. ${error.message || String(error)}`);
+        if (current()) {
+          const message = error.message || String(error);
+          setStatus(message === 'Proof cancelled.' ? message : `Proof unavailable. ${message}`);
+        }
       } finally {
         if (url) URL.revokeObjectURL(url);
-        work = null;
-        if (target && target !== expected && !timer) void render(target);
+        if (work === job) work = null;
       }
     }
     window.addEventListener('pagehide', () => sync(null));
