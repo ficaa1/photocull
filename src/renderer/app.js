@@ -95,7 +95,27 @@ const developView = PhotoCullDevelop.init({ api, selection, toast, status: setSt
   viewResult(session,id) { if(state.session?.id!==session)return; state.selected=id; resetSelection(); setMode('develop'); developView.key=''; render(); },
   async saveSettings(patch) { state.settings = await api.settings(patch); return state.settings; },
   onDraftChange: draft => tether?.draftChanged(draft),
+  proofChanged: () => syncProof(),
 });
+
+const proof = api.canDevelop && api.proofRender ? PhotoCullExport.createProof({ api, settings: () => state.settings,
+  review: { stage: $('image-stage'), toolbar: $('zoom').parentElement, view: loupe.view, show: frame => loupe.showProof(frame) },
+  develop: developView.mountProof(),
+}) : null;
+function syncProof() {
+  if (!proof) return;
+  const item = photo(), session = state.session?.id;
+  const revision = [item?.developRevision, item?.contentRev, state.previewRevision];
+  if (state.mode === 'develop') {
+    const source = developView.proofSource();
+    proof.sync({ slot: 'develop', session, item: source ? item : null, revision, ...source });
+  } else if (photoStage()) {
+    const speed = developView.speedEdit, settings = speed?.review && speed.id === item?.id ? speed.draft?.settings : undefined;
+    proof.sync({ slot: 'review', session, item: testShot() || tether?.stageExpanded() ? null : item, revision,
+      settings, edited: !state.showOriginal && !!item?.externalEdit });
+  } else proof.sync(null);
+}
+$('image-export-dialog').addEventListener('close', syncProof);
 
 // The open Del / Shift+Del confirmation, if any: { ids, mode, session, view }.
 let deletePrompt = null;
@@ -521,6 +541,7 @@ function renderSelection() {
   renderIptc();
   const item = photo();
   developView.sync({ mode: state.mode, session: state.session, photo: item });
+  syncProof();
   tether?.selectionChanged();
   $('image-details').hidden = !item; $('inspector-empty').hidden = !!item;
   if (!item) {
@@ -1032,7 +1053,8 @@ function retireDecisionFields(id, keys) {
 
 async function history(direction, expectedMove) {
   if (!state.session) return;
-  if (developView.crop.state) return developView.crop.history(direction === 'redo');
+  const framing = developView.editingFrame();
+  if (framing) return framing.history(direction === 'redo');
   try {
     const session = state.session;
     developView.finishSpeedEdit(false);
@@ -1055,7 +1077,7 @@ async function history(direction, expectedMove) {
     }
     if (result.develop) {
       developView.host.updateItems(session.id, result.items);
-      developView.developHistory(result.items, { crop: result.crop });
+      developView.developHistory(result.items, result);
       setStatus('Saved');
       return;
     }
@@ -1495,6 +1517,7 @@ const commandActions = {
   sources: () => togglePane('sources'), details: () => togglePane('details'),
   'review-space': () => { if (photo()) setMode('review'); }, 'review-zoom': () => { if (photo()) { setMode('review'); loupe.zoomIn(); } },
   'view-grid': () => setMode('grid'), 'view-review': () => setMode('review'), 'view-develop': () => setMode('develop'), 'view-tether': () => setMode('tether'), help: () => openHelp(),
+  'export-proof': () => proof?.toggle(),
   'wb-pick': () => state.mode === 'develop' ? developView.toggleWhiteBalancePick() : tether?.toggleWhiteBalancePick(),
   'develop-copy': () => developView.copy(), 'develop-paste': () => developView.paste(), clipping: () => developView.toggleClipping(), before: () => developView.toggleBefore(),
   ...Object.fromEntries(PhotoCullCommands.table.filter(c=>c.hold).map(c=>[c.id,event=>developView.startSpeedEdit(c.hold,event)])),
@@ -1511,6 +1534,7 @@ let recentCommands = [], panKey = null;
 // The server offers culling only: no Develop, external editors, export, camera cards or local files.
 const DESKTOP_COMMANDS = new Set(['batch-rename', 'batch-rename-undo', 'export', 'edit', 'configure-editors', 'view-develop', 'backup', 'treat-card', 'diagnostics', 'logs']);
 function offered(command) {
+  if (command.id === 'export-proof') return !!proof;
   if (command.desktopOnly) return api.desktop;
   return !api.server || !DESKTOP_COMMANDS.has(command.id) && !command.desktop && command.context.some(mode => mode !== 'develop');
 }
@@ -1520,7 +1544,8 @@ const commands = PhotoCullCommands.create({ platform: api.platform, actions: Obj
   if(id==='pan'){if(!event.key)return loupe.handleKey(event,'toggle');panKey=event.code || event.key;}
   try { return Promise.resolve(run(event)).catch(error=>toast(error.message)); } catch(error) { toast(error.message); }
 }])), context: commandContext, custom: () => state.settings.shortcuts || {},
-  enabled: command => offered(command) && (!command.hold || developView.canSpeedEdit()) && (!command.id.startsWith('tether-') || !!tether?.enabled(command.id)) && (!command.when || state.filter===command.when) && (!['burst-stack','burst-keep'].includes(command.id) || !!culling.byId.get(state.selected)) && (command.id!=='burst-keep' || !!bestIn(culling.byId.get(state.selected))) && (!/^(flag-|rating-|color-|navigate-|extend-|delete|restore|select-all)/.test(command.id) || !!photo()) && (command.id!=='go-photo'||state.session?.items.some(item=>!item.trashed)) && (command.id!=='copy-picks'||!$('export').disabled) && (command.id!=='treat-card'||canTreatCard()) && (!command.button||!$(command.button).matches(':disabled')) && (!['zoom-in','zoom-out','fit','zoom-toggle','pan','review-zoom'].includes(command.id) || !!photo()) && (command.id!=='wb-pick' || (state.mode==='develop' ? developView.canPickWhiteBalance() : !!tether?.canPickWhiteBalance())),
+  enabled: command => offered(command) && (command.id !== 'export-proof' || proof.available())
+    && (!command.hold || developView.canSpeedEdit()) && (!command.id.startsWith('tether-') || !!tether?.enabled(command.id)) && (!command.when || state.filter===command.when) && (!['burst-stack','burst-keep'].includes(command.id) || !!culling.byId.get(state.selected)) && (command.id!=='burst-keep' || !!bestIn(culling.byId.get(state.selected))) && (!/^(flag-|rating-|color-|navigate-|extend-|delete|restore|select-all)/.test(command.id) || !!photo()) && (command.id!=='go-photo'||state.session?.items.some(item=>!item.trashed)) && (command.id!=='copy-picks'||!$('export').disabled) && (command.id!=='treat-card'||canTreatCard()) && (!command.button||!$(command.button).matches(':disabled')) && (!['zoom-in','zoom-out','fit','zoom-toggle','pan','review-zoom'].includes(command.id) || !!photo()) && (command.id!=='wb-pick' || (state.mode==='develop' ? developView.canPickWhiteBalance() : !!tether?.canPickWhiteBalance())),
   onRun: command => { if(command.id!=='palette' && !command.hold){ recentCommands=[command.id,...recentCommands.filter(id=>id!==command.id)].slice(0,12); try{localStorage.setItem('photocull-recent-commands',JSON.stringify(recentCommands));}catch{} } } });
 try { recentCommands=JSON.parse(localStorage.getItem('photocull-recent-commands')||'[]').filter(id=>commands.commands.some(c=>c.id===id)).slice(0,12); } catch {}
 document.addEventListener('keydown', event => {

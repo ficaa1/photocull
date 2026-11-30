@@ -138,7 +138,7 @@
       this.focusOverlay = new FocusOverlay(viewport);
       this.onClick = onClick; this.onChange = onChange; this.onHandUse = onHandUse; this.onSwipe = onSwipe;
       this.zoom = { mode: 'fit', percent: 100 }; this.center = { x: .5, y: .5 };
-      this.source = null; this.exact = false; this.visible = false;
+      this.baseSource = null; this.baseExact = false; this.baseVisible = false; this.proof = null;
       this.pointer = null; this.hover = null; this.hand = false; this.animation = null; this.drawn = null;
       this.reduced = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: true };
       this.resizeObserver=new ResizeObserver(() => { this.apply(); this.onChange(); });this.resizeObserver.observe(viewport);
@@ -160,7 +160,10 @@
       viewport.addEventListener('gestureend', () => { this.gesture = null; });
     }
     destroy() { this.finish();this.cancel();this.resizeObserver.disconnect(); }
-    setFocus(focus,enabled) { this.focusOverlay.set(focus,enabled); this.focusOverlay.draw(this.drawn, this.visible); }
+    setFocus(focus,enabled) { this.focusOverlay.set(focus,enabled); this.focusOverlay.draw(this.drawn, this.visible && !this.proof); }
+    get source() { return this.proof || this.baseSource; }
+    get exact() { return !!this.proof || this.baseExact; }
+    get visible() { return !!this.proof || this.baseVisible; }
     dpr() { return (typeof devicePixelRatio === 'number' && devicePixelRatio > 0) ? devicePixelRatio : 1; }
     size() { return { width: this.viewport.clientWidth, height: this.viewport.clientHeight }; }
     scale(zoom = this.zoom) { return scaleFor(zoom, this.source, this.size(), this.dpr(), this.exact); }
@@ -176,11 +179,23 @@
     // size: the photo's pixel dimensions. exact: they are its real size (so
     // Fit must not enlarge it), not just a stand-in preview's.
     setSource(size, exact = false) {
-      const same = this.source && size && this.source.width === size.width && this.source.height === size.height && this.exact === exact;
-      this.source = valid(size) ? { width: size.width, height: size.height } : null; this.exact = !!exact;
-      if (!same) this.apply();
+      const same = this.baseSource && size && this.baseSource.width === size.width && this.baseSource.height === size.height && this.baseExact === exact;
+      this.baseSource = valid(size) ? { width: size.width, height: size.height } : null; this.baseExact = !!exact;
+      if (!same && !this.proof) this.apply();
     }
-    setVisible(visible) { if (this.visible !== visible) { this.visible = visible; this.apply(); } }
+    setVisible(visible) { if (this.baseVisible !== visible) { this.baseVisible = visible; if (!this.proof) this.apply(); } }
+    setProof(frame) {
+      if (frame === this.proof) return;
+      this.cancel();
+      this.finish();
+      this.proof?.image.remove();
+      this.proof = frame;
+      if (frame) {
+        this.image.style.visibility = 'hidden';
+        this.viewport.prepend(frame.image);
+      }
+      this.apply();
+    }
     setHand(on) { this.hand = on; this.viewport.classList.toggle('hand', on); }
     reset() { this.cancel(); this.finish(); this.zoom = { mode: 'fit', percent: this.zoom.percent }; this.center = { x: .5, y: .5 }; this.apply(); this.onChange(); }
 
@@ -216,13 +231,17 @@
     draw(box, frame = box) {
       // During animation the element keeps its final size and a scale
       // transform moves it, which the compositor can do without re-rasterizing.
-      const style = this.image.style;
+      const style = (this.proof?.image || this.image).style;
       style.visibility = 'visible'; style.transformOrigin = '0 0';
       style.width = `${box.width}px`; style.height = `${box.height}px`;
       const scale = frame === box ? '' : ` scale(${frame.width / box.width}, ${frame.height / box.height})`;
+      if (this.proof && !scale && this.zoom.mode === 'ratio' && this.zoom.percent === 100) {
+        const dpr = this.dpr();
+        frame = { ...frame, left: Math.round(frame.left * dpr) / dpr, top: Math.round(frame.top * dpr) / dpr };
+      }
       style.transform = `translate(${frame.left}px, ${frame.top}px)${scale}`;
       this.drawn = frame;
-      this.focusOverlay.draw(frame,this.visible);
+      this.focusOverlay.draw(frame,this.visible && !this.proof);
     }
     animate(from, to) {
       const start = performance.now();

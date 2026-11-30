@@ -102,6 +102,14 @@ Press **Enter** or click **Done** to save the crop on the active RAW. **Esc** di
 
 In **Composition & Review Aids**, add vertical or horizontal guides and drag them over the photo, or type a position as a percentage. **Follow crop** aligns the grid, guides, aspect matte and reference image with the saved crop when viewing the RAW or its camera preview.
 
+### Perspective
+
+Open **Perspective** next to **Crop** in Develop. Use **Auto** for a balanced correction, **Level** to straighten the photo, **Vertical** for converging verticals, or **Full** to correct both directions. **Off** switches Upright off. Select an automatic mode again after changing lens corrections to update the analysis.
+
+Choose **Guided** and drag along two edges that should be vertical. Add two horizontal guides to correct both directions. Drag an endpoint to refine a line, or focus it and use the arrow keys. Use **Remove guide** to delete a line. Choose **Preview correction** to see the result. Adjust it with **Vertical**, **Horizontal**, **Rotate**, **Aspect**, **Scale**, **Offset X** and **Offset Y**. Turn on **Constrain crop** to trim empty corners. The dashed frame in **Crop** shows where the corrections trim the final framing.
+
+Click **Done** to save the correction on the active RAW. **Esc** cancels the draft, and **Ctrl/Cmd+Z** steps back one edit at a time. Copying or applying settings carries the correction to other photos. When exporting a RAW with a saved external edit, choose **Always develop from RAW** to include the correction.
+
 ## Editing in other apps
 
 Click **Edit in [editor]…** or press **Ctrl/Cmd+E** to edit the current selection in the default external editor. The arrow beside it opens a menu of the other configured editors and **Configure editors…**. These actions work in Develop, Review/loupe, the contact sheet and filmstrip. The dialog can also choose all RAW picks. Hand-offs currently start from RAW photos.

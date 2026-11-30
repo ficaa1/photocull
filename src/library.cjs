@@ -10,6 +10,7 @@ const { DEFAULTS, text } = require('./preferences.cjs');
 const { readXmp, writeXmp, atomicWrite, sidecarPaths, portableDevelop, resolveDevelop, shouldWriteSidecars, normalizeCaptureMetadata } = require('./xmp.cjs');
 const { developState, checkSettings } = require('./develop.cjs');
 const { speedEditSpecs, speedEditChange } = require('./renderer/histogram.js');
+const { validGeometryEdit } = require('./renderer/perspective-geometry.js');
 
 const RAW = new Set(['.arw', '.cr2', '.cr3', '.nef', '.nrw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.3fr', '.fff', '.iiq', '.rwl']);
 const JPEG = new Set(['.jpg', '.jpeg']);
@@ -172,13 +173,22 @@ function setDevelopAdjustments(item, value, revision = item.develop?.revision) {
   item.develop = developState({ ...item.develop, ...value, revision });
   if (item.develop && missing) item.develop.missing = true;
 }
+function cropPatch(edit) {
+  const { crop, orientation } = edit || {}, { rect, angle } = crop?.geometry || {};
+  if (!['Normal', 'FlipH', 'Rotate180', 'FlipV', 'Transpose', 'Rotate90', 'Transverse', 'Rotate270'].includes(orientation) ||
+      !rect || ![rect.x0, rect.y0, rect.x1, rect.y1, angle].every(Number.isFinite) || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 ||
+      Math.abs(angle) > 45 || typeof crop.flip_h !== 'boolean' || typeof crop.flip_v !== 'boolean' ||
+      crop.aspect !== null && !(Array.isArray(crop.aspect) && crop.aspect.length === 2 &&
+        crop.aspect.every(v => Number.isInteger(v) && v > 0 && v <= 0xffffffff))) throw new Error('Invalid crop settings.');
+  return { crop, orientation };
+}
 function restoreDevelopAdjustment(item, entry, group, redo) {
   const from = redo ? entry.before : entry.after, to = redo ? entry.after : entry.before;
   const current = developAdjustments(item);
   if (isDeepStrictEqual(current, from)) return to;
   if (!current.settings || current.recipe !== entry.after.recipe) return current;
-  if (group === 'crop') {
-    const keys = ['crop', 'orientation'], fromSettings = redo ? entry.beforeValues : from.settings;
+  if (group === 'crop' || group === 'geometry') {
+    const keys = entry.keys, fromSettings = redo ? entry.beforeValues : from.settings;
     if (keys.some(key => !isDeepStrictEqual(current.settings[key], fromSettings[key]))) return current;
     const settings = { ...current.settings };
     const toSettings = redo ? to.settings : entry.beforeValues;
@@ -793,35 +803,36 @@ class Library {
     return { id: item.id, name: item.name, raw: item.raw, ...(item.develop || { recipe: null, settings: null, tiff: null, editedBy: null }), linked: !!linked, edited: !!item.develop?.editedBy, missing: !!item.develop?.missing };
   }
 
-  async developSet(sessionId, ids, { recipe = null, settings = null, adjustment, cropEdits } = {}) {
+  async developSet(sessionId, ids, { recipe = null, settings = null, adjustment, cropEdits, geometryEdits } = {}) {
     const s = this.get(sessionId);
     if (!Array.isArray(ids) || !ids.length || ids.length > 100_000) throw new Error('Choose photos to develop.');
     let items = [...new Set(ids.map(id => this.item(sessionId, id)))], rollback;
-    if (adjustment !== undefined || cropEdits !== undefined) {
+    if (adjustment !== undefined || cropEdits !== undefined || geometryEdits !== undefined) {
       let actions;
       const defaultRecipe = this.settings().defaultRecipe;
       const recipeFor = before => [before.recipe, defaultRecipe].find(id => id && this.recipeSettings(id)) || 'neutral';
-      if (cropEdits !== undefined) {
+      if (cropEdits !== undefined || geometryEdits !== undefined) {
         const [item] = items;
+        const cropping = cropEdits !== undefined, edits = cropping ? cropEdits : geometryEdits;
+        const group = cropping ? 'crop' : 'geometry';
         if (adjustment !== undefined || items.length !== 1 || !item.raw || item.trashed ||
-            !Array.isArray(cropEdits) || !cropEdits.length || cropEdits.length > 500) throw new Error('Invalid crop edits.');
+            cropping && geometryEdits !== undefined || !Array.isArray(edits) || !edits.length || edits.length > 500) {
+          throw new Error(cropping ? 'Invalid crop edits.' : 'Invalid perspective edits.');
+        }
         let before = developAdjustments(item);
         const recipe = recipeFor(before);
-        actions = cropEdits.flatMap(edit => {
-          const { crop, orientation } = edit || {}, { rect, angle } = crop?.geometry || {};
-          if (!['Normal', 'FlipH', 'Rotate180', 'FlipV', 'Transpose', 'Rotate90', 'Transverse', 'Rotate270'].includes(orientation) ||
-              !rect || ![rect.x0, rect.y0, rect.x1, rect.y1, angle].every(Number.isFinite) || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 ||
-              Math.abs(angle) > 45 || typeof crop.flip_h !== 'boolean' || typeof crop.flip_v !== 'boolean' ||
-              crop.aspect !== null && !(Array.isArray(crop.aspect) && crop.aspect.length === 2 &&
-                crop.aspect.every(v => Number.isInteger(v) && v > 0 && v <= 0xffffffff))) throw new Error('Invalid crop settings.');
+        actions = edits.flatMap(edit => {
           const base = before.settings ?? this.recipeSettings(recipe) ?? {};
-          const settings = checkSettings({ ...base, crop, orientation });
+          if (!cropping && !validGeometryEdit(edit)) throw new Error('Invalid perspective settings.');
+          const patch = cropping ? cropPatch(edit) : { geometry: { ...base.geometry, ...edit } };
+          const settings = checkSettings({ ...base, ...patch });
           if (isDeepStrictEqual(base, settings)) return [];
           const after = { recipe, settings };
-          const entry = { id: item.id, before, after, beforeValues: { ...('crop' in base && { crop: base.crop }),
-            ...('orientation' in base && { orientation: base.orientation }) } };
+          const keys = Object.keys(patch);
+          const beforeValues = Object.fromEntries(keys.filter(k => Object.hasOwn(base, k)).map(k => [k, base[k]]));
+          const entry = { id: item.id, before, after, beforeValues, keys };
           before = after;
-          return [{ batch: [entry], developGroup: 'crop' }];
+          return [{ batch: [entry], developGroup: group }];
         });
       } else {
         const { control, delta, asShot } = adjustment || {};
@@ -1016,7 +1027,8 @@ class Library {
     });
     this.changed(s, items.map(i => this.item(sessionId, i.id)));
     await this.save(s);
-    return action.developGroup ? { items, develop: true, ...(action.developGroup === 'crop' && { crop: true }) }
+    return action.developGroup ? { items, develop: true, ...(action.developGroup === 'crop' && { crop: true }),
+      ...(action.developGroup === 'geometry' && { perspective: true }) }
       : action.batch ? { items } : items[0];
   }
 

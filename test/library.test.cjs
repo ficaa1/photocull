@@ -136,6 +136,38 @@ test('crop commits only the active RAW and each gesture undoes without losing la
   await library.close();
 });
 
+test('perspective gestures save together and undo individually beside later tone changes', async t => {
+  const root = await temp(t), photos = path.join(root, 'photos');
+  await fs.mkdir(photos);
+  for (const name of ['a.ARW', 'b.ARW']) await fs.writeFile(path.join(photos, name), 'fixture');
+  const library = new Library(path.join(root, 'state'), { settings: () => ({ writeSidecars: 'never' }) });
+  const { id, items: [a, b] } = await library.scan(photos);
+  const read = item => library.developGet(id, item.id).settings;
+  const guide = [{ x: .2, y: .1 }, { x: .1, y: .9 }];
+  const guided = { upright: 'guided', upright_transform: null, guides: [guide] };
+  await assert.rejects(library.developSet(id, [a.id, b.id], { geometryEdits: [guided] }), /Invalid perspective edits/);
+  await assert.rejects(library.developSet(id, [a.id], { geometryEdits: [guided, { guides: Array(5).fill(guide) }] }), /Invalid perspective settings/);
+  assert.equal(read(a), null);
+  assert.equal(await library.history(id, 'undo'), null);
+  const writes = library.stats.sessionWrites;
+  await library.developSet(id, [a.id], { geometryEdits: [guided, { vertical: -17 }] });
+  const geometry = { ...guided, vertical: -17 };
+  assert.deepEqual(read(a), { geometry });
+  assert.equal(read(b), null);
+  assert.equal(library.stats.sessionWrites, writes + 1);
+  const light = { exposure: .25 };
+  await library.developSet(id, [a.id], { recipe: 'neutral', settings: { geometry, light } });
+  assert.equal((await library.history(id, 'undo')).perspective, true);
+  assert.deepEqual(read(a), { geometry: guided, light });
+  await library.history(id, 'undo');
+  assert.deepEqual(read(a), { light });
+  await library.history(id, 'redo');
+  await library.history(id, 'redo');
+  assert.deepEqual(read(a), { geometry, light });
+  assert.equal(await fs.readFile(path.join(photos, 'a.ARW'), 'utf8'), 'fixture');
+  await library.close();
+});
+
 test('Speed Edit saves relative RAW adjustments together and undoes them without changing hand-offs', async t => {
   const root = await temp(t), photos = path.join(root,'photos');
   await fs.mkdir(photos);

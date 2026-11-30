@@ -52,6 +52,96 @@ pub fn encode_rendered(
     encode_pixels(&r.image, o, extra, meta)
 }
 
+pub(crate) fn proof_frame(
+    format: ExportFormat,
+    bytes: Vec<u8>,
+) -> Result<(&'static str, Vec<u8>), String> {
+    use lightcraft_codecs::{EncodeImage, EncodeMeta, NamedSpace, Samples, SpaceOrigin};
+    let mime = match format {
+        ExportFormat::Jpeg => "image/jpeg",
+        ExportFormat::Png => "image/png",
+        ExportFormat::Webp => "image/webp",
+        ExportFormat::Avif => "image/avif",
+        ExportFormat::Jxl | ExportFormat::Tiff => "",
+        _ => return Err("Unsupported proof format.".into()),
+    };
+    if !mime.is_empty() {
+        return Ok((mime, bytes));
+    }
+    // TIFF and JPEG XL need a display format that all webviews can load.
+    let decoded =
+        lightcraft_codecs::decode(&bytes, Default::default()).map_err(|e| e.to_string())?;
+    drop(bytes);
+    if decoded.space.origin == SpaceOrigin::IccUnsupported {
+        return Err("The exported ICC profile could not be read for display.".into());
+    }
+    let space = NamedSpace::Rec2020;
+    let matrix = decoded.space.to_working().to_f32();
+    let original_icc = decoded
+        .icc
+        .as_deref()
+        .zip(decoded.space.trc.as_ref())
+        .filter(|_| decoded.space.origin == SpaceOrigin::IccMatrixTrc && !decoded.grayscale);
+    let icc = original_icc.map_or_else(
+        || lightcraft_codecs::icc::write_named(space),
+        |(icc, _)| icc.to_vec(),
+    );
+    let levels = if decoded.bit_depth == 8 { 255 } else { 65535 };
+    let tables = original_icc.filter(|_| !decoded.float).map(|(_, trc)| {
+        trc.each_ref().map(|curve| {
+            (0..=levels)
+                .map(|i| curve.to_linear(i as f32 / levels as f32))
+                .collect::<Vec<_>>()
+        })
+    });
+    let curve = space.trc();
+    let channels = if decoded.alpha.is_some() { 4 } else { 3 };
+    let quantize = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let mut pixels = vec![0; decoded.image.data.len() * channels];
+    lightcraft_raster::par_rows(&mut pixels, decoded.image.width * channels, |y, row| {
+        for (x, (out, rgb)) in row
+            .chunks_exact_mut(channels)
+            .zip(decoded.image.row(y))
+            .enumerate()
+        {
+            for c in 0..3 {
+                out[c] = if let Some(tables) = &tables {
+                    let table = &tables[c];
+                    let i = table.partition_point(|&v| v < rgb[c]).min(levels);
+                    let lower = i.saturating_sub(1);
+                    let best = if rgb[c] - table[lower] < table[i] - rgb[c] {
+                        lower
+                    } else {
+                        i
+                    };
+                    (best * (65535 / levels)) as u16
+                } else if let Some((_, trc)) = original_icc {
+                    quantize(trc[c].from_linear(rgb[c]))
+                } else {
+                    let [r, g, b] = matrix[c];
+                    quantize(curve.from_linear(r * rgb[0] + g * rgb[1] + b * rgb[2]))
+                };
+            }
+            if let Some(alpha) = &decoded.alpha {
+                out[3] = quantize(alpha.row(y)[x]);
+            }
+        }
+    });
+    let image = EncodeImage::new(
+        decoded.width,
+        decoded.height,
+        channels as u8,
+        Samples::U16(&pixels),
+    );
+    let meta = EncodeMeta {
+        icc: Some(&icc),
+        ..Default::default()
+    };
+    lightcraft_codecs::encode_png(&image, &meta)
+        .map(|png| ("image/png", png))
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn encode_profile(
     deep: &lightcraft_pipeline::DeepImage,
     o: &ExportOptions,

@@ -22,6 +22,7 @@
     add(id, title, 'Develop', [], ['develop'], { button });
   add('original', 'Show original / external edit', 'View', ['\\'], ['review','tether','grid','compare'], { ignoreShift: true });
   add('escape', 'Clear selection / exit fullscreen / fit', 'View', ['Escape'], ALL, { ignoreShift: true, allowModifiers: ['Ctrl','Meta','Alt'] });
+  add('export-proof', 'Toggle export proof', 'View', ['Mod+Shift+F'], ['review','develop','tether'], { desktop:true });
   add('fullscreen', 'Toggle fullscreen', 'View', ['F'], ALL, { ignoreShift: true });
   add('fullscreen-system', 'System fullscreen', 'View', ['Ctrl+Meta+F'], ALL, { typing: true });
   add('undo', 'Undo', 'Edit', ['Mod+Z'], ALL, { allowModifiers: ['Alt'] });

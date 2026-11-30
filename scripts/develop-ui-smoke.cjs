@@ -25,7 +25,17 @@ async function main(){
    developInfo:async()=>({width:960,height:640,base:{profile:{id:'lc.neutral'},wb:{mode:'asShot',temp:5100,tint:4},light:{exposure:0},optics:{lens_profile:true,vignetting_midpoint:50},detail:{sharpen_amount:0,nr_luminance:0,nr_color:0}},asShot:{temp:5100,tint:4},camera:'Sony A7C II',lensProfile:null,lensCorrection:false,lensDatabase:false}),
    developPlan:async(session,ids,folder)=>ids.map(id=>({id,name:'test.ARW',tiff:folder+'/test.tif',exists:true,edited:window.__developMock.edits.includes(id)})),
    lensDatabase:async()=>({installed:false,megabytes:3}),
-   developRender:async(session,id,settings,settled)=>{const m=window.__developMock;m.max=Math.max(m.max,++m.active);m.calls.push({id,settings:structuredClone(settings),settled});await new Promise(r=>setTimeout(r,35));const c=document.createElement('canvas');c.width=960;c.height=640;const ctx=c.getContext('2d');ctx.fillStyle='#778888';ctx.fillRect(0,0,960,640);ctx.fillStyle='#fff';ctx.fillRect(0,0,50,640);ctx.fillStyle='#000';ctx.fillRect(910,0,50,640);const blob=await new Promise(r=>c.toBlob(r,'image/jpeg'));const h={total:1000};for(const k of ['r','g','b','luma'])h[k]=Array.from({length:256},(_,i)=>i===0||i===255?20:Math.max(0,100-Math.abs(i-128)));m.active--;return {blob,width:960,height:640,renderMs:35,loadMs:0,histogram:h};},
+   developUpright:async(session,id,settings,mode)=>{window.__developMock.upright={id,settings,mode};return [1,0,0,0,1,0,0,.15,1];},
+   developRender:async(session,id,settings,settled,preview)=>{
+     const m=window.__developMock;
+     m.max=Math.max(m.max,++m.active);m.calls.push({id,settings:structuredClone(settings),settled,preview});
+     await new Promise(r=>setTimeout(r,35));
+     const c=document.createElement('canvas');c.width=960;c.height=640;const ctx=c.getContext('2d');
+     ctx.fillStyle='#778888';ctx.fillRect(0,0,960,640);ctx.fillStyle='#fff';ctx.fillRect(0,0,50,640);ctx.fillStyle='#000';ctx.fillRect(910,0,50,640);
+     const blob=await new Promise(r=>c.toBlob(r,'image/jpeg'));const h={total:1000};for(const k of ['r','g','b','luma'])h[k]=Array.from({length:256},(_,i)=>i===0||i===255?20:Math.max(0,100-Math.abs(i-128)));
+     const constrainedCrop=preview==='crop' && settings.geometry?.upright==='guided' ? {x0:.1,y0:.1,x1:.9,y1:.9} : null;
+     m.active--;return {blob,width:960,height:640,renderMs:35,loadMs:0,histogram:h,constrainedCrop};
+   },
    developTiffs:async(session,folder,jobs,options)=>{window.__developMock.tiffs.push({folder,jobs,options});const results=[];for(const job of jobs){const saved=await realDevelopGet(session,job.id),tiff=resultFolder+'/'+saved.name.replace(/\\.[^.]+$/,'')+'.tif';await mark(session,job.id,{tiff,edited:!options.replace&&saved.edited});results.push({id:job.id,status:'developed',tiff});}return {results};},
    editExternal:async(session,ids,editorId)=>{const m=window.__developMock;m.edits.push(...ids);m.editorCalls ||= [];m.editorCalls.push({ids,editorId});m.editMax=Math.max(m.editMax,++m.editActive);await new Promise(r=>m.waitForEdit?m.finishEdit=r:setTimeout(r,60));m.editActive--;if(!m.waitForEdit)for(const id of ids)await mark(session,id,{editedBy:editorId});return {edited:!m.waitForEdit};},developCancel:async()=>{window.__developMock.finishEdit?.();window.__developMock.finishEdit=null;},
   });\n`+(await original.text())});});
@@ -157,6 +167,54 @@ async function main(){
   await page.getByRole('button',{name:'Flip vertical'}).click();
   await page.keyboard.press('Escape');await cropTool.waitFor({state:'hidden'});
   assert.equal(await readCrop(),undefined);
+  const perspective = page.locator('#develop-perspective'), perspectiveTools = page.locator('#develop-perspective-tools');
+  const perspectiveDone = page.locator('#develop-perspective-done');
+  const readGeometry = () => page.evaluate(async () => (await api.developGet(state.session.id,state.selected)).settings.geometry);
+  await perspective.click();
+  await perspectiveTools.locator('[data-upright="vertical"]').click();
+  await page.waitForFunction(() => window.__developMock.calls.some(({ settings }) =>
+    settings.geometry?.upright === 'vertical' && settings.geometry.upright_transform?.[7] === .15));
+  await perspectiveTools.locator('[data-upright="guided"]').click();
+  const guidePhoto = page.locator('#develop-perspective-photo');
+  await guidePhoto.waitFor({ state: 'visible' });
+  const stroke = async (x0, y0, x1, y1) => {
+    const box = await guidePhoto.boundingBox();
+    await page.mouse.move(box.x + x0 * box.width, box.y + y0 * box.height);
+    await page.mouse.down();
+    await page.mouse.move(box.x + x1 * box.width, box.y + y1 * box.height, { steps: 8 });
+    await page.mouse.up();
+  };
+  await stroke(.32, .20, .22, .80);
+  await stroke(.68, .20, .78, .80);
+  await guidePhoto.getByRole('button', { name: 'Guide 2 end' }).waitFor({ state: 'visible' });
+  await page.screenshot({ path: path.join(reports, 'perspective-guides.png') });
+  await perspectiveDone.click();
+  await page.waitForFunction(async () => (await api.developGet(state.session.id,state.selected)).settings.geometry?.guides?.length === 2);
+  const guided = await readGeometry();
+  assert.equal(guided.upright, 'guided');
+  assert.equal(guided.upright_transform, null);
+  for (const [i, line] of guided.guides.entries()) {
+    for (const [j, point] of line.entries()) {
+      assert.ok(Math.abs(point.x - [[.32, .22], [.68, .78]][i][j]) < .01);
+      assert.ok(Math.abs(point.y - [.20, .80][j]) < .01);
+    }
+  }
+  await perspective.click();
+  const vertical = await page.locator('#develop-perspective-vertical').boundingBox();
+  await page.mouse.move(vertical.x + vertical.width / 2, vertical.y + vertical.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(vertical.x + vertical.width * .82, vertical.y + vertical.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await perspectiveDone.click();
+  await page.waitForFunction(async () => (await api.developGet(state.session.id,state.selected)).settings.geometry?.vertical > 0);
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(async () => !(await api.developGet(state.session.id,state.selected)).settings.geometry?.vertical);
+  assert.deepEqual(await readGeometry(), guided);
+  await page.waitForFunction(() => !document.querySelector('.develop-controls').disabled && developView.own.geometry?.vertical === undefined);
+  await page.locator('#develop-crop').click();
+  await page.locator('#develop-crop-effective').waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await cropTool.waitFor({ state: 'hidden' });
   await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('settled') && !document.querySelector('.develop-controls').disabled);
   await page.keyboard.press('Escape');
   await page.evaluate(()=>document.activeElement?.blur());await page.keyboard.press('\\');await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('Before'));
@@ -164,6 +222,7 @@ async function main(){
   assert.ok(await page.locator('#develop-shadow-clip').evaluate(e=>e.classList.contains('clipped')));assert.ok(await page.locator('#develop-highlight-clip').evaluate(e=>e.classList.contains('clipped')));
   await page.keyboard.press('Control+Shift+C');await page.keyboard.press('ArrowRight');await page.waitForFunction(()=>!document.querySelector('.develop-controls').disabled);await page.keyboard.press('Control+Shift+V');
   await page.waitForFunction(()=>document.querySelector('#develop-light-exposure').value==='1.25');
+  assert.deepEqual(await readGeometry(), guided);
   await page.getByLabel('Temp value',{exact:true}).fill('6000');await page.getByLabel('Temp value',{exact:true}).press('Tab');assert.equal(await page.locator('#develop-wb').inputValue(),'custom');
   const resetExposure = page.getByRole('button',{name:'Reset Exposure to recipe value 0.00'});
   await resetExposure.press('Enter');

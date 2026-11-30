@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
-const { options, FORMATS, MODES, PRESETS } = require('../src/renderer/export.js');
+const { options, FORMATS, MODES, PRESETS, proofRequest, proofBadge } = require('../src/renderer/export.js');
 const { planExport } = require('../src/develop.cjs');
 const { normalizeSettings } = require('../src/preferences.cjs');
 
@@ -35,6 +35,26 @@ test('sizing, sharpening, metadata and last-used export settings validate instea
   const input = { format: 'jxl', quality: 88, bitDepth: 16, jxlLossless: true, jxlEffort: 'fast', jxlProgressive: true, colorSpace: 'displayP3', sharpen: 'matte', sharpenAmount: 'high', metadata: 'copyright', removeLocation: true };
   assert.deepEqual(normalizeSettings({ exportOptions: input }).exportOptions, options(input));
   assert.throws(() => normalizeSettings({ exportOptions: { format: 'jpeg', bitDepth: 16 } }));
+});
+
+test('proof uses export preset options, live settings and bounded device pixels', () => {
+  const icc = { path: '/profiles/Lab.icc', description: 'Lab Gloss', size: 132, sha256: 'b'.repeat(64), intent: 'perceptual' };
+  const preset = { name: 'Lab print', options: { format: 'jpeg', quality: 61, colorSpace: 'custom', iccProfile: icc,
+    resize: { mode: 'longEdge', value: 3000, height: 3000, dontEnlarge: true }, sharpen: 'matte', sharpenAmount: 'high' } };
+  const input = { session: 'folder', id: 'photo', saved: { edited: true, tiff: '/edits/edit.tif', settings: { light: { exposure: 1 } } },
+    settings: { light: { exposure: 2 } }, edited: false, preset, metadata: { copyright: 'Studio' },
+    view: { width: 950.25, height: 600 }, dpr: 2, requestId: 5 };
+  const request = proofRequest(input);
+  assert.deepEqual(request, { session: 'folder', id: 'photo', settings: input.settings, edited: false,
+    options: options(preset.options), metadataOverrides: input.metadata, screenEdge: 1901, requestId: 5 });
+  assert.equal(proofRequest({ ...input, view: { width: 4000, height: 2000 } }).screenEdge, 4096);
+  assert.equal(proofRequest({ ...input, view: { width: 0, height: 0 } }).screenEdge, 1);
+  assert.equal(proofRequest({ ...input, edited: true, saved: null }).edited, false);
+  assert.deepEqual(proofRequest({ ...input, edited: true, settings: undefined }).settings, input.saved.settings);
+  assert.equal(proofRequest({ ...input, edited: true }).edited, true);
+  assert.equal(proofBadge(preset, request.options, { width: 3000, height: 2000 }), 'Proof: Lab print · Lab Gloss · 3000×2000');
+  assert.equal(proofBadge(PRESETS[0], options(PRESETS[0].options), { width: 1901, height: 1267, capped: true }),
+    'Proof: Web 2048 px JPEG · sRGB · 1901×1267 · Proof at screen size');
 });
 
 async function fixture(t) {

@@ -59,6 +59,25 @@ options, naming, subfolder and conflict policy migrate into My last export.
 Legacy WebP options retain lossless mode.
 Last used also remains available independently of presets.
 
+### Preview an export preset
+
+Turn on **Proof** in Review, Develop or Tether, or press Ctrl/Cmd+Shift+F.
+Choose a built-in or saved preset. The viewer shows the selected photo with
+that preset’s color profile and rendering intent, resize, output sharpening,
+watermark and compression. For a RAW, Proof uses the current Develop
+adjustments. If the viewer shows a saved external edit, Proof uses that edit.
+Proof follows the selection and runs in memory in the desktop app.
+
+The badge shows the preset, color space and displayed pixel dimensions.
+At 100%, one proof pixel occupies one physical screen pixel. For outputs
+over 24 megapixels or 8192 pixels on the long edge, **Proof at screen size**
+indicates a smaller render. Sharpening and compression can look different
+at that size. For a JPEG with a file size limit, choose smaller output
+dimensions to preview the quality the encoder actually selects. If an ICC
+profile moves or changes, select it again and save the preset.
+
+### Export several presets
+
 Turn on **Export multiple presets** and check the saved presets you want to
 run. With two or more selected, each runs in preset list order on the same
 photos and uses its saved output settings, naming and existing-file policy.

@@ -1,10 +1,12 @@
 # Preview colour management
 
-PhotoCull produces sRGB previews and identifies their colour space with an ICC profile. WebView2 (Windows), WKWebView (macOS), or WebKitGTK handles presentation to the screen. On Windows 11 with Auto Color Management (ACM) or HDR active, Windows performs the final display conversion and expects ordinary application content in sRGB. No preview pixels are manually converted to a monitor's device values. That avoids a second conversion by the webview/compositor. Display changes are handled by the webview/OS; cached image bytes are independent of the monitor.
+PhotoCull produces ordinary previews in sRGB and identifies their colour space with an ICC profile. WebView2 (Windows), WKWebView (macOS), or WebKitGTK handles presentation to the screen. On Windows 11 with Auto Color Management (ACM) or HDR active, Windows performs the final display conversion and expects ordinary application content in sRGB. No preview pixels are manually converted to a monitor's device values. That avoids a second conversion by the webview/compositor. Display changes are handled by the webview/OS; cached image bytes are independent of the monitor.
 
 This covers the grid/contact sheet, filmstrip, navigator, Review fit/full-size loupe, Develop drafts and settled frames, Dehancer results, and before/after. Existing full-size upright JPEGs retain their embedded source profile when passed through. Untagged JPEGs retain the normal sRGB assumption. Missing monitor profiles keep the normal sRGB fallback. macOS keeps WKWebView's native colour management.
 
-Histograms and clipping calculations still describe the image's output space (sRGB), before the presentation transform. Exports, TIFFs sent to Dehancer, metadata writes, and copied originals do not use a display profile. Native preview ICC metadata is added only by `encode_frame`, which is separate from export encoding.
+Histograms and clipping calculations describe the ordinary Develop preview's sRGB pixels before presentation. Exports, TIFFs sent to Dehancer, metadata writes, and copied originals use the workflow's source or output space. Ordinary native previews embed sRGB through `encode_frame`.
+
+**Proof** runs the export encoder in memory. JPEG, PNG and WebP frames carry their export profile into the webview. AVIF uses the codec's sRGB signalling. For TIFF and JPEG XL, PhotoCull decodes the encoded export and sends a 16-bit PNG that preserves the export's matrix ICC profile where possible. When the decoder resolves an ICC lookup table or a container colour encoding, the PNG carries a Rec. 2020 profile. This PNG displays the SDR range of floating-point exports. The webview handles the final screen conversion for every proof format.
 
 ## Root cause
 

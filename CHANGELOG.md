@@ -15,11 +15,13 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 - Turn on **Export multiple presets** to create several versions of the same photos in one run. Each preset writes to its own subfolder, and the summary shows what each preset exported, skipped or failed to write.
 - Choose an installed RGB ICC profile or open one from a file. Export embeds that profile in JPEG, PNG, 8- or 16-bit TIFF, and lossless JPEG XL. A preset with a missing or changed profile stops the batch before it writes any files.
+- Turn on **Proof** in Review, Develop or Tether to see a saved export preset’s color, dimensions, sharpening and compression on the selected photo.
 
 ### Develop
 
 - Hold a **Speed Edit** shortcut and drag or scroll over a RAW photo in Develop, Review or the Tether loupe. See the value as you adjust it and undo the whole gesture in one step.
 - Open **Crop** to reframe a RAW with presets or a custom aspect ratio. Straighten with the slider or draw a horizon line, then rotate or flip the photo as needed. RAW exports use the saved framing.
+- Open **Perspective** to straighten converging lines with automatic Upright, guides drawn on the photo, or manual sliders. Trim empty corners with **Constrain crop**. RAW exports use the saved correction.
 
 ## [0.9.8] - 2026-11-27
 

@@ -6,7 +6,8 @@
   const same = (a, b) => a.orientation === b.orientation && a.crop.flip_h === b.crop.flip_h && a.crop.flip_v === b.crop.flip_v &&
     String(a.crop.aspect) === String(b.crop.aspect) && a.crop.geometry.angle === b.crop.geometry.angle && G.sameRect(a.crop.geometry.rect, b.crop.geometry.rect);
   class CropTool {
-    constructor({ node, button, onDone, onCancel }) {
+    constructor({ node, button, onDone, onCancel, onFrameChange }) {
+      this.onFrameChange = onFrameChange;
       this.surface = node('div', { id: 'develop-crop-surface', tabindex: -1, role: 'group', 'aria-label': 'Crop preview', hidden: '' });
       this.image = node('img', { alt: 'Uncropped photo', draggable: 'false', hidden: '' });
       this.frame = node('div', { id: 'develop-crop-frame', hidden: '' });
@@ -14,7 +15,8 @@
       this.frame.append(this.move, ...Object.entries(handles).map(([key, label]) =>
         node('button', { type: 'button', 'data-crop-handle': key, 'aria-label': label + ' crop handle' })));
       this.line = node('div', { class: 'develop-crop-line', 'aria-hidden': 'true', hidden: '' });
-      this.surface.append(this.image, this.frame, this.line);
+      this.effectiveFrame = node('div', { id: 'develop-crop-effective', 'aria-hidden': 'true', hidden: '' });
+      this.surface.append(this.image, this.frame, this.effectiveFrame, this.line);
 
       const aspectLabel = node('label', { for: 'develop-crop-aspect', text: 'Aspect' });
       const choices = [['original', 'Original'], ['free', 'Free'], ...presets.map(p => [p, p]), ['custom', 'Custom']];
@@ -44,6 +46,7 @@
       this.flipH = button('Flip horizontal', () => this.flip('flip_h'), { 'aria-pressed': 'false' });
       this.flipV = button('Flip vertical', () => this.flip('flip_v'), { 'aria-pressed': 'false' });
       this.cancel = button('Cancel', onCancel);
+      this.effectiveHint = node('span', { class: 'subtle small', text: 'The dashed frame shows the crop after corrections.', hidden: '' });
       this.toolbar = node('div', { id: 'develop-crop-tools', role: 'group', 'aria-label': 'Crop controls', hidden: '' }, [
         node('div', { class: 'develop-crop-row' }, [aspectLabel, this.aspect, this.custom, swap]),
         node('div', { class: 'develop-crop-row' }, [node('label', { for: this.angle.id, text: 'Straighten' }), this.angle, this.degrees, this.ruler, this.rulerHint]),
@@ -54,6 +57,7 @@
           button('Reset crop', () => this.change({ ...this.state, crop: { ...this.state.crop, geometry: { rect: G.unit, angle: 0 }, aspect: null } }), { id: 'develop-crop-reset' }),
           this.cancel, button('Done', onDone, { id: 'develop-crop-done', class: 'button primary' }),
         ]),
+        this.effectiveHint,
       ]);
       new ResizeObserver(() => this.layout()).observe(this.surface);
       this.surface.onpointerdown = event => this.down(event);
@@ -75,12 +79,16 @@
       this.surface.hidden = this.toolbar.hidden = false;
       this.setReady(false);
     }
-    showImage(url, previewW, previewH) {
+    orientation() { return this.state?.orientation || this.initial?.settings.orientation || 'Normal'; }
+    showImage(url, previewW, previewH, orientation, effectiveRect) {
       if (this.initial) {
         const { settings, w, h } = this.initial;
         this.initial = null;
-        this.start(settings, ...G.sourceSize(w, h, previewW, previewH));
+        const [sourceW, sourceH] = G.orientedSize(orientation, previewW, previewH);
+        this.start(settings, ...G.sourceSize(w, h, sourceW, sourceH));
       }
+      this.renderedOrientation = orientation;
+      this.effectiveRect = effectiveRect;
       this.image.src = url;
       this.image.hidden = this.frame.hidden = false;
       this.layout();
@@ -104,6 +112,8 @@
     }
     close() {
       this.state = this.initial = this.steps = this.drag = this.angleStart = this.layoutData = null;
+      this.effectiveRect = null;
+      this.effectiveHint.hidden = this.effectiveFrame.hidden = true;
       this.frame.classList.remove('dragging');
       this.setRuler(false);
       this.surface.hidden = this.toolbar.hidden = this.image.hidden = this.frame.hidden = true;
@@ -113,12 +123,13 @@
     history(redo) {
       if (!this.steps || this.drag || this.angleStart) return;
       const i = this.index + (redo ? 1 : -1);
-      if (this.steps[i]) { this.index = i; this.change(this.steps[i], false); }
+      if (this.steps[i]) { this.index = i; this.change(this.steps[i], false); this.onFrameChange(); }
     }
     record() {
       if (same(this.state, this.steps[this.index])) return;
       this.steps.splice(++this.index, Infinity, this.state);
       if (this.index > 500) { this.steps.splice(1, 1); this.index--; }
+      this.onFrameChange();
     }
     size(settings = this.state) { return G.orientedSize(settings.orientation, this.w, this.h); }
     visual(settings = this.state) { return G.mirrorCrop(settings.crop.geometry, settings.crop.flip_h, settings.crop.flip_v); }
@@ -128,6 +139,7 @@
     }
     flip(key) { this.change({ ...this.state, crop: { ...this.state.crop, [key]: !this.state.crop[key] } }); }
     change(settings, record = true) {
+      if (!same(settings, this.state)) this.effectiveRect = null;
       this.state = settings;
       if (record) this.record();
       this.controls(); this.layout();
@@ -192,11 +204,17 @@
       const scale = Math.min((sw - 24) / (w * c + h * s), (sh - 24) / (w * s + h * c));
       const x = (sw - w * scale) / 2, y = (sh - h * scale) / 2;
       this.layoutData = { x, y, scale };
-      const [mirror, turns] = G.orientationParts(this.state.orientation), { flip_h, flip_v } = this.state.crop;
-      Object.assign(this.image.style, { width: this.w * scale + 'px', height: this.h * scale + 'px',
-        transform: `translate(-50%, -50%) scale(${flip_h ? -1 : 1}, ${flip_v ? -1 : 1}) rotate(${this.state.crop.geometry.angle + 90 * turns}deg) scaleX(${mirror ? -1 : 1})` });
-      Object.assign(this.frame.style, { left: x + rect.x0 * w * scale + 'px', top: y + rect.y0 * h * scale + 'px',
-        width: G.width(rect) * w * scale + 'px', height: G.height(rect) * h * scale + 'px' });
+      const [, turns] = G.orientationParts(this.state.orientation), { flip_h, flip_v } = this.state.crop;
+      const [, renderedTurns] = G.orientationParts(this.renderedOrientation);
+      const [rw, rh] = G.orientedSize(this.renderedOrientation, this.w, this.h);
+      Object.assign(this.image.style, { width: rw * scale + 'px', height: rh * scale + 'px',
+        transform: `translate(-50%, -50%) scale(${flip_h ? -1 : 1}, ${flip_v ? -1 : 1}) rotate(${this.state.crop.geometry.angle + 90 * (turns - renderedTurns)}deg)` });
+      const place = (element, r) => Object.assign(element.style, { left: x + r.x0 * w * scale + 'px', top: y + r.y0 * h * scale + 'px',
+        width: G.width(r) * w * scale + 'px', height: G.height(r) * h * scale + 'px' });
+      place(this.frame, rect);
+      const effective = this.effectiveRect && G.mirrorCrop({ rect: this.effectiveRect, angle }, flip_h, flip_v).rect;
+      this.effectiveHint.hidden = this.effectiveFrame.hidden = !effective || G.sameRect(effective, rect);
+      if (!this.effectiveFrame.hidden) place(this.effectiveFrame, effective);
     }
     down(event) {
       const handle = event.target.dataset.cropHandle;

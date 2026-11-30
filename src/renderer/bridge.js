@@ -96,11 +96,11 @@
     return { ...snapshot, deleteMode: 'trash', ...local };
   }
 
-  // develop_render replies with [u32 LE header length][JSON header][JPEG].
+  // Native frames reply with [u32 LE header length][JSON header][encoded image].
   const unpackFrame = buffer => {
     const view = new DataView(buffer), length = view.getUint32(0, true);
     const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, length)));
-    return { ...header, blob: new Blob([new Uint8Array(buffer, 4 + length)], { type: 'image/jpeg' }) };
+    return { ...header, blob: new Blob([new Uint8Array(buffer, 4 + length)], { type: header.mime || 'image/jpeg' }) };
   };
 
   // Tether replies may be {ok,value|error}; failures become an Error with code, retryable, field and currentRev.
@@ -185,7 +185,8 @@
     exportPlan: (session, ids, options) => backend('export-plan', session, ids, options),
     // Rendering (Rust shell). settings are partial Lightcraft develop settings.
     developInfo: (session, id) => shell('develop_info', { session, id }),
-    developRender: async (session, id, settings, settled) => unpackFrame(await shell('develop_render', { session, id, settings, settled: !!settled })),
+    developRender: async (session, id, settings, settled, preview) => unpackFrame(await shell('develop_render', { session, id, settings, settled: !!settled, preview })),
+    developUpright: (session, id, settings, mode) => shell('develop_upright', { session, id, settings, mode }),
     developTiffs: (session, folder, items, options = {}) => shell('develop_tiffs', { session, folder, items, options }),
     developCancel: () => shell('develop_cancel', {}),
     editExternal: (session, ids, editorId) => shell('edit_external', { session, ids, editorId }),
@@ -195,6 +196,8 @@
     handoffClean: (session, token, allowUnexported) => tauri ? shell('clean_handoffs', { session, token, allowUnexported }) : backend('handoff-clean', session, token, allowUnexported),
     exportPhotos: (session, items, options, overwrite = false, metadataOverrides = null) => shell('export_photos', { session, items, options, overwrite, metadataOverrides }),
     exportPhotoBatch: (session, sources, presets, metadataOverrides) => shell('export_photo_batch', { session, sources, presets, metadataOverrides }),
+    proofRender: async request => unpackFrame(await shell('proof_render', { request })),
+    proofCancel: requestId => shell('proof_cancel', { requestId }),
     installedExportProfiles: () => shell('installed_export_profiles', {}),
     readExportProfile: path => shell('read_export_profile', { path }),
     pickExportProfile: () => shell('pick_export_profile', {}),

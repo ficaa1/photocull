@@ -496,7 +496,7 @@
       el.navigatorPanel.hidden = !(active && docked);
       el.navigatorOverlay.hidden = !(active && !docked && this.view.zoomed);
       if (!active) return;
-      const url = this.imageUrl(this.item, 'thumb');
+      const url = this.view.proof?.image.src || this.imageUrl(this.item, 'thumb');
       if (el.navigatorImage.getAttribute('src') !== url) el.navigatorImage.src = url;
       const rect = this.navRect(); if (!rect) return;
       const px = value => `${value}px`, visible = View.visibleRect(this.view.box(), this.view.size());
@@ -510,15 +510,16 @@
       el.zoomFit.setAttribute('aria-pressed', String(mode === 'fit'));
       el.zoomFill.setAttribute('aria-pressed', String(mode === 'fill'));
       el.zoomLevel.textContent = formatPercent(percent);
-      el.zoomLevel.title = percent ? `Showing ${formatPercent(percent)} of the photo's real pixels` : '';
+      el.zoomLevel.title = percent ? `Showing ${formatPercent(percent)} of the ${view.proof ? 'proof pixels' : "photo's real pixels"}` : '';
       el.viewport.setAttribute('aria-label', view.zoomed ? `${formatPercent(percent) || 'Zoomed'} · drag to pan, click to fit` : 'Click to zoom');
       if (el.navigatorZoom) el.navigatorZoom.textContent = mode === 'fit' ? `Fit ${formatPercent(percent)}` : mode === 'fill' ? `Fill ${formatPercent(percent)}` : formatPercent(percent);
     }
     changed() {
       this.renderControls(); this.renderNavigator();
       // The drawn size decides which representation is needed.
-      if (this.item && this.context().mode === 'review') this.show(this.item);
+      if (!this.view.proof && this.item && this.context().mode === 'review') this.show(this.item);
     }
+    showProof(frame) { this.view.setProof(frame); this.renderControls(); this.renderNavigator(); }
     layout() { this.view.apply(); this.renderNavigator(); }
     // A new folder: back to Fit and forget everything loaded.
     reset() {

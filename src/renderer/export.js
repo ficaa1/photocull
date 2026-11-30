@@ -123,12 +123,135 @@
     return result;
   }
 
+  function proofRequest({ session, id, saved, settings = saved?.settings, edited, preset, metadata, view, dpr, requestId }) {
+    const screenEdge = Math.min(4096, Math.max(1, Math.ceil(Math.max(view.width, view.height) * dpr)));
+    return {
+      session, id, settings: settings || {}, edited: !!(edited && saved?.edited && saved.tiff),
+      options: options(preset.options), metadataOverrides: metadata ?? null, screenEdge, requestId,
+    };
+  }
+
+  function proofBadge(preset, options, { width, height, capped }) {
+    const space = options.iccProfile?.description || SPACES[options.colorSpace];
+    return `Proof: ${preset.name} · ${space} · ${width}×${height}${capped ? ' · Proof at screen size' : ''}`;
+  }
+
+  const opt = (value, label) => { const node = document.createElement('option'); node.value = value; node.textContent = label; return node; };
+
+  function createProof({ api, settings, review, develop }) {
+    const slots = { review, develop };
+    let enabled = false, presetId = 'web-jpeg', input, active, frame, key, target, timer, work;
+    let requestId = Date.now() * 1000;
+    let choices = '';
+    const setStatus = message => {
+      if (!active) return;
+      active.badge.textContent = message;
+      active.badge.classList.toggle('chip', !!message);
+    };
+    const clear = () => {
+      clearTimeout(timer); timer = null;
+      if (work && !work.cancelled) {
+        work.cancelled = true;
+        if (work.native) void api.proofCancel(work.id).catch(() => {});
+      }
+      setStatus('');
+      if (frame) {
+        active.stage.classList.remove('showing-proof');
+        active.show(null);
+        URL.revokeObjectURL(frame.image.src); frame = null;
+      }
+    };
+    const toggle = () => { if (input?.item) { enabled = !enabled; sync(input); } };
+    for (const [name, slot] of Object.entries(slots)) {
+      slot.button = document.createElement('button'); slot.button.type = 'button';
+      slot.button.id = `${name}-proof`; slot.button.textContent = 'Proof';
+      slot.button.className = name === 'review' ? 'chip' : 'button quiet';
+      slot.button.setAttribute('aria-pressed', 'false'); slot.button.onclick = toggle;
+      slot.select = document.createElement('select'); slot.select.id = `${name}-proof-preset`;
+      slot.select.className = 'chip proof-preset'; slot.select.hidden = true;
+      slot.select.setAttribute('aria-label', 'Proof export preset');
+      slot.select.onchange = () => { presetId = slot.select.value; sync(input); };
+      slot.badge = document.createElement('p'); slot.badge.id = `${name}-proof-status`;
+      slot.badge.className = 'proof-status'; slot.badge.setAttribute('role', 'status');
+      slot.toolbar.prepend(slot.button, slot.select); slot.stage.append(slot.badge);
+    }
+
+    function sync(next) {
+      input = next;
+      const slot = slots[next?.slot];
+      const presets = settings().exportPresets || PRESETS;
+      const preset = presets.find(p => p.id === presetId) ?? presets[0];
+      presetId = preset?.id ?? '';
+      const list = JSON.stringify(presets.map(p => [p.id, p.name]));
+      for (const surface of Object.values(slots)) {
+        if (list !== choices) surface.select.replaceChildren(...presets.map(p => opt(p.id, p.name)));
+        surface.select.value = presetId;
+        surface.button.hidden = slot !== surface;
+        surface.button.disabled = !next?.item || !preset;
+        surface.button.setAttribute('aria-pressed', String(enabled));
+        surface.select.hidden = !enabled || surface.button.hidden || surface.button.disabled;
+      }
+      choices = list;
+      const metadata = settings().metadata;
+      const nextKey = enabled && next?.item && preset
+        ? JSON.stringify([next.slot, next.session, next.item.id, next.revision, next.settings, next.edited, preset, metadata]) : null;
+      if (key === nextKey) return;
+      clear();
+      active = slot; key = nextKey;
+      target = key ? { next, preset, metadata } : null;
+      if (!key) return;
+      setStatus('Preparing proof…');
+      timer = setTimeout(() => {
+        timer = null;
+        if (!work) void render(target);
+      }, 180);
+    }
+
+    async function render(expected) {
+      const { next, preset, metadata } = expected;
+      const job = work = { id: ++requestId };
+      const current = () => target === expected;
+      let url;
+      try {
+        const { session, item, settings, edited } = next;
+        const saved = (item.raw && settings === undefined) || edited ? await api.developGet(session, item.id) : null;
+        if (!current()) return;
+        const request = proofRequest({ session, id: item.id, saved, settings, edited, preset, metadata,
+          view: active.stage.getBoundingClientRect(), dpr: active.view.dpr(), requestId: job.id });
+        request.options = await encoderOptions(request.options);
+        if (!current()) return;
+        job.native = true;
+        const result = await api.proofRender(request);
+        job.native = false;
+        if (!current()) return;
+        const image = new Image();
+        image.alt = `Export proof of ${item.name}`; image.draggable = false; image.className = 'proof-image';
+        url = URL.createObjectURL(result.blob); image.src = url;
+        try { await image.decode(); }
+        catch { throw new Error('This webview could not display the exported image. Try a JPEG or PNG preset.'); }
+        if (!current()) return;
+        frame = { ...result, image }; url = null;
+        active.stage.classList.add('showing-proof');
+        active.show(frame);
+        setStatus(proofBadge(preset, request.options, frame));
+      } catch (error) {
+        if (current()) setStatus(`Proof unavailable. ${error.message || String(error)}`);
+      } finally {
+        if (url) URL.revokeObjectURL(url);
+        work = null;
+        if (target && target !== expected && !timer) void render(target);
+      }
+    }
+    window.addEventListener('pagehide', () => sync(null));
+    sync(null);
+    return { sync, toggle, available: () => !!input?.item };
+  }
+
   function init({ api, state, selection, buildNaming, readNaming, toast, updateItems }) {
     const $ = id => document.getElementById('image-export-' + id), dialog = $('dialog');
     let destination = '', running = false, cancelRequested = false, nativeRunning = false;
     let lastUsed, previewGeneration = 0, snapshot = [], session, batchProgress, batchDestination, awaitingBatchStart = false;
     const singleControls = dialog.querySelectorAll('[data-single-export]');
-    const opt = (value, label) => { const node = document.createElement('option'); node.value = value; node.textContent = label; return node; };
     const setChoices = (id, values) => $(id).replaceChildren(...Object.entries(values).map(([v, label]) => opt(v, label)));
     setChoices('format', Object.fromEntries(Object.entries(FORMATS).map(([v, spec]) => [v, spec.label])));
     setChoices('resize', MODES);
@@ -645,5 +768,5 @@
     document.getElementById('image-export').onclick = open;
     return { open, refresh };
   }
-  return { FORMATS, SPACES, MODES, PRESETS, options, init };
+  return { FORMATS, SPACES, MODES, PRESETS, options, proofRequest, proofBadge, createProof, init };
 });

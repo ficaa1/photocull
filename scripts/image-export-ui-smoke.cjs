@@ -1,4 +1,4 @@
-// Browser renderer/Node planning smoke; Rust encoders are exercised separately in the Windows app.
+// Browser renderer and Node planning smoke. Native tests exercise the Rust encoders separately.
 const { launch } = require('./launch.cjs');
 const fs = require('node:fs/promises'), path = require('node:path'), os = require('node:os'), assert = require('node:assert/strict');
 const sharp = require('sharp');
@@ -26,6 +26,30 @@ async function main() {
   const page = await app.firstWindow(), errors = [];
   page.on('pageerror', e => errors.push(e.message));
   try {
+    await page.exposeFunction('makeProofImage', async (width, height, format) => ({
+      width, height, bytes: Array.from(await sharp({
+        create: { width, height, channels: 3, background: '#456789' },
+      }).toFormat(format).toBuffer()),
+    }));
+    const bridge = await fs.readFile(path.join(__dirname, '../src/renderer/bridge.js'), 'utf8');
+    await page.route('**/bridge.js', route => route.fulfill({ contentType: 'text/javascript', body: bridge + `
+(() => {
+  window.proofCalls = [];
+  window.proofCancels = [];
+  window.photocull = { ...window.photocull, canDevelop: true,
+    proofRender: async request => {
+      window.proofCalls.push(request);
+      if (window.holdProof) {
+        window.holdProof = false;
+        await new Promise(resolve => { window.releaseProof = resolve; });
+      }
+      const { format } = request.options, width = request.options.resize.value;
+      const { height, bytes } = await window.makeProofImage(width, Math.round(width * 2 / 3), format);
+      return { width, height, capped: false, blob: new Blob([new Uint8Array(bytes)], { type: 'image/' + format }) };
+    },
+    proofCancel: async id => { window.proofCancels.push(id); window.releaseProof?.(); },
+  };
+})();` }));
     const source = await fs.readFile(path.join(__dirname, '../src/renderer/export.js'), 'utf8');
     await page.route('**/export.js', route => route.fulfill({ contentType: 'text/javascript', body: source + `\nconst realExportInit = PhotoCullExport.init;
 PhotoCullExport.init = context => {
@@ -277,11 +301,59 @@ PhotoCullExport.init = context => {
     await page.locator('#image-export-close').click(); await page.locator('#image-export').click();
     await multi.waitFor();
     assert.equal(await multi.isChecked(), false);
-    await page.locator('#image-export-close').click(); await page.locator('#export').click();
+    await page.locator('#image-export-close').click();
+    await page.locator('#review-mode').click();
+    const proof = page.locator('#review-proof'), proofPreset = page.locator('#review-proof-preset');
+    const proofImage = page.locator('#image-viewport .proof-image');
+    assert.equal(await proof.getAttribute('aria-pressed'), 'false');
+    assert.equal(await proofPreset.isVisible(), false);
+    await page.evaluate(() => { window.holdProof = true; });
+    await proof.click();
+    await page.waitForFunction(() => window.proofCalls.length === 1 && !!window.releaseProof);
+    assert.equal(await proofPreset.inputValue(), 'web-jpeg');
+    await proofPreset.selectOption(presetId);
+    await page.waitForFunction(() => document.querySelector('#review-proof-status').textContent === 'Proof: Renamed web · sRGB · 1200×800');
+    assert.equal(await proof.getAttribute('aria-pressed'), 'true');
+    const proofCalls = await page.evaluate(() => window.proofCalls);
+    assert.equal(proofCalls.length, 2);
+    assert.deepEqual(await page.evaluate(() => window.proofCancels), [proofCalls[0].requestId]);
+    assert.equal(proofCalls[0].options.quality, 85);
+    assert.equal(proofCalls[0].options.resize.value, 2048);
+    assert.equal(proofCalls[1].options.format, 'webp');
+    assert.equal(proofCalls[1].options.quality, 76);
+    assert.equal(proofCalls[1].options.bitDepth, 8);
+    assert.equal(proofCalls[1].options.sharpen, 'screen');
+    assert.deepEqual(proofCalls[1].options.resize, { mode: 'widthHeight', value: 1200, height: 800, dontEnlarge: true });
+    assert.deepEqual(proofCalls[1].options.watermark.textPng.slice(0, 8), [137,80,78,71,13,10,26,10]);
+    assert.equal(proofCalls[1].id, await page.evaluate(() => state.selected));
+    assert.ok(proofCalls[1].screenEdge > 1 && proofCalls[1].screenEdge <= 4096);
+    const viewport = page.locator('#image-viewport');
+    await viewport.click();
+    assert.equal(await proofImage.evaluate(img => parseFloat(img.style.width) * devicePixelRatio), 1200);
+    await page.waitForFunction(() => !document.querySelector('#image-viewport').classList.contains('animating'));
+    const beforePan = await proofImage.evaluate(img => img.style.transform);
+    const box = await viewport.boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+    await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x + 48, y); await page.mouse.up();
+    assert.notEqual(await proofImage.evaluate(img => img.style.transform), beforePan);
+    assert.equal(await page.evaluate(() => window.proofCalls.length), 2);
+    await page.locator('#zoom').click();
+    await page.screenshot({ path: path.join(reports, 'proof-on.png') });
+    await page.locator('.film-card[aria-label="b.jpg"]').click();
+    await page.waitForFunction(() => document.querySelector('#image-viewport .proof-image')?.alt === 'Export proof of b.jpg');
+    assert.equal(await page.evaluate(() => window.proofCalls[2].id === state.selected), true);
+    await page.locator('#develop-mode').click();
+    await page.waitForFunction(() => document.querySelector('#develop-proof-status').textContent === 'Proof: Renamed web · sRGB · 1200×800');
+    await page.locator('#develop-proof-zoom').click();
+    assert.equal(await page.locator('#develop .proof-image').evaluate(img => parseFloat(img.style.width) * devicePixelRatio), 1200);
+    await page.keyboard.press('Control+Shift+F');
+    assert.equal(await page.locator('#develop-proof').getAttribute('aria-pressed'), 'false');
+    assert.equal(await page.locator('#develop .proof-image').count(), 0);
+    await page.locator('#review-mode').click();
+    await page.locator('#export').click();
     assert.equal(await page.locator('#export-dialog').isVisible(), true);
     assert.deepEqual(errors, []);
-    console.log('PASS finished-image Export UI: format constraints, naming preview, option payload, progress, summary, reveal, last used, duplicate preflight, failures, cancel, multiple presets, Copy picks remains separate.');
-    await fs.writeFile(path.join(reports, 'smoke.json'), JSON.stringify({ passed: true, errors, calls, batch }, null, 2));
+    console.log('PASS finished-image Export UI: format constraints, naming, profile and option payloads, multiple presets, cancellation, proof, and Copy picks.');
+    await fs.writeFile(path.join(reports, 'smoke.json'), JSON.stringify({ passed: true, errors, calls, batch, proofCalls }, null, 2));
   } finally { await app.close(); await fs.rm(root, { recursive: true, force: true }); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

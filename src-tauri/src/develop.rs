@@ -6,13 +6,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
-use lightcraft_develop::{DevelopSettings, EmbeddedLens, WbMode, WbScale};
+use lightcraft_develop::{DevelopSettings, EmbeddedLens, Upright, WbMode, WbScale};
 use lightcraft_engine::export::{
-    encode_rendered, ExportFormat, ExportOptions, OutputDepth, OutputSpace,
+    encode_rendered, ExportFormat, ExportOptions, OutputDepth, OutputSpace, Resize,
 };
 use lightcraft_lensdb::LensDb;
 use lightcraft_pipeline::{RenderRequest, SourceInfo, StageCache};
@@ -23,6 +23,7 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::backend::Backend;
+use crate::export_encode::{self, ExtraOptions};
 use crate::export_icc::{self, TargetProfile};
 
 /// Preview sizes: a quick one while a slider moves, a sharper one once it settles.
@@ -42,6 +43,7 @@ pub struct Engine {
     lens_db: Mutex<Option<Arc<LensDb>>>,
     lens_downloading: AtomicBool,
     cancel: Arc<AtomicBool>,
+    cancelled_proof: AtomicU64,
     busy: AtomicBool,
 }
 
@@ -222,12 +224,12 @@ fn encode_frame(img: &Rgba8) -> Result<Vec<u8>, String> {
 }
 
 /// One binary reply: a little-endian u32 header length, the JSON header, then the JPEG frame.
-fn pack(header: &Value, jpeg: Vec<u8>) -> Vec<u8> {
+fn pack(header: &Value, frame: Vec<u8>) -> Vec<u8> {
     let header = serde_json::to_vec(header).unwrap_or_default();
-    let mut out = Vec::with_capacity(4 + header.len() + jpeg.len());
+    let mut out = Vec::with_capacity(4 + header.len() + frame.len());
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(&header);
-    out.extend_from_slice(&jpeg);
+    out.extend(frame);
     out
 }
 
@@ -254,6 +256,7 @@ impl Engine {
             lens_db: Mutex::default(),
             lens_downloading: AtomicBool::new(false),
             cancel: Arc::default(),
+            cancelled_proof: AtomicU64::new(0),
             busy: AtomicBool::new(false),
         }
     }
@@ -342,6 +345,50 @@ pub async fn develop_info(
     .await
 }
 
+fn upright_transform(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    settings: &DevelopSettings,
+    mode: Upright,
+) -> Result<lightcraft_geom::Homography, String> {
+    if matches!(mode, Upright::Off | Upright::Guided) {
+        return Err("Choose an automatic Upright mode.".into());
+    }
+    Ok(lightcraft_pipeline::upright::auto_transform(
+        src, info, settings, mode,
+    ))
+}
+
+#[tauri::command]
+pub async fn develop_upright(
+    engine: State<'_, Arc<Engine>>,
+    backend: State<'_, Backend>,
+    session: String,
+    id: String,
+    settings: Value,
+    mode: Upright,
+) -> Result<lightcraft_geom::Homography, String> {
+    let ctx = Engine::context(&backend, &session, &id).await?;
+    if !ctx.raw {
+        return Err("Only RAW files can be developed.".into());
+    }
+    let engine = engine.inner().clone();
+    blocking(move || {
+        let photo = engine.photo(Path::new(&ctx.file))?;
+        let level = photo.level(DRAFT_EDGE)?;
+        let s = settings_for(&level.info, &settings)?;
+        upright_transform(&level.src, &level.info, &s, mode)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DevelopPreview {
+    Crop,
+    Guides,
+}
+
 /// Renders a preview with `settings` (partial Lightcraft develop settings) and returns
 /// `[u32 header length][JSON header with size, histogram and timing][JPEG]`.
 #[tauri::command]
@@ -352,6 +399,7 @@ pub async fn develop_render(
     id: String,
     settings: Value,
     settled: bool,
+    preview: Option<DevelopPreview>,
 ) -> Result<Response, String> {
     let ctx = Engine::context(&backend, &session, &id).await?;
     let engine = engine.inner().clone();
@@ -361,25 +409,78 @@ pub async fn develop_render(
         let t = Instant::now();
         let level = photo.level(edge)?;
         let load_ms = ms(t);
-        let s = settings_for(&level.info, &settings)?;
+        let mut s = settings_for(&level.info, &settings)?;
+        let mut request = RenderRequest::fit(edge, edge);
         let t = Instant::now();
-        let r = lightcraft_pipeline::render_cached(
-            &level.src,
-            &level.info,
-            &s,
-            &RenderRequest::fit(edge, edge),
-            &level.cache,
-        );
+        let constrained_crop = match preview {
+            Some(DevelopPreview::Crop) => {
+                let frame = lightcraft_pipeline::plan(&level.src, &level.info, &s, &request).frame;
+                s.crop.flip_h = false;
+                s.crop.flip_v = false;
+                request.apply_crop = false;
+                Some(frame.crop.rect)
+            }
+            Some(DevelopPreview::Guides) => {
+                s.geometry = Default::default();
+                request.apply_crop = false;
+                None
+            }
+            None => None,
+        };
+        let r =
+            lightcraft_pipeline::render_cached(&level.src, &level.info, &s, &request, &level.cache);
         let render_ms = ms(t);
         let frame = encode_frame(&r.image)?;
         let header = json!({
             "width": r.image.width, "height": r.image.height, "edge": edge,
             "loadMs": load_ms, "renderMs": render_ms,
+            "constrainedCrop": constrained_crop,
             "histogram": serde_json::to_value(&r.histogram).unwrap_or(Value::Null),
         });
         Ok(Response::new(pack(&header, frame)))
     })
     .await
+}
+
+#[cfg(test)]
+mod upright_tests {
+    use super::*;
+    use lightcraft_geom::Point;
+
+    #[test]
+    fn vertical_upright_straightens_converging_edges() {
+        let (w, h) = (640, 480);
+        let mut image = Rgb32f::new(w, h);
+        let centre = w as f64 / 2.0;
+        let slopes = [-0.23, -0.14, 0.14, 0.23];
+        let edge_x = |slope: f64, y: f64| centre + slope * (y + 600.0);
+        for (y, row) in image.data.chunks_exact_mut(w).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let bright = slopes
+                    .iter()
+                    .any(|&slope| (x as f64 + 0.5 - edge_x(slope, y as f64 + 0.5)).abs() < 4.0);
+                *pixel = [if bright { 0.9 } else { 0.02 }; 3];
+            }
+        }
+        let transform = upright_transform(
+            &image,
+            &SourceInfo::default(),
+            &DevelopSettings::default(),
+            Upright::Vertical,
+        )
+        .unwrap();
+        for slope in slopes {
+            let point = |y| {
+                transform.apply(Point::new(
+                    (edge_x(slope, y) - centre) / centre,
+                    (y - h as f64 / 2.0) / centre,
+                ))
+            };
+            let (top, bottom) = (point(60.0), point(420.0));
+            assert!((bottom.y - top.y).abs() > 0.5);
+            assert!((bottom.x - top.x).abs() < 0.035 * (bottom.y - top.y).abs());
+        }
+    }
 }
 
 fn known_handoff(tiff: Option<&str>) -> Result<PathBuf, String> {
@@ -1251,24 +1352,17 @@ struct ExportJob {
     profile: Option<Arc<TargetProfile>>,
 }
 
-async fn run_export(
-    app: &AppHandle,
-    engine: &Arc<Engine>,
-    backend: &Backend,
-    session: &str,
-    job: ExportJob,
-    metadata_overrides: Option<Value>,
-    preset_index: Option<usize>,
-) -> Result<(Vec<Value>, Vec<Value>), String> {
-    let ExportJob {
-        items,
-        mut options,
-        overwrite,
-        profile,
-    } = job;
-    if items.is_empty() && preset_index.is_some() {
-        return Ok((vec![], vec![]));
-    }
+struct PreparedExport {
+    options: ExportOptions,
+    extra: ExtraOptions,
+    profile: Option<Arc<TargetProfile>>,
+}
+
+fn prepare_export(
+    engine: &Engine,
+    mut options: Value,
+    profile: Option<Arc<TargetProfile>>,
+) -> Result<(PreparedExport, Option<PathBuf>), String> {
     // Lightcraft's command params use lowercase, but TiffCompression's serde variants are capitalized.
     if let Some(value) = options.get_mut("tiffCompression") {
         if let Some(name) = value.as_str() {
@@ -1292,7 +1386,7 @@ async fn run_export(
     if profile.is_some() {
         options["colorSpace"] = json!("rec2020");
     }
-    let mut extra: crate::export_encode::ExtraOptions = serde_json::from_value(options.clone())
+    let mut extra: ExtraOptions = serde_json::from_value(options.clone())
         .map_err(|e| format!("Invalid encoder settings: {e}"))?;
     let o: ExportOptions =
         serde_json::from_value(options).map_err(|e| format!("Invalid export settings: {e}"))?;
@@ -1325,6 +1419,245 @@ async fn run_export(
     } else {
         watermark.prepare(&engine.data_dir, &o)?
     };
+    Ok((
+        PreparedExport {
+            options: o,
+            extra,
+            profile,
+        },
+        logo_file,
+    ))
+}
+
+struct EncodedExport {
+    bytes: Vec<u8>,
+    size: (usize, usize),
+    capped: bool,
+    staged_xmp: Option<String>,
+}
+
+struct ProofJob<'a> {
+    cancelled: &'a AtomicU64,
+    request_id: u64,
+    screen_edge: u32,
+}
+
+impl ProofJob<'_> {
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Relaxed) == self.request_id {
+            return Err("Proof cancelled.".into());
+        }
+        Ok(())
+    }
+
+    fn resize(
+        &self,
+        options: &ExportOptions,
+        size: (usize, usize),
+    ) -> Result<Option<Resize>, String> {
+        let edge = size.0.max(size.1);
+        match options.format {
+            ExportFormat::Webp if edge > 16_383 => {
+                return Err("WebP supports dimensions up to 16383 pixels.".into());
+            }
+            ExportFormat::Jpeg if edge > 65_535 => {
+                return Err("JPEG supports dimensions up to 65535 pixels.".into());
+            }
+            ExportFormat::Avif if edge > 65_535 => {
+                return Err("AVIF supports dimensions up to 65535 pixels.".into());
+            }
+            _ => {}
+        }
+        if edge <= 8192 && size.0.saturating_mul(size.1) <= 24_000_000 {
+            return Ok(None);
+        }
+        if options.limit_kb.is_some() {
+            return Err("This JPEG is too large to proof with its file size limit. Try a preset with smaller dimensions.".into());
+        }
+        Ok(Some(Resize {
+            dont_enlarge: false,
+            ..Resize::long_edge(self.screen_edge.clamp(1, 4096))
+        }))
+    }
+}
+
+fn output_size(o: &ExportOptions, native: (f64, f64)) -> (usize, usize) {
+    o.resize.map_or(
+        (native.0.round() as usize, native.1.round() as usize),
+        |resize| resize.apply(native.0, native.1),
+    )
+}
+
+impl PreparedExport {
+    fn render(
+        &self,
+        engine: &Arc<Engine>,
+        ctx: &Context,
+        settings: &Value,
+        edited: bool,
+        metadata_overrides: Option<&Value>,
+        proof: Option<&ProofJob<'_>>,
+    ) -> Result<EncodedExport, String> {
+        let check = || proof.map_or(Ok(()), ProofJob::check);
+        let options = |native| -> Result<_, String> {
+            check()?;
+            let mut o = std::borrow::Cow::Borrowed(&self.options);
+            let size = output_size(&o, native);
+            let resize = proof.map(|job| job.resize(&o, size)).transpose()?.flatten();
+            if let Some(resize) = resize {
+                o.to_mut().resize = Some(resize);
+                return Ok((o, resize.apply(native.0, native.1), true));
+            }
+            Ok((o, size, false))
+        };
+        check()?;
+        let source = std::fs::read(&ctx.file).map_err(|e| format!("{}: {e}", ctx.file))?;
+        let meta = lightcraft_meta::extract(&source);
+        let profile = self.profile.as_deref();
+        let (bytes, size, capped, meta) = if edited || !ctx.raw {
+            let data = if edited {
+                let tiff = ctx
+                    .tiff
+                    .as_deref()
+                    .ok_or("This photo has no external edit.")?;
+                std::fs::read(tiff).map_err(|e| format!("{tiff}: {e}"))?
+            } else {
+                source
+            };
+            let header = lightcraft_codecs::read_header(&data).map_err(|e| e.to_string())?;
+            let orientation = lightcraft_geom::Orientation::from_exif(header.orientation);
+            let (w, h) = (f64::from(header.width), f64::from(header.height));
+            let native = if orientation.swaps_axes() {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            let (o, size, capped) = options(native)?;
+            let meta = export_metadata(meta, &o, metadata_overrides, size);
+            let bytes = encode_finished(&data, &o, &self.extra, meta.as_ref(), profile)?;
+            (bytes, size, capped, meta)
+        } else {
+            drop(source);
+            check()?;
+            let photo = engine.photo(Path::new(&ctx.file))?;
+            let (src, info) = photo.source(usize::MAX)?;
+            let settings = settings_for(&info, settings)?;
+            let native = lightcraft_pipeline::native_output_size(src.width, src.height, &settings);
+            let (o, size, capped) = options(native)?;
+            let mut req = RenderRequest::fit(size.0, size.1);
+            (req.space, req.depth) = export_icc::render_space(&o, profile);
+            let r = lightcraft_pipeline::render(&src, &info, &settings, &req);
+            check()?;
+            let size = (r.image.width, r.image.height);
+            let meta = export_metadata(meta, &o, metadata_overrides, size);
+            let bytes = if let Some(profile) = profile {
+                let deep = r
+                    .deep
+                    .as_ref()
+                    .ok_or("ICC export needs a full-precision render.")?;
+                export_encode::encode_profile(deep, &o, &self.extra, profile, meta.as_ref())?
+            } else {
+                export_encode::encode_rendered(&r, &o, &self.extra, meta.as_ref())?
+            };
+            (bytes, size, capped, meta)
+        };
+        check()?;
+        let staged_xmp = if proof.is_none() && self.options.format == ExportFormat::Avif {
+            meta.as_ref().map(|m| lightcraft_meta::write_xmp(m, None))
+        } else {
+            None
+        };
+        Ok(EncodedExport {
+            bytes,
+            size,
+            capped,
+            staged_xmp,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProofRequest {
+    session: String,
+    id: String,
+    settings: Value,
+    edited: bool,
+    options: Value,
+    metadata_overrides: Option<Value>,
+    screen_edge: u32,
+    request_id: u64,
+}
+
+fn render_proof(
+    engine: &Arc<Engine>,
+    ctx: &Context,
+    request: ProofRequest,
+) -> Result<Vec<u8>, String> {
+    let job = ProofJob {
+        cancelled: &engine.cancelled_proof,
+        request_id: request.request_id,
+        screen_edge: request.screen_edge,
+    };
+    job.check()?;
+    let profile = export_icc::prepare(&request.options)?;
+    let (preset, _) = prepare_export(engine, request.options, profile)?;
+    let EncodedExport {
+        bytes,
+        size,
+        capped,
+        ..
+    } = preset.render(
+        engine,
+        ctx,
+        &request.settings,
+        request.edited,
+        request.metadata_overrides.as_ref(),
+        Some(&job),
+    )?;
+    let (mime, bytes) = export_encode::proof_frame(preset.options.format, bytes)?;
+    job.check()?;
+    Ok(pack(
+        &json!({ "width": size.0, "height": size.1, "capped": capped, "mime": mime }),
+        bytes,
+    ))
+}
+
+#[tauri::command]
+pub async fn proof_render(
+    engine: State<'_, Arc<Engine>>,
+    backend: State<'_, Backend>,
+    request: ProofRequest,
+) -> Result<Response, String> {
+    let ctx = Engine::context(&backend, &request.session, &request.id).await?;
+    let engine = engine.inner().clone();
+    blocking(move || render_proof(&engine, &ctx, request).map(Response::new)).await
+}
+
+#[tauri::command]
+pub fn proof_cancel(engine: State<'_, Arc<Engine>>, request_id: u64) {
+    engine.cancelled_proof.store(request_id, Ordering::Relaxed);
+}
+
+async fn run_export(
+    app: &AppHandle,
+    engine: &Arc<Engine>,
+    backend: &Backend,
+    session: &str,
+    job: ExportJob,
+    metadata_overrides: Option<Value>,
+    preset_index: Option<usize>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let ExportJob {
+        items,
+        options,
+        overwrite,
+        profile,
+    } = job;
+    if items.is_empty() && preset_index.is_some() {
+        return Ok((vec![], vec![]));
+    }
+    let (preset, logo_file) = prepare_export(engine, options, profile)?;
     let mut protected = Vec::new();
     if let Some(file) = logo_file {
         protected.push(std::fs::canonicalize(file).map_err(|_| "Choose the watermark PNG again.")?);
@@ -1360,7 +1693,6 @@ async fn run_export(
             let dest = PathBuf::from(&item.dest);
             let t = Instant::now();
             let partial = dest.with_file_name(format!("{}.partial", dest.file_name().unwrap_or_default().to_string_lossy()));
-            let mut staged_xmp: Option<String> = None;
             let result = (|| -> Result<&'static str, String> {
                 if dest.exists() && !overwrite {
                     return Ok("exists");
@@ -1377,39 +1709,9 @@ async fn run_export(
                 if protected.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&resolved.to_string_lossy())) {
                     return Err("Export cannot replace a source image or developed TIFF.".into());
                 }
-                let source = std::fs::read(&ctx.file).map_err(|e| format!("{}: {e}", ctx.file))?;
-                let meta = lightcraft_meta::extract(&source);
-                let bytes = if item.edited || !ctx.raw {
-                    let data = if item.edited {
-                        let tiff = ctx.tiff.as_deref().ok_or("This photo has no external edit.")?;
-                        std::fs::read(tiff).map_err(|e| format!("{tiff}: {e}"))?
-                    } else { source };
-                    let header = lightcraft_codecs::read_header(&data).map_err(|e| e.to_string())?;
-                    let orientation = lightcraft_geom::Orientation::from_exif(header.orientation);
-                    let (w, h) = if orientation.swaps_axes() { (header.height as usize, header.width as usize) } else { (header.width as usize, header.height as usize) };
-                    let size = o.resize.map_or((w, h), |r| r.apply(w as f64, h as f64));
-                    let meta = export_metadata(meta, &o, metadata_overrides.as_ref(), size);
-                    if o.format == ExportFormat::Avif { staged_xmp = meta.as_ref().map(|m| lightcraft_meta::write_xmp(m, None)); }
-                    encode_finished(&data, &o, &extra, meta.as_ref(), profile.as_deref())?
-                } else {
-                    drop(source);
-                    let photo = engine.photo(Path::new(&ctx.file))?;
-                    let (src, info) = photo.source(usize::MAX)?;
-                    let settings = settings_for(&info, &item.settings)?;
-                    let native = lightcraft_pipeline::native_output_size(src.width, src.height, &settings);
-                    let size = o.resize.map_or((native.0.round() as usize, native.1.round() as usize), |r| r.apply(native.0, native.1));
-                    let mut req = RenderRequest::fit(size.0, size.1);
-                    (req.space, req.depth) = export_icc::render_space(&o, profile.as_deref());
-                    let r = lightcraft_pipeline::render(&src, &info, &settings, &req);
-                    let meta = export_metadata(meta, &o, metadata_overrides.as_ref(), (r.image.width, r.image.height));
-                    if o.format == ExportFormat::Avif { staged_xmp = meta.as_ref().map(|m| lightcraft_meta::write_xmp(m, None)); }
-                    if let Some(profile) = &profile {
-                        let deep = r.deep.as_ref().ok_or("ICC export needs a full-precision render.")?;
-                        crate::export_encode::encode_profile(deep, &o, &extra, profile, meta.as_ref())?
-                    } else {
-                        crate::export_encode::encode_rendered(&r, &o, &extra, meta.as_ref())?
-                    }
-                };
+                let EncodedExport { bytes, staged_xmp, .. } = preset.render(
+                    &engine, &ctx, &item.settings, item.edited, metadata_overrides.as_ref(), None,
+                )?;
                 if engine.cancel.load(Ordering::SeqCst) { return Ok("cancelled"); }
                 // Exclusive staging creation never clobbers a stale partial file or follows its symlink.
                 let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
@@ -1499,6 +1801,133 @@ mod export_tests {
     use super::*;
     use lightcraft_engine::export::encode_with_metadata;
     use lightcraft_engine::export::{MetadataPolicy, Resize, ResizeMode};
+
+    #[test]
+    fn proof_render_matches_finished_export_at_full_size_and_caps_large_presets() {
+        use lightcraft_codecs::{decode, icc::write_named, NamedSpace};
+        let unique = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("photocull-proof-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dunce::canonicalize(dir).unwrap();
+        let file = dir.join("source.png");
+        let mut image = Rgba8::new(96, 64);
+        for (i, pixel) in image.data.iter_mut().enumerate() {
+            *pixel = [(i * 7) as u8, (i / 3) as u8, (i * 19) as u8, 255];
+        }
+        let source = lightcraft_codecs::encode_png(
+            &lightcraft_codecs::EncodeImage::rgba8(&image),
+            &Default::default(),
+        )
+        .unwrap();
+        std::fs::write(&file, &source).unwrap();
+        let ctx: Context =
+            serde_json::from_value(json!({ "file": file, "name": "source.png", "raw": false }))
+                .unwrap();
+        let profile_path = dir.join("print.icc");
+        let custom = write_named(NamedSpace::AdobeRgb);
+        std::fs::write(&profile_path, &custom).unwrap();
+        let mut selected =
+            serde_json::to_value(export_icc::get_profile(profile_path.clone()).unwrap()).unwrap();
+        selected["intent"] = json!("perceptual");
+        let engine = Arc::new(Engine::new(dir.clone()));
+        let request = |options: &Value| {
+            serde_json::from_value::<ProofRequest>(json!({
+                "session": "folder", "id": "source", "edited": false, "settings": {},
+                "options": options, "screenEdge": 64, "requestId": 1,
+            }))
+            .unwrap()
+        };
+        fn unpack(bytes: &[u8]) -> (Value, &[u8]) {
+            let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            (
+                serde_json::from_slice(&bytes[4..4 + len]).unwrap(),
+                &bytes[4 + len..],
+            )
+        }
+        for (space, expected_icc) in [
+            ("displayP3", write_named(NamedSpace::DisplayP3)),
+            ("custom", custom.clone()),
+        ] {
+            let options = json!({
+                "format": "jpeg", "colorSpace": space, "iccProfile": selected,
+                "quality": 37, "metadata": "none", "sharpen": "screen", "sharpenAmount": "high",
+                "resize": { "mode": "longEdge", "value": 72 },
+            });
+            let proof = render_proof(&engine, &ctx, request(&options)).unwrap();
+            let (header, jpeg) = unpack(&proof);
+            assert_eq!(
+                header,
+                json!({ "width": 72, "height": 48, "capped": false, "mime": "image/jpeg" })
+            );
+            let decoded = decode(jpeg, Default::default()).unwrap();
+            assert_eq!(
+                (decoded.width, decoded.height, decoded.bit_depth),
+                (72, 48, 8)
+            );
+            assert_eq!(decoded.icc.unwrap(), expected_icc);
+            let profile = export_icc::prepare(&options).unwrap();
+            let (export, _) = prepare_export(&engine, options.clone(), profile).unwrap();
+            assert_eq!(
+                jpeg,
+                export
+                    .render(&engine, &ctx, &json!({}), false, None, None)
+                    .unwrap()
+                    .bytes
+                    .as_slice()
+            );
+            let mut high = options.clone();
+            high["quality"] = json!(95);
+            let high = render_proof(&engine, &ctx, request(&high)).unwrap();
+            assert_ne!(jpeg, unpack(&high).1);
+            let mut no_sharpen = options;
+            no_sharpen["sharpen"] = json!("none");
+            let no_sharpen = render_proof(&engine, &ctx, request(&no_sharpen)).unwrap();
+            assert_ne!(jpeg, unpack(&no_sharpen).1);
+        }
+        let mut options = json!({
+            "format": "jpeg", "metadata": "none",
+            "resize": { "mode": "longEdge", "value": 18000, "dontEnlarge": false },
+        });
+        let proof = render_proof(&engine, &ctx, request(&options)).unwrap();
+        let (header, jpeg) = unpack(&proof);
+        assert_eq!(
+            header,
+            json!({ "width": 64, "height": 43, "capped": true, "mime": "image/jpeg" })
+        );
+        let decoded = decode(jpeg, Default::default()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (64, 43));
+        options["limitKb"] = json!(10);
+        assert!(render_proof(&engine, &ctx, request(&options))
+            .unwrap_err()
+            .contains("file size limit"));
+        options["format"] = json!("webp");
+        assert!(render_proof(&engine, &ctx, request(&options))
+            .unwrap_err()
+            .contains("16383"));
+        options = json!({
+            "format": "tiff", "bitDepth": 16, "colorSpace": "custom", "iccProfile": selected,
+        });
+        let proof = render_proof(&engine, &ctx, request(&options)).unwrap();
+        let (header, png) = unpack(&proof);
+        assert_eq!(header["mime"], "image/png");
+        let decoded = decode(png, Default::default()).unwrap();
+        assert_eq!(
+            (decoded.width, decoded.height, decoded.bit_depth),
+            (96, 64, 16)
+        );
+        assert_eq!(decoded.icc.unwrap(), custom);
+        std::fs::remove_file(profile_path).unwrap();
+        assert!(render_proof(&engine, &ctx, request(&options))
+            .unwrap_err()
+            .contains("missing or unreadable"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(file).unwrap(), source);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parallel_export_preserves_order_and_cancels_queued_work() {
