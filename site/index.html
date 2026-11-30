@@ -230,8 +230,8 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
     </div>
     <div class="frame">
       <picture>
-        <source media="(max-width:640px)" type="image/avif" srcset="img/review-dusk-phone-960.avif" width="960" height="939">
-        <source media="(max-width:640px)" type="image/webp" srcset="img/review-dusk-phone-960.webp" width="960" height="939">
+        <source media="(max-width:640px)" type="image/avif" srcset="img/review-dusk-phone-960.avif" width="960" height="825">
+        <source media="(max-width:640px)" type="image/webp" srcset="img/review-dusk-phone-960.webp" width="960" height="825">
         <source type="image/avif" srcset="img/review-dusk-1280.avif 1280w, img/review-dusk-2400.avif 2400w" sizes="(max-width:1448px) calc(100vw - 2 * clamp(20px,4vw,64px)), 1320px">
         <img src="img/review-dusk-1280.webp" srcset="img/review-dusk-1280.webp 1280w, img/review-dusk-2400.webp 2400w" sizes="(max-width:1448px) calc(100vw - 2 * clamp(20px,4vw,64px)), 1320px" width="1280" height="800" fetchpriority="high" alt="PhotoCull's Review view: a crowd at dusk lit by flares, picked with five stars. Sources and filters on the left, camera details and colour labels on the right, the filmstrip below.">
       </picture>
@@ -261,7 +261,7 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
       <div class="v frame plate">
         <picture>
           <source type="image/avif" srcset="img/backup-dialog-640.avif 640w, img/backup-dialog-1280.avif 1280w" sizes="(max-width:1020px) 90vw, 640px">
-          <img src="img/backup-dialog-640.webp" srcset="img/backup-dialog-640.webp 640w, img/backup-dialog-1280.webp 1280w" sizes="(max-width:1020px) 90vw, 640px" width="640" height="368" loading="lazy" decoding="async" alt="Back up card or folder dialog: source, destination and folder template, with the result: all 12 files backed up and verified, safe to format.">
+          <img src="img/backup-dialog-640.webp" srcset="img/backup-dialog-640.webp 640w, img/backup-dialog-1280.webp 1280w" sizes="(max-width:1020px) 90vw, 640px" width="640" height="368" loading="lazy" decoding="async" alt="Back up card or folder dialog: source, destination and folder template, with the result: all 10 files backed up and verified, safe to format.">
         </picture>
       </div>
     </div>
@@ -321,19 +321,38 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
       <div class="v frame plate">
         <picture>
           <source type="image/avif" srcset="img/export-dialog-600.avif 600w, img/export-dialog-1200.avif 1200w" sizes="(max-width:640px) 90vw, 460px">
-          <img src="img/export-dialog-600.webp" srcset="img/export-dialog-600.webp 600w, img/export-dialog-1200.webp 1200w" sizes="(max-width:640px) 90vw, 460px" width="600" height="806" loading="lazy" decoding="async" alt="Export finished images dialog: preset, all picks as the source, JPEG at quality 90 in sRGB, resizing and output sharpening, and the destination folder.">
+          <img src="img/export-dialog-600.webp" srcset="img/export-dialog-600.webp 600w, img/export-dialog-1200.webp 1200w" sizes="(max-width:640px) 90vw, 460px" width="600" height="806" loading="lazy" decoding="async" alt="Export finished images dialog: preset, all picks as the source, the option to export multiple presets, JPEG at quality 90 in sRGB, and the destination folder.">
         </picture>
       </div>
     </div>
     <div class="row">
       <div class="t"><h3>Shoot tethered</h3><p>Plug in a Sony α7 III or α7C II and shoot straight into a folder, with naming, adjustments and metadata applied as each frame lands. The α7C II also works over Wi‑Fi.</p><p>Shots the camera saved while it was unplugged come back from the card, without duplicates.</p></div>
-      <ul class="v specs" aria-label="Tethering features">
-        <li><b>Live View</b><span>1:1 focus loupe, peaking, zebras and a focus meter you can pin to three points</span></li>
+      <div class="v frame">
+        <picture>
+          <source type="image/avif" srcset="img/tether-1280.avif 1280w, img/tether-2400.avif 2400w" sizes="(max-width:1020px) 90vw, 860px">
+          <img src="img/tether-1280.webp" srcset="img/tether-1280.webp 1280w, img/tether-2400.webp 2400w" sizes="(max-width:1020px) 90vw, 860px" width="1280" height="800" loading="lazy" decoding="async" alt="The Tether workspace during a shoot with a Sony α7C II over USB: the newest frame, a crowd at dusk lit by flares, fills the view. Camera settings and capture naming sit on the left; histogram, navigator and capture details on the right.">
+        </picture>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="t"><h3>Live View</h3><p>Press L to see what the camera sees. Check focus at 1:1 with peaking and zebras, and step the lens from the keyboard.</p><p>The focus meter traces detail as you focus and marks the sharpest point. Pin up to three spots to compare them.</p></div>
+      <div class="v frame">
+        <picture>
+          <source type="image/avif" srcset="img/tether-live-1280.avif 1280w, img/tether-live-2400.avif 2400w" sizes="(max-width:1020px) 90vw, 860px">
+          <img src="img/tether-live-1280.webp" srcset="img/tether-live-1280.webp 1280w, img/tether-live-2400.webp 2400w" sizes="(max-width:1020px) 90vw, 860px" width="1280" height="800" loading="lazy" decoding="async" alt="Live View: a traffic officer in a high-visibility vest with cars blurred behind him, the measured area outlined and the focus meter tracing detail as the lens is stepped.">
+        </picture>
+      </div>
+    </div>
+
+    <div class="row">
+      <ul class="v specs" aria-label="More for tethered shooting">
         <li><b>Capture and Selects</b><span>Move a frame to Selects with / and take it back with Undo</span></li>
         <li><b>Hot Folder</b><span>Pull in files from another capture app with the same naming and settings</span></li>
         <li><b>Studio aids</b><span>Guides you drag on the photo, aspect masks and a reference overlay that follow the crop</span></li>
         <li><b>Follow new captures</b><span>The newest frame comes up on its own and pauses while you inspect another</span></li>
         <li><b>Naming presets</b><span>Save filename formats with lens, focal length and folder tokens</span></li>
+        <li><b>Flash guards</b><span>A warning above your flash sync speed, a wait for the strobe to recycle and a flag on frames that look like a misfire</span></li>
       </ul>
     </div>
   </div>
@@ -347,7 +366,7 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
       <div class="plate">
         <picture>
           <source type="image/avif" srcset="img/palette-dialog-640.avif 640w, img/palette-dialog-1280.avif 1280w" sizes="(max-width:1020px) 90vw, 500px">
-          <img src="img/palette-dialog-640.webp" srcset="img/palette-dialog-640.webp 640w, img/palette-dialog-1280.webp 1280w" sizes="(max-width:1020px) 90vw, 500px" width="640" height="275" loading="lazy" decoding="async" alt="The command palette searching for export: Export finished images with Ctrl+Shift+E, then the recipe export commands.">
+          <img src="img/palette-dialog-640.webp" srcset="img/palette-dialog-640.webp 640w, img/palette-dialog-1280.webp 1280w" sizes="(max-width:1020px) 90vw, 500px" width="640" height="371" loading="lazy" decoding="async" alt="The command palette searching for export: Export finished images with Ctrl+Shift+E, then the contact sheet, recipe and export proof commands.">
         </picture>
       </div>
     </div>
