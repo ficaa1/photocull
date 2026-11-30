@@ -25,6 +25,7 @@ The desktop bundle includes its Node runtime and image tools; Node and Rust are 
 4. **Develop RAWs.** Press `D`, choose a recipe and adjust white balance, light, tone, lens corrections or detail. Adjustments autosave and leave the original image unchanged. Copy/paste settings or apply them to selected RAWs or all RAW picks.
 5. **Edit in another app.** Configure an application in **Settings → External editors**, then use **Edit in…** or Ctrl/Cmd+E. PhotoCull develops a separate TIFF, PNG or JPEG and detects saves back to that file. A Dehancer preset is included.
 6. **Export finished images.** Use **Export…** or Ctrl/Cmd+Shift+E. It defaults to all picks, or choose Current selection. Saved external edits are used when available; otherwise RAWs are freshly developed. Choose your output settings and destination, or turn on **Export multiple presets** to write several versions in separate subfolders in one run.
+7. **Shoot tethered.** Open **Tether**, connect a Sony α7 III or α7C II and choose where shots go. Each frame arrives named, adjusted and tagged the way you set up the next capture. Press `T` to shoot and `L` for Live View.
 
 `Delete` moves photos to PhotoCull’s in-app Trash without changing files on disk. Deleting from Trash, Empty trash, or Shift+Delete asks for disk deletion. That removes originals, paired JPEGs and associated XMP. Camera cards support permanent deletion only; ordinary folders also offer the system Trash/Recycle Bin. PhotoCull cannot undo disk deletion.
 

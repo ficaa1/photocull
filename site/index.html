@@ -95,6 +95,10 @@ code,kbd{font-family:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace;font-
 .plate{display:grid;place-items:center;padding:clamp(20px,4vw,56px);background:var(--app)}
 .plate img{width:auto;max-height:620px;border-radius:10px;box-shadow:0 24px 64px -24px #000}
 .pair{display:grid;gap:16px}
+.specs{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(2,1fr);gap:0 var(--gap);border-top:1px solid var(--line-strong)}
+.specs li{padding:22px 0 24px;border-bottom:1px solid var(--line)}
+.specs b{display:block;font-weight:700;letter-spacing:-.01em;margin-bottom:6px}
+.specs span{display:block;color:var(--ink-2);font-size:17px;max-width:32ch}
 
 /* keyboard */
 .keys{padding-top:var(--section)}
@@ -183,7 +187,7 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
   .hero h1{font-size:12.4vw;line-height:.98}
   .hero .actions .btn{flex:1 1 100%}
   .hero .frame{margin-top:48px;border-radius:6px}
-  .steps,.facts,.os{grid-template-columns:1fr}
+  .steps,.facts,.os,.specs{grid-template-columns:1fr}
   .features>.wrap>h2{margin-bottom:56px}
   .plate{padding:16px}
   .plate img{max-height:none;width:100%}
@@ -293,7 +297,7 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
     </div>
 
     <div class="row">
-      <div class="t"><h3>RAW Develop</h3><p>White balance, light, tone curve, lens corrections and detail, with a live preview. Drag the histogram to move a tonal zone, press J for clipping and Shift+\ for a before and after split.</p><p>Recipes keep a look; a flat base for film emulation is included.</p></div>
+      <div class="t"><h3>RAW Develop</h3><p>White balance, light, tone curve, lens corrections and detail, with a live preview. Drag the histogram to move a tonal zone, press J for clipping and Shift+\ for a before and after split.</p><p>Crop, straighten and fix converging verticals on the photo itself. Hold Q, W or another Speed Edit key and drag to change exposure, contrast or colour without looking away.</p><p>Recipes keep a look; a flat base for film emulation is included.</p></div>
       <div class="v frame">
         <picture>
           <source type="image/avif" srcset="img/develop-1280.avif 1280w, img/develop-2400.avif 2400w" sizes="(max-width:1020px) 90vw, 860px">
@@ -313,13 +317,24 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
     </div>
 
     <div class="row">
-      <div class="t"><h3>Export finished images</h3><p>JPEG, JPEG XL, TIFF, PNG, AVIF and WebP. Resize, sharpen for screen or print, pick the colour space and what metadata to keep, and save it all as a preset.</p><p>Export uses your saved edit when there is one and develops the RAW when there is not. Source files are never overwritten.</p></div>
+      <div class="t"><h3>Export finished images</h3><p>JPEG, JPEG XL, TIFF, PNG, AVIF and WebP. Resize, sharpen for screen or print, pick the colour space and what metadata to keep, and save it all as a preset.</p><p>Export a full-size TIFF and a web JPEG in one run, or convert to your lab's ICC profile. Turn on Proof to see what a preset will deliver before anything is written.</p><p>Export uses your saved edit when there is one and develops the RAW when there is not. Source files are never overwritten.</p></div>
       <div class="v frame plate">
         <picture>
           <source type="image/avif" srcset="img/export-dialog-600.avif 600w, img/export-dialog-1200.avif 1200w" sizes="(max-width:640px) 90vw, 460px">
           <img src="img/export-dialog-600.webp" srcset="img/export-dialog-600.webp 600w, img/export-dialog-1200.webp 1200w" sizes="(max-width:640px) 90vw, 460px" width="600" height="806" loading="lazy" decoding="async" alt="Export finished images dialog: preset, all picks as the source, JPEG at quality 90 in sRGB, resizing and output sharpening, and the destination folder.">
         </picture>
       </div>
+    </div>
+    <div class="row">
+      <div class="t"><h3>Shoot tethered</h3><p>Plug in a Sony α7 III or α7C II and shoot straight into a folder, with naming, adjustments and metadata applied as each frame lands. The α7C II also works over Wi‑Fi.</p><p>Shots the camera saved while it was unplugged come back from the card, without duplicates.</p></div>
+      <ul class="v specs" aria-label="Tethering features">
+        <li><b>Live View</b><span>1:1 focus loupe, peaking, zebras and a focus meter you can pin to three points</span></li>
+        <li><b>Capture and Selects</b><span>Move a frame to Selects with / and take it back with Undo</span></li>
+        <li><b>Hot Folder</b><span>Pull in files from another capture app with the same naming and settings</span></li>
+        <li><b>Studio aids</b><span>Guides you drag on the photo, aspect masks and a reference overlay that follow the crop</span></li>
+        <li><b>Follow new captures</b><span>The newest frame comes up on its own and pauses while you inspect another</span></li>
+        <li><b>Naming presets</b><span>Save filename formats with lens, focal length and folder tokens</span></li>
+      </ul>
     </div>
   </div>
 </section>
