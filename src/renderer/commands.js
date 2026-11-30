@@ -54,12 +54,13 @@
   add('develop-paste','Paste develop settings','Develop',['Mod+Shift+V'],['develop']);
   add('clipping','Toggle clipping warnings','Develop',['J'],['develop'],{ignoreShift:true});
   add('before','Before / after adjustments','Develop',['\\'],['develop'],{ignoreShift:true});
+  add('develop-crop','Crop and straighten','Develop',['Shift+C'],['develop'],{button:'develop-crop',typing:true});
   // Culling shortcuts share this registry with palette, Help and customization.
   add('focus-overlay','Toggle autofocus overlay','Culling',['A']);
   add('focus-zoom','Zoom to autofocus point','Culling',['Shift+A']);
   add('burst-stack','Expand / collapse burst','Culling',['S'],ALL,{ignoreShift:true});
   add('burst-keep','Keep sharpest in burst…','Culling',[]);
-  add('view-compare','Compare selected photos','View',['C'],ALL,{ignoreShift:true});
+  add('view-compare','Compare selected photos','View',['C'],ALL);
   add('develop-split','Split before / after (Shift+backslash)','Develop',['|'],['develop']);
   add('palette','Command palette','Application',['Mod+K','Mod+Shift+P'],APP,{typing:true});
   add('go-photo','Go to photo by name','Navigation',[]);
@@ -140,7 +141,7 @@
     let custom;
     try{custom=Object.fromEntries(Object.entries(value).map(([id,keys])=>[id,[...new Set(keys.map(normalize))]]));}catch{return validateCustom(value);}
     for(const id of Object.keys(custom))if(table.some(c=>c.id===id))
-      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.hold || clash.id.startsWith('tether-') || clash.id==='slideshow')&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
+      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.hold || clash.id.startsWith('tether-') || ['slideshow','develop-crop'].includes(clash.id))&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
     return validateCustom(custom);
   }
   function fuzzy(query,text) {

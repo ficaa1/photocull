@@ -1,7 +1,7 @@
 // Tethered capture: the Tether workspace (dock, stage bar, aids drawer, inspector histogram), Live View, follow policy and review aids.
 // Camera control needs the desktop shell (api.canTether); composition aids work everywhere.
 (root => {
-  const O = root.PhotoCullOverlays, N = root.PhotoCullNaming, D = root.PhotoCullDevelop, F = root.PhotoCullFocusMeter;
+  const O = root.PhotoCullOverlays, N = root.PhotoCullNaming, D = root.PhotoCullDevelop, F = root.PhotoCullFocusMeter, G = root.PhotoCullCropGeometry;
   const $ = id => document.getElementById(id);
   const el = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text != null) node.textContent = text; return node; };
   const clone = value => structuredClone(value);
@@ -132,8 +132,9 @@
       this.cardRecovery = { note: '', planId: null, busy: false };
       this.build();
       this.layer = new O.OverlayLayer(host.reviewViewport, {
-        geometry: () => { const v = host.reviewView, d = v.drawn; return d && v.visible ? { rect: { x: d.left, y: d.top, width: d.width, height: d.height } } : null; },
+        geometry: () => this.reviewGeometry(),
         pixels: max => this.reviewPixels(max), onMove: (position, done) => this.overlayMoved(position, done), onStatus: text => this.compositionStatus(text),
+        onGuides: guides => this.setComposition('grid', { guides }, 0),
       });
       this.liveLayer = new O.OverlayLayer($('tether-live-viewport'), { geometry: () => this.liveGeometry(), live: true, onMove: (position, done) => this.overlayMoved(position, done) });
       this.meter = new F.FocusMeter($('tether-live-viewport'), { view: () => ({ geometry: this.liveGeometry(), size: this.live.size, center: this.live.center, bitmap: this.live.bitmap }), toast: text => this.host.toast(text) });
@@ -508,7 +509,7 @@
         url = URL.createObjectURL(frame.blob);
         const probe = new Image(); probe.src = url; await probe.decode();
         if (this.host.session()?.id !== session) throw new Error('Session changed.');
-        return { url, width: probe.naturalWidth, height: probe.naturalHeight, wb: saved.settings?.wb || {}, ticket };
+        return { url, width: probe.naturalWidth, height: probe.naturalHeight, wb: saved.settings?.wb || {}, settings: saved.settings, ticket };
       } catch { if (url) URL.revokeObjectURL(url); return null; }
     }
     // The display owns an installed frame's object URL; a frame that no longer matches the stage is released here.
@@ -517,7 +518,7 @@
       const t = frame.ticket, item = this.host.photo();
       const current = t.gen === this.develop.gen && this.host.session()?.id === t.session && item?.id === t.id && developStamp(item) === t.stamp
         && this.host.mode() === 'tether' && !this.testShown() && (t.force ? this.developable(item) : this.developedWanted(item));
-      if (!current || !this.host.showDeveloped(t.id, { url: frame.url, width: frame.width, height: frame.height, wb: frame.wb, stamp: t.stamp })) { URL.revokeObjectURL(frame.url); return; }
+      if (!current || !this.host.showDeveloped(t.id, { url: frame.url, width: frame.width, height: frame.height, wb: frame.wb, settings: frame.settings, stamp: t.stamp })) { URL.revokeObjectURL(frame.url); return; }
       this.develop.picked = t.force ? t.id : null; this.develop.key = this.developKey();
     }
     navigated() { if (!this.presenting) this.follow.epoch++; }
@@ -1290,9 +1291,9 @@
       if (list.dataset.signature !== JSON.stringify(guides)) {
         list.dataset.signature = JSON.stringify(guides);
         list.replaceChildren(...guides.map((guide, index) => {
-          const row = el('li', 'tether-guide'), input = el('input'); input.type = 'number'; input.min = 0; input.max = 100; input.step = 1; input.className = 'tabular'; input.value = Math.round(guide.at * 1000) / 10;
+          const row = el('li', 'tether-guide'), input = el('input'); input.type = 'number'; input.min = 0; input.max = 100; input.step = 'any'; input.className = 'tabular'; input.value = Number((guide.at * 100).toFixed(10));
           input.setAttribute('aria-label', `${guide.axis === 'x' ? 'Vertical' : 'Horizontal'} guide position, percent`);
-          input.onchange = () => { const at = Math.max(0, Math.min(100, Number(input.value))) / 100; if (!Number.isFinite(at)) return; this.setComposition('grid', { guides: guides.map((x, i) => i === index ? { ...x, at } : x) }, 0); };
+          input.onchange = () => { const at = Math.max(0, Math.min(100, input.valueAsNumber)) / 100; if (!Number.isFinite(at)) return; this.setComposition('grid', { guides: guides.map((x, i) => i === index ? { ...x, at } : x) }, 0); };
           const remove = el('button', 'button quiet', '×'); remove.type = 'button'; remove.setAttribute('aria-label', 'Remove guide'); remove.onclick = () => this.setComposition('grid', { guides: guides.filter((_, i) => i !== index) }, 0);
           row.append(el('span', null, guide.axis === 'x' ? 'Vertical' : 'Horizontal'), input, el('span', 'subtle', '%'), remove); return row;
         }));
@@ -1315,6 +1316,7 @@
       if (!this.layer) return;
       const c = this.composition();
       this.layer.setConfig(c); this.liveLayer.setConfig(c);
+      this.syncReviewCrop();
       this.renderComposition();
     }
     // Validation messages stay until the next accepted edit; analysis status comes and goes with the photo.
@@ -1876,11 +1878,37 @@
     selectionChanged() {
       const item = this.host.photo(), key = this.testShown() ? `test:${this.test.frame.key}` : item ? `${item.id}:${item.contentRev || 0}:${this.host.original()}` : '';
       if (key !== this.reviewKey) { this.reviewKey = key; this.layer.imageChanged(); this.toggleWhiteBalancePick(false); }
+      this.syncReviewCrop();
       this.syncDeveloped();
       this.renderWhiteBalancePick(); this.renderMisfire();
       this.layer.setEnabled(['review', 'tether'].includes(this.host.mode()));
       this.schedulePrimary();
       if (this.studio()) { this.renderSessionFolders(); this.renderAdjustments(); $('tether-overlay-photo').disabled = !item; this.renderFollow(); void this.renderHistogram(); }
+    }
+    syncReviewCrop() {
+      const item = this.host.photo(), session = this.host.session(), c = this.composition();
+      const key = item?.raw && session && !this.testShown() && ['review', 'tether'].includes(this.host.mode()) &&
+        c.overlay?.followCrop !== false && (c.grid?.shown || c.aspect?.shown || c.overlay?.shown)
+        ? JSON.stringify([session.id, item.id, item.contentRev, item.developRevision, item.recipe, item.adjusted, this.host.settings().defaultRecipe]) : '';
+      if (key === this.reviewCropKey) return;
+      this.reviewCropKey = key;
+      this.reviewCropSettings = null;
+      if (key) void this.api.developGet(session.id, item.id).then(saved => {
+        if (this.reviewCropKey !== key) return;
+        this.reviewCropSettings = saved.settings;
+        this.layer.invalidate();
+      }).catch(() => {});
+    }
+    reviewGeometry() {
+      const view = this.host.reviewView, d = view.drawn;
+      if (!d || !view.visible) return null;
+      const rect = { x: d.left, y: d.top, width: d.width, height: d.height };
+      const displayed = this.host.displayedReview();
+      if (!displayed || this.testShown() || this.host.photo()?.externalEdit && !this.host.original()) return { rect };
+      const developed = displayed.rep.info?.type === 'developed';
+      const settings = developed ? displayed.rep.cropSettings : this.reviewCropSettings;
+      const crop = G.reviewCrop(rect, settings, developed);
+      return crop ? { rect, crop } : { rect };
     }
     async reviewPixels(max) {
       if (this.testShown()) {

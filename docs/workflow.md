@@ -92,6 +92,16 @@ Use Develop to adjust the RAW behind a saved external edit. In the loupe, Speed 
 
 **Copy settings / Paste settings** (`Ctrl/Cmd+Shift+C/V`) transfers adjustments between photos. Apply the current settings to selected RAWs or all RAW picks. Thumbnail badges show ± for adjusted, H for a developed hand-off, and E for external edits (hover for the editor name). Browser mode and non-RAW photos explain why development is unavailable.
 
+### Crop and straighten
+
+Click **Crop** or press **Shift+C** to see the full RAW photo. Drag any edge or corner to resize the crop, or drag inside to move it. Focus a handle and press an arrow key for a small adjustment. Pick **Original** to keep the source proportions, **Free** to resize independently, or **Custom** to enter a width and height ratio. **Swap width and height** turns the aspect ratio between portrait and landscape.
+
+Use **Straighten** or select **Horizon ruler** and drag along a horizon or a vertical line. The crop stays within the photo as it turns. Rotate left or right in 90° steps, or flip the photo horizontally or vertically. **Reset crop** clears the framing and straighten angle while keeping the current rotation and flips.
+
+Press **Enter** or click **Done** to save the crop on the active RAW. **Esc** discards the edits made since opening Crop. After saving, **Ctrl/Cmd+Z** steps back one edit at a time. Copy or apply settings to transfer the framing to other photos. When exporting a RAW with a saved external edit, choose **Always develop from RAW** to include the latest crop.
+
+In **Composition & Review Aids**, add vertical or horizontal guides and drag them over the photo, or type a position as a percentage. **Follow crop** aligns the grid, guides, aspect matte and reference image with the saved crop when viewing the RAW or its camera preview.
+
 ## Editing in other apps
 
 Click **Edit in [editor]…** or press **Ctrl/Cmd+E** to edit the current selection in the default external editor. The arrow beside it opens a menu of the other configured editors and **Configure editors…**. These actions work in Develop, Review/loupe, the contact sheet and filmstrip. The dialog can also choose all RAW picks. Hand-offs currently start from RAW photos.

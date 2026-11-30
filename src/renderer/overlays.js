@@ -11,6 +11,12 @@
     return [n >> 16 & 255, n >> 8 & 255, n & 255];
   }
   const asRect = r => r && 'left' in r ? { x: r.left, y: r.top, width: r.width, height: r.height } : { x: r.x, y: r.y, width: r.width, height: r.height };
+  const project = (x, y, [a, b, c, d, e, f]) => [a * x + c * y + e, b * x + d * y + f];
+  function unproject(x, y, matrix) {
+    if (!matrix) return [x, y];
+    const [a, b, c, d, e, f] = matrix, det = a * d - b * c;
+    return [(d * (x - e) - c * (y - f)) / det, (-b * (x - e) + a * (y - f)) / det];
+  }
 
   // Snaps a box to whole device pixels so 1px strokes stay sharp at any DPR.
   function imageBox(drawn, dpr = 1) {
@@ -202,14 +208,23 @@
 
   if (typeof document === 'object' && typeof window === 'object') {
     // Draws, back to front: analysis (mask/peaking), exposure warnings, the reference image,
-    // the aspect matte and grids. Pointer-transparent except while moving the reference image.
+    // the aspect matte and grids. Guide hit targets leave the rest of the viewer interactive.
     class OverlayLayer {
-      // options.geometry() → { rect:{x,y,width,height}, crop? } in viewport CSS px, or null.
       // options.pixels(maxSide) → Promise<{ key, width, height, data }>; live layers call setFrame instead.
-      constructor(viewport, { geometry, pixels = null, live = false, onMove = null, onStatus = () => {} } = {}) {
+      constructor(viewport, { geometry, pixels = null, live = false, onMove = null, onGuides = null, onStatus = () => {} } = {}) {
         this.viewport = viewport; this.geometry = geometry; this.pixels = pixels; this.live = live; this.onMove = onMove; this.onStatus = onStatus;
+        this.onGuides = onGuides;
         this.canvas = document.createElement('canvas'); this.canvas.className = 'overlay-layer'; this.canvas.setAttribute('aria-hidden', 'true');
         viewport.append(this.canvas);
+        if (onGuides) {
+          this.guideHits = document.createElement('div'); this.guideHits.className = 'overlay-guide-hits';
+          this.guideHits.setAttribute('aria-hidden', 'true'); this.guideHits.hidden = true;
+          viewport.append(this.guideHits);
+          this.guideHits.onpointerdown = event => this.startGuide(event);
+          this.guideHits.onpointermove = event => this.moveGuide(event);
+          this.guideHits.onpointerup = event => this.endGuide(event);
+          this.guideHits.onpointercancel = this.guideHits.onlostpointercapture = event => this.endGuide(event, true);
+        }
         this.ctx = this.canvas.getContext('2d');
         this.config = {}; this.asset = null; this.analysis = null; this.analysisKey = ''; this.pending = null; this.frame = null;
         this.signature = ''; this.dirty = true; this.raf = 0; this.generation = 0; this.moving = false; this.drag = null; this.enabled = true;
@@ -228,7 +243,7 @@
       setEnabled(value) { this.enabled = !!value; this.invalidate(); }
       setAsset(asset) { this.asset = asset; this.invalidate(); }
       setFrame(frame) { this.frame = frame; this.analysisKey = ''; this.invalidate(); }
-      imageChanged() { this.analysis = null; this.analysisKey = ''; this.generation++; this.invalidate(); }
+      imageChanged() { this.guideDrag = null; this.analysis = null; this.analysisKey = ''; this.generation++; this.invalidate(); }
       invalidate() {
         this.dirty = true;
         if (!this.raf) this.raf = requestAnimationFrame(() => this.tick());
@@ -239,7 +254,7 @@
         const on = this.active() && this.viewport.isConnected && this.viewport.offsetParent !== null;
         this.canvas.hidden = !on;
         this.setMoving(this.moving && on);
-        if (!on) { this.signature = ''; return; }
+        if (!on) { if (this.guideHits) this.guideHits.hidden = true; this.signature = ''; return; }
         const g = this.geometry(), dpr = window.devicePixelRatio || 1, w = this.viewport.clientWidth, h = this.viewport.clientHeight;
         const signature = JSON.stringify([g, dpr, w, h]);
         if (this.dirty || signature !== this.signature) { this.signature = signature; this.dirty = false; this.draw(g, dpr, w, h); }
@@ -288,31 +303,96 @@
         if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
         canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
         ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height);
-        if (!g?.rect?.width) return;
+        if (!g?.rect?.width) { if (this.guideHits) this.guideHits.hidden = true; return; }
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         const rect = imageBox(g.rect, dpr), c = this.config;
         this.refreshAnalysis();
         ctx.save(); ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.width, rect.height); ctx.clip();
         if (this.analysis) { ctx.imageSmoothingEnabled = false; ctx.drawImage(this.analysis.canvas, rect.x, rect.y, rect.width, rect.height); ctx.imageSmoothingEnabled = true; }
+        const { frame: anchor, transform } = this.anchor(g, rect);
+        if (transform) ctx.transform(...transform);
         if (c.overlay?.shown && this.asset) {
-          const place = computeOverlayRect(rect, g.crop || null, this.asset, c.overlay);
+          const place = computeOverlayRect(anchor, null, this.asset, c.overlay);
           if (place) {
             ctx.save(); ctx.beginPath(); ctx.rect(place.clip.x, place.clip.y, place.clip.width, place.clip.height); ctx.clip();
             ctx.globalAlpha = clamp(c.overlay.opacity ?? 0.5, 0, 1); ctx.drawImage(this.asset.image, place.x, place.y, place.width, place.height); ctx.restore();
             this.placed = place;
           }
         }
-        let frame = rect;
+        let frame = anchor;
         if (c.aspect?.shown) {
-          const { rect: inner, mattes } = computeAspectRect(rect, c.aspect.ratio, c.aspect.orientation);
+          const { rect: inner, mattes } = computeAspectRect(anchor, c.aspect.ratio, c.aspect.orientation);
           ctx.fillStyle = `rgba(0,0,0,${clamp(c.aspect.matte ?? 0.65, 0, 1)})`;
           for (const m of mattes) ctx.fillRect(m.x, m.y, m.width, m.height);
           ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 1 / dpr;
           ctx.strokeRect(crisp(inner.x, dpr), crisp(inner.y, dpr), Math.round(inner.width * dpr) / dpr, Math.round(inner.height * dpr) / dpr);
           frame = inner;
         }
-        if (c.grid?.shown) this.drawGrid(ctx, frame, c.grid, dpr);
+        const guides = c.grid?.shown ? (c.grid.guides || []).map((guide, i) => this.guideDrag?.index === i ? { ...guide, at: this.guideDrag.at } : guide) : [];
+        if (c.grid?.shown) {
+          this.drawGrid(ctx, frame, { ...c.grid, guides: [] }, dpr);
+          this.drawGrid(ctx, anchor, { ...c.grid, type: 'none', guides }, dpr);
+        }
         ctx.restore();
+        if (this.guideHits) this.layoutGuides(guides, anchor, transform, rect, w, h);
+      }
+      anchor(g, rect = g.rect) {
+        if (!g.crop) return { frame: rect };
+        if (this.config.overlay?.followCrop !== false) return g.crop;
+        return { frame: g.crop.full || rect };
+      }
+      layoutGuides(guides, frame, transform, clip, w, h) {
+        this.guideGeometry = { frame, transform };
+        this.guideHits.hidden = this.moving || !guides.length;
+        if (this.guideHits.hidden) return;
+        this.guideHits.style.clipPath = `inset(${Math.max(0, clip.y)}px ${Math.max(0, w - clip.x - clip.width)}px ${Math.max(0, h - clip.y - clip.height)}px ${Math.max(0, clip.x)}px)`;
+        while (this.guideHits.children.length > guides.length) this.guideHits.lastChild.remove();
+        guides.forEach(({ axis, at }, i) => {
+          let hit = this.guideHits.children[i];
+          if (!hit) {
+            hit = document.createElement('div');
+            hit.className = 'overlay-guide-hit'; hit.dataset.guideIndex = i;
+            this.guideHits.append(hit);
+          }
+          const line = axis === 'x'
+            ? [[frame.x + frame.width * at, frame.y], [frame.x + frame.width * at, frame.y + frame.height]]
+            : [[frame.x, frame.y + frame.height * at], [frame.x + frame.width, frame.y + frame.height * at]];
+          const [[x, y], [ex, ey]] = transform ? line.map(p => project(...p, transform)) : line;
+          const dx = ex - x, dy = ey - y;
+          hit.classList.toggle('horizontal', Math.abs(dx) > Math.abs(dy));
+          Object.assign(hit.style, { width: Math.hypot(dx, dy) + 'px',
+            transform: `translate(${x}px, ${y}px) rotate(${Math.atan2(dy, dx)}rad) translateY(-50%)` });
+        });
+      }
+      guideAt(event, axis) {
+        const bounds = this.viewport.getBoundingClientRect(), { frame, transform } = this.guideGeometry;
+        const [x, y] = unproject(event.clientX - bounds.left, event.clientY - bounds.top, transform);
+        return axis === 'x' ? (x - frame.x) / frame.width : (y - frame.y) / frame.height;
+      }
+      startGuide(event) {
+        const index = Number(event.target.dataset.guideIndex), guide = this.config.grid?.guides?.[index];
+        if (!guide || event.button !== 0 || this.guideDrag) return;
+        event.preventDefault(); event.stopPropagation();
+        this.guideHits.setPointerCapture(event.pointerId);
+        this.guideDrag = { index, id: event.pointerId, axis: guide.axis, at: guide.at, offset: guide.at - this.guideAt(event, guide.axis) };
+      }
+      moveGuide(event) {
+        const d = this.guideDrag;
+        if (!d || event.pointerId !== d.id) return;
+        event.stopPropagation();
+        d.at = clamp(this.guideAt(event, d.axis) + d.offset, 0, 1);
+        this.invalidate();
+      }
+      endGuide(event, cancel = false) {
+        const d = this.guideDrag;
+        if (!d || event.pointerId !== d.id) return;
+        event.stopPropagation();
+        if (!cancel) this.moveGuide(event);
+        this.guideDrag = null;
+        this.invalidate();
+        if (cancel) return;
+        const guides = this.config.grid?.guides, before = guides?.[d.index];
+        if (before && Math.abs(d.at - before.at) > 1e-6) this.onGuides(guides.map((g, i) => i === d.index ? { ...g, at: Math.round(d.at * 10000) / 10000 } : g));
       }
       drawGrid(ctx, rect, grid, dpr) {
         const [r, gr, b] = parseHex(grid.color || '#ffffff'), alpha = clamp(grid.opacity ?? 0.5, 0, 1);
@@ -333,21 +413,25 @@
       }
       setMoving(on) {
         on = !!on && !!this.asset && !!this.config.overlay?.shown;
+        if (on !== this.moving) this.dirty = true;
         this.moving = on; this.canvas.classList.toggle('moving', on);
         if (on) { this.canvas.tabIndex = 0; this.canvas.setAttribute('aria-hidden', 'false'); this.canvas.setAttribute('role', 'application'); this.canvas.setAttribute('aria-label', 'Move overlay image: drag or use arrow keys, Shift for larger steps, Escape to finish'); }
         else { this.canvas.removeAttribute('tabindex'); this.canvas.setAttribute('aria-hidden', 'true'); this.canvas.removeAttribute('role'); this.canvas.removeAttribute('aria-label'); }
         return on;
       }
-      anchorSize() { const g = this.geometry(); const a = this.config.overlay?.followCrop && g?.crop ? g.crop : g?.rect; return a ? asRect(a) : null; }
       down(event) {
         if (!this.moving || event.button !== 0) return;
         event.preventDefault(); this.canvas.setPointerCapture(event.pointerId); this.canvas.focus();
         this.drag = { x: event.clientX, y: event.clientY, start: { x: this.config.overlay.x || 0, y: this.config.overlay.y || 0 } };
       }
       moveTo(event) {
-        if (!this.drag) return; const a = this.anchorSize(); if (!a?.width) return;
-        this.config.overlay.x = clamp(this.drag.start.x + (event.clientX - this.drag.x) / a.width, -1, 1);
-        this.config.overlay.y = clamp(this.drag.start.y + (event.clientY - this.drag.y) / a.height, -1, 1);
+        const g = this.geometry();
+        if (!this.drag || !g?.rect?.width) return;
+        const { frame, transform } = this.anchor(g);
+        const [x, y] = unproject(event.clientX, event.clientY, transform);
+        const [sx, sy] = unproject(this.drag.x, this.drag.y, transform);
+        this.config.overlay.x = clamp(this.drag.start.x + (x - sx) / frame.width, -1, 1);
+        this.config.overlay.y = clamp(this.drag.start.y + (y - sy) / frame.height, -1, 1);
         this.invalidate();
       }
       up() { if (!this.drag) return; this.drag = null; this.onMove?.({ x: this.config.overlay.x, y: this.config.overlay.y }); }

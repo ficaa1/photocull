@@ -22,7 +22,7 @@ async function main(){
    pickFolder:async()=>{window.__developMock.picks=(window.__developMock.picks||0)+1;return window.__developMock.nextFolder||resultFolder;},
    revealDevelop:async(session,id)=>{window.__developMock.revealed=id;},
    developResult:async(session,id)=>{const blob=await (await fetch(window.photocull.imageUrl(session,id,'preview','&v='+Date.now()))).blob();return {blob,width:1200,height:800,renderMs:0,loadMs:1,histogram:null};},
-   developInfo:async()=>({base:{profile:{id:'lc.neutral'},wb:{mode:'asShot',temp:5100,tint:4},light:{exposure:0},optics:{lens_profile:true,vignetting_midpoint:50},detail:{sharpen_amount:0,nr_luminance:0,nr_color:0}},asShot:{temp:5100,tint:4},camera:'Sony A7C II',lensProfile:null,lensCorrection:false,lensDatabase:false}),
+   developInfo:async()=>({width:960,height:640,base:{profile:{id:'lc.neutral'},wb:{mode:'asShot',temp:5100,tint:4},light:{exposure:0},optics:{lens_profile:true,vignetting_midpoint:50},detail:{sharpen_amount:0,nr_luminance:0,nr_color:0}},asShot:{temp:5100,tint:4},camera:'Sony A7C II',lensProfile:null,lensCorrection:false,lensDatabase:false}),
    developPlan:async(session,ids,folder)=>ids.map(id=>({id,name:'test.ARW',tiff:folder+'/test.tif',exists:true,edited:window.__developMock.edits.includes(id)})),
    lensDatabase:async()=>({installed:false,megabytes:3}),
    developRender:async(session,id,settings,settled)=>{const m=window.__developMock;m.max=Math.max(m.max,++m.active);m.calls.push({id,settings:structuredClone(settings),settled});await new Promise(r=>setTimeout(r,35));const c=document.createElement('canvas');c.width=960;c.height=640;const ctx=c.getContext('2d');ctx.fillStyle='#778888';ctx.fillRect(0,0,960,640);ctx.fillStyle='#fff';ctx.fillRect(0,0,50,640);ctx.fillStyle='#000';ctx.fillRect(910,0,50,640);const blob=await new Promise(r=>c.toBlob(r,'image/jpeg'));const h={total:1000};for(const k of ['r','g','b','luma'])h[k]=Array.from({length:256},(_,i)=>i===0||i===255?20:Math.max(0,100-Math.abs(i-128)));m.active--;return {blob,width:960,height:640,renderMs:35,loadMs:0,histogram:h};},
@@ -115,6 +115,49 @@ async function main(){
   await page.waitForFunction(async()=> (await api.developGet(state.session.id,state.selected)).settings.light.exposure===1.25);
   await page.evaluate(()=>setMode('develop'));
   await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('settled') && !document.querySelector('.develop-controls').disabled && document.querySelector('#develop-image').naturalWidth);
+  const readCrop = () => page.evaluate(async () => (await api.developGet(state.session.id,state.selected)).settings.crop);
+  await page.keyboard.press('Shift+C');
+  const cropTool = page.locator('#develop-crop-tools');
+  await cropTool.waitFor({state:'visible'});
+  const corner = page.locator('[data-crop-handle="nw"]');
+  await corner.waitFor({state:'visible'});
+  await page.locator('#develop-crop-aspect').selectOption('4:5');
+  const box = await corner.boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+  await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x+28,y+24,{steps:5});
+  await page.locator('#develop-crop-frame.dragging').waitFor();
+  await page.mouse.up();
+  await page.locator('#develop-crop-angle').evaluate(slider => {
+    for (const value of [3.5, 7.25]) { slider.value = value; slider.dispatchEvent(new Event('input', { bubbles:true })); }
+    slider.dispatchEvent(new Event('change', { bubbles:true }));
+  });
+  assert.equal(await readCrop(),undefined);
+  const framing = await page.locator('#develop-crop-frame').boundingBox();
+  await page.mouse.move(framing.x + framing.width / 2, framing.y + framing.height / 2);
+  await page.mouse.down();
+  await page.screenshot({path:path.join(reports,'crop-tool.png')});
+  await page.mouse.up();
+  await page.locator('#develop-crop-done').click();
+  await cropTool.waitFor({state:'hidden'});
+  await page.waitForFunction(async () => (await api.developGet(state.session.id,state.selected)).settings.crop?.geometry.angle === 7.25);
+  const cropped = await readCrop();
+  assert.deepEqual(cropped.aspect,[4,5]);
+  await page.waitForFunction(() => window.__developMock.calls.some(({ settings }) => settings.crop?.geometry?.angle === 7.25));
+  assert.equal(await page.evaluate(async id => (await api.developGet(state.session.id,id)).settings.crop,otherRaw),undefined);
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(async () => (await api.developGet(state.session.id,state.selected)).settings.crop?.geometry.angle === 0);
+  const resized = (await readCrop()).geometry.rect;
+  assert.ok(resized.x0 > (1 - 512 / 960) / 2);
+  assert.ok(Math.abs((resized.x1-resized.x0)*960/((resized.y1-resized.y0)*640) - .8) < 1e-8);
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(async () => (await api.developGet(state.session.id,state.selected)).settings.crop?.geometry.rect.y0 < 1e-8);
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(async () => !(await api.developGet(state.session.id,state.selected)).settings.crop);
+  await page.locator('#develop-crop').click();await cropTool.waitFor({state:'visible'});
+  await corner.waitFor({state:'visible'});
+  await page.getByRole('button',{name:'Flip vertical'}).click();
+  await page.keyboard.press('Escape');await cropTool.waitFor({state:'hidden'});
+  assert.equal(await readCrop(),undefined);
+  await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('settled') && !document.querySelector('.develop-controls').disabled);
   await page.keyboard.press('Escape');
   await page.evaluate(()=>document.activeElement?.blur());await page.keyboard.press('\\');await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('Before'));
   await page.keyboard.press('\\');await page.keyboard.press('j');await page.waitForFunction(()=>!document.querySelector('#develop-clipping').hidden);

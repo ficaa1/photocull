@@ -177,6 +177,17 @@ function restoreDevelopAdjustment(item, entry, group, redo) {
   const current = developAdjustments(item);
   if (isDeepStrictEqual(current, from)) return to;
   if (!current.settings || current.recipe !== entry.after.recipe) return current;
+  if (group === 'crop') {
+    const keys = ['crop', 'orientation'], fromSettings = redo ? entry.beforeValues : from.settings;
+    if (keys.some(key => !isDeepStrictEqual(current.settings[key], fromSettings[key]))) return current;
+    const settings = { ...current.settings };
+    const toSettings = redo ? to.settings : entry.beforeValues;
+    for (const key of keys) {
+      if (Object.hasOwn(toSettings, key)) settings[key] = toSettings[key];
+      else delete settings[key];
+    }
+    return { ...current, settings };
+  }
   const afterValues = entry.after.settings[group];
   const fromValues = redo ? entry.beforeValues : afterValues, toValues = redo ? afterValues : entry.beforeValues;
   const values = { ...current.settings[group] };
@@ -782,44 +793,74 @@ class Library {
     return { id: item.id, name: item.name, raw: item.raw, ...(item.develop || { recipe: null, settings: null, tiff: null, editedBy: null }), linked: !!linked, edited: !!item.develop?.editedBy, missing: !!item.develop?.missing };
   }
 
-  async developSet(sessionId, ids, { recipe = null, settings = null, adjustment } = {}) {
+  async developSet(sessionId, ids, { recipe = null, settings = null, adjustment, cropEdits } = {}) {
     const s = this.get(sessionId);
     if (!Array.isArray(ids) || !ids.length || ids.length > 100_000) throw new Error('Choose photos to develop.');
     let items = [...new Set(ids.map(id => this.item(sessionId, id)))], rollback;
-    if (adjustment !== undefined) {
-      const { control, delta, asShot } = adjustment || {};
-      const spec = speedEditSpecs.find(spec => spec.id === control);
-      if (!spec || !Number.isFinite(delta) || Math.abs(delta) > spec.max - spec.min || items.some(item => !item.raw || item.trashed)) throw new Error('Invalid Speed Edit adjustment.');
-      const group = control.split('.')[0], defaultRecipe = this.settings().defaultRecipe;
-      const batch = items.flatMap(item => {
-        const before = developAdjustments(item), wb = group === 'wb' ? asShot?.[item.id] : null;
-        if (group === 'wb' && ![wb?.temp, wb?.tint].every(Number.isFinite)) throw new Error('Photo white balance is unavailable.');
-        const recipe = [before.recipe, defaultRecipe].find(id => id && this.recipeSettings(id)) || 'neutral';
-        const settings = before.settings ?? this.recipeSettings(recipe) ?? {};
-        const next = speedEditChange(spec, settings, wb && { temp:wb.temp, tint:wb.tint }, delta).settings;
-        if (next === settings) return [];
-        const beforeValues = settings[group] || {};
-        const keys = Object.keys(next[group]).filter(key => !isDeepStrictEqual(next[group][key], beforeValues[key]));
-        return [{ id: item.id, before, after: { recipe, settings: checkSettings(next) }, beforeValues, keys }];
-      });
-      if (!batch.length) return { items: [] };
-      const changes = batch.map(entry => {
+    if (adjustment !== undefined || cropEdits !== undefined) {
+      let actions;
+      const defaultRecipe = this.settings().defaultRecipe;
+      const recipeFor = before => [before.recipe, defaultRecipe].find(id => id && this.recipeSettings(id)) || 'neutral';
+      if (cropEdits !== undefined) {
+        const [item] = items;
+        if (adjustment !== undefined || items.length !== 1 || !item.raw || item.trashed ||
+            !Array.isArray(cropEdits) || !cropEdits.length || cropEdits.length > 500) throw new Error('Invalid crop edits.');
+        let before = developAdjustments(item);
+        const recipe = recipeFor(before);
+        actions = cropEdits.flatMap(edit => {
+          const { crop, orientation } = edit || {}, { rect, angle } = crop?.geometry || {};
+          if (!['Normal', 'FlipH', 'Rotate180', 'FlipV', 'Transpose', 'Rotate90', 'Transverse', 'Rotate270'].includes(orientation) ||
+              !rect || ![rect.x0, rect.y0, rect.x1, rect.y1, angle].every(Number.isFinite) || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 ||
+              Math.abs(angle) > 45 || typeof crop.flip_h !== 'boolean' || typeof crop.flip_v !== 'boolean' ||
+              crop.aspect !== null && !(Array.isArray(crop.aspect) && crop.aspect.length === 2 &&
+                crop.aspect.every(v => Number.isInteger(v) && v > 0 && v <= 0xffffffff))) throw new Error('Invalid crop settings.');
+          const base = before.settings ?? this.recipeSettings(recipe) ?? {};
+          const settings = checkSettings({ ...base, crop, orientation });
+          if (isDeepStrictEqual(base, settings)) return [];
+          const after = { recipe, settings };
+          const entry = { id: item.id, before, after, beforeValues: { ...('crop' in base && { crop: base.crop }),
+            ...('orientation' in base && { orientation: base.orientation }) } };
+          before = after;
+          return [{ batch: [entry], developGroup: 'crop' }];
+        });
+      } else {
+        const { control, delta, asShot } = adjustment || {};
+        const spec = speedEditSpecs.find(spec => spec.id === control);
+        if (!spec || !Number.isFinite(delta) || Math.abs(delta) > spec.max - spec.min || items.some(item => !item.raw || item.trashed)) throw new Error('Invalid Speed Edit adjustment.');
+        const group = control.split('.')[0], batch = items.flatMap(item => {
+          const before = developAdjustments(item), wb = group === 'wb' ? asShot?.[item.id] : null;
+          if (group === 'wb' && ![wb?.temp, wb?.tint].every(Number.isFinite)) throw new Error('Photo white balance is unavailable.');
+          const recipe = recipeFor(before), settings = before.settings ?? this.recipeSettings(recipe) ?? {};
+          const next = speedEditChange(spec, settings, wb && { temp:wb.temp, tint:wb.tint }, delta).settings;
+          if (next === settings) return [];
+          const beforeValues = settings[group] || {};
+          const keys = Object.keys(next[group]).filter(key => !isDeepStrictEqual(next[group][key], beforeValues[key]));
+          return [{ id: item.id, before, after: { recipe, settings: checkSettings(next) }, beforeValues, keys }];
+        });
+        actions = batch.length ? [{ batch, developGroup:group }] : [];
+      }
+      if (!actions.length) return { items: [] };
+      const changes = actions.at(-1).batch.map(entry => {
         const item = this.item(sessionId, entry.id);
         const before = item.develop;
         setDevelopAdjustments(item, entry.after, (item.develop?.revision || 0) + 1);
         return { item, before, after:item.develop };
       });
       items = changes.map(change => change.item);
-      const action = { batch, developGroup:group }, redo = s.redo, emptyRedo = [];
-      s.undo.push(action);
-      const oldest = s.undo.length > 500 ? s.undo.shift() : null;
+      const redo = s.redo, emptyRedo = [];
+      s.undo.push(...actions);
+      const oldest = s.undo.splice(0, Math.max(0, s.undo.length - 500));
       s.redo = emptyRedo;
       rollback = () => {
-        const index = s.undo.indexOf(action), reverted = [];
+        const index = s.undo.indexOf(actions.at(-1)), reverted = [];
         if (index < 0) return;
         if (index === s.undo.length - 1 && s.redo === emptyRedo) s.redo = redo;
-        s.undo.splice(index,1);
-        if (oldest && s.undo.length < 500) s.undo.unshift(oldest);
+        for (const action of actions) {
+          const at = s.undo.indexOf(action);
+          if (at >= 0) s.undo.splice(at, 1);
+        }
+        s.undo.unshift(...oldest);
+        s.undo.splice(0, Math.max(0, s.undo.length - 500));
         for (const { item, before, after } of changes) if (item.develop === after) { item.develop = before; reverted.push(item); }
         this.changed(s,reverted);
       };
@@ -975,7 +1016,8 @@ class Library {
     });
     this.changed(s, items.map(i => this.item(sessionId, i.id)));
     await this.save(s);
-    return action.developGroup ? { items, develop: true } : action.batch ? { items } : items[0];
+    return action.developGroup ? { items, develop: true, ...(action.developGroup === 'crop' && { crop: true }) }
+      : action.batch ? { items } : items[0];
   }
 
   async exportXmp(sessionId, settings = this.settings()) {

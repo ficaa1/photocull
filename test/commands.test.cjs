@@ -73,6 +73,7 @@ test('culling bindings and Compare actions participate in customization and conf
   assert.equal(f.press('a',{}, {typing:true}),null);
  }
  assert.equal(fixture('develop').press('|',{shiftKey:true}),'develop-split');
+ assert.equal(fixture('develop').press('C',{shiftKey:true}),'develop-crop');
  assert.equal(fixture('review',{'focus-overlay':['H']}).press('a'),null);assert.equal(fixture('review',{'focus-overlay':['H']}).press('h'),'focus-overlay');
  assert.equal(C.conflicts(C.table,{},'flag-pick',['A'])[0].id,'focus-overlay');
  const compare=fixture('compare');assert.equal(compare.press('z'),'zoom-toggle');assert.equal(compare.press('0',{ctrlKey:true}),'fit');assert.equal(compare.press('p'),'flag-pick');assert.equal(compare.press('ArrowRight'),'navigate-right');

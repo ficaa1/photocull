@@ -657,6 +657,35 @@ dialog details > summary:hover { color: var(--text); }
 .develop-image-bar .button { height: 26px; font-size: var(--fs-s); background: var(--overlay); border-color: transparent; color: var(--text-2); }
 .develop-image-bar .button:hover:not(:disabled) { color: var(--text); background: #2a2d30f0; }
 .develop-image-bar .button[aria-pressed=true] { background: var(--accent-bg); color: var(--text); border-color: var(--accent-line); }
+.develop-stage.cropping { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); align-items: stretch; padding-bottom: var(--s2); gap: var(--s2); }
+.cropping .develop-frame, .cropping .develop-image-bar, .cropping #develop-result-toggle { display: none; }
+.cropping .develop-message { align-self: center; justify-self: center; pointer-events: none; }
+#develop-crop-surface { position: relative; overflow: hidden; touch-action: none; }
+#develop-crop-surface.ruling { cursor: crosshair; }
+#develop-crop-surface img { position: absolute; left: 50%; top: 50%; max-width: none; pointer-events: none; }
+#develop-crop-frame { position: absolute; box-shadow: 0 0 0 200vmax rgb(0 0 0 / .64), inset 0 0 0 1px rgb(255 255 255 / .78); }
+#develop-crop-frame.dragging::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(to right, transparent calc(100% - 1px), rgb(255 255 255 / .5) 0) 0 0 / calc(100% / 3) 100%,
+              linear-gradient(to bottom, transparent calc(100% - 1px), rgb(255 255 255 / .5) 0) 0 0 / 100% calc(100% / 3); }
+[data-crop-handle] { position: absolute; border: 0; padding: 0; background: none; }
+[data-crop-handle="move"] { inset: 0; cursor: move; }
+[data-crop-handle]:not([data-crop-handle="move"]) { width: 34px; height: 34px; transform: translate(-50%, -50%); }
+[data-crop-handle]:not([data-crop-handle="move"])::before { content: ''; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px;
+  transform: translate(-50%, -50%); background: #fff; box-shadow: 0 0 0 1px #000; border-radius: 2px; }
+[data-crop-handle="nw"], [data-crop-handle="n"], [data-crop-handle="ne"] { top: 0; }
+[data-crop-handle="sw"], [data-crop-handle="s"], [data-crop-handle="se"] { top: 100%; }
+[data-crop-handle="nw"], [data-crop-handle="w"], [data-crop-handle="sw"] { left: 0; }
+[data-crop-handle="ne"], [data-crop-handle="e"], [data-crop-handle="se"] { left: 100%; }
+[data-crop-handle="n"], [data-crop-handle="s"] { left: 50%; cursor: ns-resize; }
+[data-crop-handle="w"], [data-crop-handle="e"] { top: 50%; cursor: ew-resize; }
+[data-crop-handle="nw"], [data-crop-handle="se"] { cursor: nwse-resize; }
+[data-crop-handle="ne"], [data-crop-handle="sw"] { cursor: nesw-resize; }
+.develop-crop-line { position: absolute; height: 2px; background: #fff; box-shadow: 0 0 0 1px #000; transform-origin: left center; pointer-events: none; }
+#develop-crop-tools { display: grid; gap: var(--s1); justify-items: center; max-height: 45vh; overflow: auto; }
+#develop-crop-tools[hidden] { display: none; }
+.develop-crop-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--s1); font-size: var(--fs-s); }
+.develop-crop-custom input { width: 7ch; }
+#develop-crop-angle { width: min(180px, 32vw); }
 .develop-timing { margin-left: auto; color: var(--muted); font-size: var(--fs-s); text-align: right; font-variant-numeric: tabular-nums; }
 .develop-panel { width: 300px; flex-shrink: 0; overflow-y: auto; scrollbar-width: thin; background: var(--panel); border-radius: var(--r1); }
 .develop-controls { border: 0; margin: 0; padding: 0 var(--s3) var(--s4); min-width: 0; }
@@ -1049,10 +1078,13 @@ dialog details > summary:hover { color: var(--text); }
 .tether-resume-name { font-size: var(--fs-m); }
 .tether-resume-meta { color: var(--text-2); font-size: var(--fs-s); }
 
-/* Review aids sit under the AF overlay; only the move mode takes the pointer. */
+/* Review aids sit under the AF overlay. */
 .overlay-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 .overlay-layer[hidden] { display: none; }
 .overlay-layer.moving { pointer-events: auto; cursor: move; outline: 2px dashed var(--accent); outline-offset: -2px; }
+.overlay-guide-hits { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
+.overlay-guide-hit { position: absolute; inset: 0 auto auto 0; height: 14px; transform-origin: 0 0; pointer-events: auto; cursor: ew-resize; touch-action: none; }
+.overlay-guide-hit.horizontal { cursor: ns-resize; }
 .overlay-status { position: absolute; top: var(--s2); left: 50%; transform: translateX(-50%); z-index: 5; }
 .overlay-status[hidden] { display: none; }
 

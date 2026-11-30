@@ -25,6 +25,7 @@
   const PREFETCH_LIMIT = 2;
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const longEdge = size => size ? Math.max(size.width || 0, size.height || 0) : 0;
+  const cropSettings = settings => settings?.crop ? { crop: settings.crop, orientation: settings.orientation } : null;
 
   // Indices to prepare: the next `ahead` photos in the direction of travel,
   // then `behind` photos the other way, nearest first.
@@ -239,10 +240,10 @@
       for (const url of this.retired) { if (this.el.image.getAttribute('src') === url) this.el.image.removeAttribute('src'); URL.revokeObjectURL(url); }
       this.retired.clear();
     }
-    speedPreview(id, { url, width, height, wb }) {
+    speedPreview(id, { url, width, height, wb, settings }) {
       if (this.item?.id !== id) return false;
       this.release(this.speedFrame);
-      this.speedFrame = { kind:'preview', url, width, height, wb, source:this.sourceFor(this.item), owned:true, info:{ type:'developed' } };
+      this.speedFrame = { kind:'preview', url, width, height, wb, cropSettings: cropSettings(settings), source:this.sourceFor(this.item), owned:true, info:{ type:'developed' } };
       this.display(this.item, this.speedFrame);
       if (!this.el.image.dataset.complete) this.complete(this.item);
       return true;
@@ -254,10 +255,10 @@
       if (restore && this.item) this.show(this.item);
     }
     // A developed frame replaces the camera preview as this photo's preview-size rendition.
-    develop(item, { url, width, height, wb, stamp }) {
+    develop(item, { url, width, height, wb, stamp, settings }) {
       if (this.item?.id !== item.id) return false;
       this.drop(item.id, 'preview');
-      this.store(item.id, { kind: 'preview', url, width, height, wb, owned: true, info: { type: 'developed', stamp } });
+      this.store(item.id, { kind: 'preview', url, width, height, wb, cropSettings: cropSettings(settings), owned: true, info: { type: 'developed', stamp } });
       if (!this.speedFrame) this.display(item, this.reps.get(item.id).get('preview'));
       return true;
     }

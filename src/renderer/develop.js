@@ -74,7 +74,7 @@
       this.bindSpeedEdit();
       this.api.onDevelopProgress(p => { if (this.batch?.phase === 'develop') { this.progress.max = p.total || 1; this.progress.value = p.done || 0; this.batchText.textContent = `Developing ${Math.min((p.done || 0) + 1, p.total)} of ${p.total}${p.name ? ` — ${p.name}` : ''}`; } });
       this.api.onLensDatabaseProgress(p => { this.lensDownload.textContent = `Downloading lens database: ${p.done} / ${p.total}`; });
-      window.addEventListener('pagehide', () => { this.finishSpeedEdit(false); void this.flush(); this.queue.invalidate(); this.releaseFrame(); this.host.loupe.clearSpeedPreview(false); });
+      window.addEventListener('pagehide', () => { this.closeCrop(); this.finishSpeedEdit(false); void this.flush(); this.queue.invalidate(); this.releaseFrame(); this.host.loupe.clearSpeedPreview(false); });
     }
     build() {
       this.stage = node('div',{class:'develop-stage'});
@@ -99,6 +99,8 @@
       this.timing = node('span',{id:'develop-timing',class:'develop-timing'});
       this.beforeButton = button('Before / after (\\)', () => this.toggleBefore(), {id:'develop-before','aria-pressed':'false'});
       this.splitButton=button('Split view (Shift+\\)',()=>this.toggleSplit(),{id:'develop-split','aria-pressed':'false'});
+      this.cropButton = button('Crop', () => this.toggleCrop(), { id: 'develop-crop', 'aria-pressed': 'false', 'aria-controls': 'develop-crop-tools', disabled: '' });
+      this.crop = new PhotoCullCropTool({ node, button, onDone: () => this.finishCrop(true), onCancel: () => this.finishCrop(false) });
       this.photoTitle=node('span',{id:'develop-photo-name'});
       this.resultToggle=button('External edit',()=>this.toggleResult(),{id:'develop-result-toggle',hidden:'','aria-pressed':'true'});
       this.resultPanel=node('div',{id:'develop-result-panel',hidden:''});
@@ -106,7 +108,8 @@
       this.editWarning=node('p',{id:'develop-edit-warning',class:'subtle small',text:'Re-developing replaces your external edit. RAW adjustments are saved separately until you choose to replace the hand-off file.'});
       this.editAgain=button('Edit again',()=>this.reedit(),{id:'develop-edit-again'});
       this.resultPanel.append(this.resultPath,node('div',{class:'develop-actions'},[button('Show in folder',()=>this.api.revealDevelop(this.context.session.id,this.context.photo.id),{id:'develop-result-reveal'}),this.editAgain]),this.editWarning);
-      this.stage.append(node('div',{class:'develop-topline'},[this.photoTitle,this.resultToggle]),this.frameBox,this.notice,node('div',{class:'develop-image-bar'},[this.beforeButton,this.splitButton,this.timing]));
+      this.stage.append(node('div',{class:'develop-topline'},[this.photoTitle,this.resultToggle]),this.frameBox,this.crop.surface,this.notice,
+        node('div',{class:'develop-image-bar'},[this.cropButton,this.beforeButton,this.splitButton,this.timing]),this.crop.toolbar);
       this.panel = node('aside',{class:'develop-panel',id:'develop-adjustments','aria-label':'Develop controls'});
       const toggle = button('Adjustments', () => {
         const open = this.root.classList.toggle('adjustments-open');
@@ -158,6 +161,14 @@
         button('Apply to selected',() => this.apply('selected'),{id:'develop-apply-selected'}),button('Apply to picks',() => this.apply('picks'),{id:'develop-apply-picks'})]));
       this.batchButton = button('Edit in…',() => this.openBatch(),{id:'develop-send',class:'button primary'}); this.controls.append(this.batchButton);
       this.root.append(toggle,this.stage,this.panel);
+      document.addEventListener('keydown', event => {
+        if (!this.crop.state || event.isComposing || document.querySelector('dialog[open]') ||
+            event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key !== 'Escape' && (event.key !== 'Enter' || event.target.matches?.('button:not([data-crop-handle]), select'))) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (event.key === 'Enter') event.target.blur?.();
+        this.finishCrop(event.key === 'Enter');
+      }, true);
       this.bindHistogram(); this.buildBatch();
     }
     group(title,open) { const d = node('details',{'data-develop-group':title},[node('summary',{text:title})]); d.open = open; this.controls.append(d); return d; }
@@ -218,9 +229,15 @@
       const name=this.host.editorName(context.photo?.editedBy);this.editAgain.textContent=`Edit in ${name} again`;this.editWarning.textContent=context.photo?.handoffLinked ? 'Your linked edit is kept intact. Editing again or re-developing creates a separate hand-off file.' : `Re-developing replaces your ${name} edit. RAW adjustments are saved separately until you replace the hand-off file.`; this.active=context.mode==='develop'; this.root.hidden=!this.active || !context.photo;
       document.body.classList.toggle('develop-active',this.active);
       const key=this.active && context.photo ? `${context.session.id}:${context.photo.id}:${!!context.photo.externalEdit}` : '';
-      if (key === this.key) { if (loupe) this.loadSpeedPreview(); return; }
+      if (key === this.key) {
+        this.cropButton.disabled = !this.canCrop();
+        if (this.crop.state && this.cropButton.disabled) this.finishCrop(false);
+        if (loupe) this.loadSpeedPreview();
+        return;
+      }
       this.finishSpeedEdit(false);
-      void this.flush(); this.toggleWhiteBalancePick(false); this.key=key; const token=++this.token; this.queue.invalidate(); this.info=null; this.resultFrame=null;this.clearWipe(); this.resultPanel.hidden=this.resultToggle.hidden=true; this.controls.disabled=true; this.before=false;
+      this.closeCrop();
+      void this.flush(); this.toggleWhiteBalancePick(false); this.key=key; const token=++this.token; this.queue.invalidate(); this.info=null; this.resultFrame=null;this.clearWipe(); this.resultPanel.hidden=this.resultToggle.hidden=true; this.controls.disabled=true; this.cropButton.disabled=true; this.before=false;
       this.beforeButton.setAttribute('aria-pressed','false'); this.beforeButton.disabled=true; this.releaseFrame(); this.hist=null; this.drawHistogram();
       if (!key) { if (loupe) this.loadSpeedPreview(); return; }
       this.photoTitle.textContent=context.photo.name;
@@ -237,7 +254,7 @@
         this.editAgain.textContent=`Edit in ${this.host.editorName(saved.editedBy)} again`;
         this.saved=saved; this.showResult=!!saved.edited; this.resultPanel.hidden=this.resultToggle.hidden=!saved.edited; this.resultPath.textContent=saved.tiff || ''; this.info=info; this.base=info.base; this.recipe=saved.recipe; this.recipeSettings=clone(saved.recipeSettings || {}); this.own=clone(saved.settings || {});
         await this.refreshRecipes(); if (token!==this.token) return;
-        this.controls.disabled=false; this.beforeButton.disabled=false; this.updateControls(); this.render();
+        this.controls.disabled=false; this.beforeButton.disabled=false; this.cropButton.disabled=!this.canCrop(); this.updateControls(); this.render();
         void this.lensState(token);
         void this.api.metadata(context.session.id,context.photo.id,'preview').then(meta=> {
           if (token!==this.token) return;
@@ -261,7 +278,7 @@
       this.userRecipeButtons();
     }
     toggleResult() {
-      if (!this.saved?.edited) return;
+      if (!this.saved?.edited || this.crop.state) return;
       this.finishSpeedEdit(false);
       this.queue.invalidate(); this.showResult=!this.showResult; this.before=false; this.beforeButton.setAttribute('aria-pressed','false'); this.render();
     }
@@ -285,6 +302,59 @@
       if (!this.saved?.edited) return;
       this.host.toast('RAW adjustments saved separately. Re-sending and choosing Re-develop replaces your external edit.');
       if(this.showResult || this.before) this.queue.invalidate(); this.showResult=false;
+    }
+    canCrop() {
+      return this.active && !this.context.photo?.trashed && this.info?.width > 0 && this.info?.height > 0;
+    }
+    toggleCrop() {
+      if (this.crop.state) return this.finishCrop(false);
+      if (!this.canCrop()) return;
+      this.finishSpeedEdit(false);
+      this.toggleWhiteBalancePick(false);
+      this.queue.invalidate();
+      this.crop.open(L.merge(this.base, this.own), this.info.width, this.info.height);
+      this.stage.classList.add('cropping');
+      this.cropButton.setAttribute('aria-pressed', 'true');
+      this.panel.inert = true;
+      this.crop.surface.focus();
+      this.message('Opening full photo…');
+      const { session, photo } = this.context;
+      // Pixel-moving corrections can shrink even an identity crop in the develop preview.
+      this.queue.request({ session: session.id, id: photo.id, cropPreview: true,
+        settings: { ...this.own, orientation: 'Normal', crop: {}, geometry: {},
+          optics: { ...this.own.optics, distortion: 0, profile_distortion: 0, remove_ca: false, ca_red: 0, ca_blue: 0 } } });
+    }
+    closeCrop() {
+      if (!this.crop.state) return;
+      this.crop.close();
+      this.stage.classList.remove('cropping');
+      this.cropButton.setAttribute('aria-pressed', 'false');
+      this.panel.inert = false;
+      if (this.cropUrl) URL.revokeObjectURL(this.cropUrl);
+      this.cropUrl = null;
+    }
+    finishCrop(commit) {
+      if (!this.crop.state) return;
+      const edits = commit ? this.crop.edits() : [];
+      this.closeCrop();
+      this.cropButton.focus();
+      this.queue.invalidate(); this.message('');
+      if (edits.length) {
+        const { session, photo } = this.context, recipe = this.recipe;
+        const before = this.own, next = this.own = { ...before, ...edits.at(-1) };
+        void this.flush();
+        this.rawAdjustment(); this.before = this.split = false;
+        this.beforeButton.setAttribute('aria-pressed', 'false');
+        this.splitButton.setAttribute('aria-pressed', 'false');
+        this.clearWipe();
+        void this.saveDevelop(session.id, () => this.api.developSet(session.id, [photo.id], { cropEdits: edits }), () => {
+          this.host.onDraftChange?.({ session: session.id, id: photo.id, recipe, settings: next });
+        }).catch(() => {
+          if (this.own !== next) return;
+          this.own = before; this.queue.invalidate(); this.render();
+        });
+      }
+      this.render();
     }
     bindSpeedEdit() {
       this.speedHud = node('div',{id:'speed-edit-hud',class:'speed-edit-hud','aria-hidden':'true',hidden:''});
@@ -351,7 +421,7 @@
     canSpeedEdit() {
       const { mode, photo } = this.context || {};
       if (!this.api.canDevelop || !photo?.raw || photo.trashed || this.host.speedEditBlocked()) return false;
-      if (mode === 'develop') return !!this.info && !this.controls.disabled && !this.image.hidden && !this.wbArmed;
+      if (mode === 'develop') return !!this.info && !this.controls.disabled && !this.image.hidden && !this.wbArmed && !this.crop.state;
       return ['review','tether'].includes(mode) && this.host.speedEditLoupe(photo) && !!this.host.loupe.shown;
     }
     startSpeedEdit(control,event) {
@@ -455,8 +525,8 @@
       this.reviewSpeed = key;
       this.queue.request({ speedReview:key, session, id, settings });
     }
-    speedHistory(items) {
-      for (const item of items) this.speedPhotos.add(item.id);
+    developHistory(items, { crop }) {
+      if (!crop) for (const item of items) this.speedPhotos.add(item.id);
       const { photo, mode } = this.context;
       if (!items.some(item => item.id === photo?.id)) return;
       if (this.active) { this.key = ''; this.sync(this.context); }
@@ -473,7 +543,7 @@
       put(this.own,path,value); this.before=false; this.beforeButton.setAttribute('aria-pressed','false'); this.updateControls(); this.scheduleSave(); this.render();
     }
     render() {
-      if (!this.info || !this.active) return;
+      if (!this.info || !this.active || this.crop.state) return;
       const result=!!this.saved?.edited && (this.split || this.showResult) && !this.before;
       this.photoTitle.textContent=result ? `Edited in ${this.host.editorName(this.saved?.editedBy)} · ${(this.saved.tiff || '').split(/[\\/]/).pop()}` : this.context.photo.name;
       this.image.alt=result ? 'External edit' : 'Developed RAW preview';
@@ -487,9 +557,14 @@
       const url=URL.createObjectURL(frame.blob), loaded=new Image(); loaded.src=url;
       try { await loaded.decode(); } catch(e) { URL.revokeObjectURL(url); throw e; }
       if (job.epoch!==this.queue.epoch || (job.settled && job.version!==this.queue.version)) { URL.revokeObjectURL(url); return; }
+      if (job.value.cropPreview) {
+        if (this.cropUrl) URL.revokeObjectURL(this.cropUrl);
+        this.cropUrl = url; this.crop.showImage(url, loaded.naturalWidth, loaded.naturalHeight); this.message('');
+        return;
+      }
       if (job.value.speedReview) {
         const { id, speedReview, settings } = job.value;
-        if (this.reviewSpeed !== speedReview || !this.host.speedEditLoupe(this.context.photo) || !this.host.loupe.speedPreview(id, { url, width:loaded.naturalWidth, height:loaded.naturalHeight, wb:settings.wb })) URL.revokeObjectURL(url);
+        if (this.reviewSpeed !== speedReview || !this.host.speedEditLoupe(this.context.photo) || !this.host.loupe.speedPreview(id, { url, width:loaded.naturalWidth, height:loaded.naturalHeight, wb:settings.wb, settings })) URL.revokeObjectURL(url);
         return;
       }
       this.renderedWb = !job.value.result && !job.value.before ? frameWhiteBalance(job.value.settings?.wb, this.info) : null;
@@ -502,7 +577,7 @@
       if(this.split && job.settled)void this.updateWipe();
     }
     releaseFrame() { this.clearWipe(); this.image.hidden=true; this.image.removeAttribute('src'); this.overlay.hidden=true; this.maskImage=null; if (this.url) URL.revokeObjectURL(this.url); this.url=null; }
-    toggleBefore() { if (!this.info) return;this.finishSpeedEdit(false);if(this.split){this.split=false;this.splitButton.setAttribute('aria-pressed','false');this.clearWipe();} if(this.saved?.edited){this.toggleResult();return;} this.queue.invalidate(); this.before=!this.before; this.beforeButton.setAttribute('aria-pressed',String(this.before)); this.render(); }
+    toggleBefore() { if (!this.info || this.crop.state) return;this.finishSpeedEdit(false);if(this.split){this.split=false;this.splitButton.setAttribute('aria-pressed','false');this.clearWipe();} if(this.saved?.edited){this.toggleResult();return;} this.queue.invalidate(); this.before=!this.before; this.beforeButton.setAttribute('aria-pressed',String(this.before)); this.render(); }
     setFocus(focus,enabled) {this.focusOverlay.set(focus,enabled);this.drawFocus();}
     drawFocus() {
       const r=this.image.getBoundingClientRect(),b=this.frameBox.getBoundingClientRect();
@@ -510,7 +585,7 @@
     }
     setSplit(value) {this.splitPosition=Math.min(100,Math.max(0,value));this.wipe.style.left=`${this.splitPosition}%`;this.wipe.setAttribute('aria-valuenow',String(Math.round(this.splitPosition)));this.wipeImage.style.clipPath=`inset(0 ${100-this.splitPosition}% 0 0)`;}
     toggleSplit() {
-      if(!this.info)return;
+      if(!this.info || this.crop.state)return;
       this.finishSpeedEdit(false);
       this.split=!this.split;this.toggleWhiteBalancePick(false);this.before=false;this.beforeButton.setAttribute('aria-pressed','false');this.splitButton.setAttribute('aria-pressed',String(this.split));this.clearWipe();this.queue.invalidate();this.render();
     }
@@ -529,7 +604,7 @@
         this.wipeBefore.textContent=this.saved?.edited?'RAW develop':'Before · recipe';this.wipeAfter.textContent=this.saved?.edited?'External edit':'After';this.setSplit(this.splitPosition);if(old)URL.revokeObjectURL(old);
       }catch(error){if(epoch===this.wipeEpoch){this.wipeKey='';this.host.toast(`Split preview unavailable: ${error.message}`);}}
     }
-    canPickWhiteBalance() { return this.active && !!this.info && !this.split; }
+    canPickWhiteBalance() { return this.active && !!this.info && !this.split && !this.crop.state; }
     toggleWhiteBalancePick(on=!this.wbArmed) {
       on=on && this.canPickWhiteBalance();
       if(on)this.finishSpeedEdit(false);
@@ -610,7 +685,7 @@
     async defaultRecipe() { await this.host.saveSettings({defaultRecipe:this.recipe});this.host.toast('Default recipe saved'); }
     copy() { if(!this.info)return;this.clipboard={recipe:this.recipe,settings:clone(this.own)};this.pasteButton.disabled=false;this.host.toast('Develop settings copied'); }
     async paste() {
-      if (!this.clipboard || !this.context.session) return;
+      if (!this.clipboard || !this.context.session || this.crop.state) return;
       this.finishSpeedEdit(false);
       const session = this.context.session.id, items = this.host.selection().filter(i => i.raw), value = clone(this.clipboard);
       if (!items.length) return;

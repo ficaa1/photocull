@@ -61,6 +61,7 @@ Greys are neutral (no hue) so they do not bias the photo. Pick green is reserved
 - **Thumbnail badges** (grid and filmstrip share them): top-right row holds sharpest ◆, burst count and colour label; bottom row holds develop marks (left) and flag + stars (right). Flag and stars are separate glyphs: the flag is green or red, stars are always gold. Rows never wrap. The filmstrip index sits top-left. In the filmstrip the "Sharpest" word is dropped. Each badge keeps a hover title, and each thumbnail exposes the same status (flag, rating, colour, burst, sharpest, edits) as its accessible description.
 - **Analysis status**: a dot plus short text. Accent and pulsing while running, green when finished, amber on failures, grey when paused.
 - **Develop**: section headers with a chevron, 2 px slider tracks with a 12 px thumb, numeric fields that only show a border on hover or focus. Recipe keeps the selector, Save as and Reset photo to recipe visible; library management (update, duplicate, default, delete, import, export) is in the Recipe library… menu, which spans the action row so it never leaves the panel. Each of these actions is also a Develop command in the palette.
+- **Crop** opens from the Develop photo bar or with **Shift+C**. It shows the full frame with eight resize handles, a dimmed area outside the crop, and thirds while dragging. Aspect, straighten, rotation and flip controls sit below the photo.
 
 ## Rules
 

@@ -48,6 +48,7 @@ The desktop bundle includes its Node runtime and image tools; Node and Rust are 
 
 - Lightcraft RAW development with Neutral, Camera look and Flat base recipes; per-photo adjustments, recipe duplication/import/export, interactive histogram, clipping warnings and draggable before/after split.
 - In Develop, Review or the Tether loupe, hold a **Speed Edit** shortcut and drag or scroll over the RAW photo to adjust it. The same change applies to each selected RAW, with one undo for the gesture.
+- In Develop, open **Crop** (`Shift+C`) to frame, straighten, rotate or flip the active RAW. **Done** saves the framing for RAW exports as well.
 - Configurable external editors, hand-off format/color/destination settings, saved-result previews across views, and confirmed cleanup of recorded hand-off files.
 - JPEG, JPEG XL, TIFF, PNG, AVIF and WebP export; sizing, output sharpening, color spaces, metadata/location controls, filename templates and saved export presets. AVIF remains comparatively slow. Export runs at half the logical core count, rounded down, with a minimum of one and maximum of three simultaneous photos.
 - Choose an installed RGB ICC profile or browse for one in the **Color space** menu. PhotoCull embeds it in JPEG, PNG, 8- or 16-bit TIFF, and lossless JPEG XL. Presets remember the profile and rendering intent.
@@ -65,6 +66,7 @@ The desktop bundle includes its Node runtime and image tools; Node and Rust are 
 - **Camera controls & Live View**: shutter (`T`), pause (`Shift+T`), AF-On, camera settings with read-only lock reasons, and a dockable Live View stage (`L`) with 1:1 focus loupe, manual focus steps, focus peaking, live histogram and zebra warnings. The camera panel shows **Live View Setting Effect** and **Live View Quality** when the body reports them.
 - In Live View, turn on **Focus meter** while stepping the lens. Watch the loupe area or pin up to three points with **Add point** or Shift+click. Each trace shows detail relative to its own sharpest reading. Drag or use the arrow keys to move a point, and press Delete to remove it.
 - **Studio review aids**: Grid & Guides (Thirds, Golden Ratio, Golden Spiral, Crosshair, Custom), Aspect Ratio mattes, Reference Overlay (`O`, move/scale/opacity), Focus Mask (`M`), Exposure Warning (`J`), Follow New Captures with Auto-Pause and Jump to Latest (`Y`), and **Pin Reference Shot** in Compare.
+- Drag custom guides over the photo in Tether or Review. **Follow crop** aligns the grid, aspect matte and reference image with the saved crop.
 
 See the [workflow reference](docs/workflow.md) for zoom gestures, preview limits, naming, deletion and export options, [tethered capture](docs/tether-c1-spec.md), [Sony USB tethering](docs/sony-ptp-macos-spec.md) and [Sony α7C II Wi-Fi tethering](docs/sony-ptpip-wifi-spec.md) for architecture and setup, and [recipes and export](docs/recipes-export.md) for formats and measured limits. Production display previews still use sharp/libvips; the [Rust preview investigation](docs/rust-display-previews.md) is an experiment, not a shipped replacement.
 
@@ -80,6 +82,7 @@ Ctrl/Cmd means Control on Windows/Linux and Command on macOS. Defaults are conte
 | 0–5 | Star rating |
 | 6–9 / Alt+1–8 / Alt+0 | First four colors / any color / clear color |
 | G / E / D / C | Contact sheet / Review / Develop / Compare |
+| Shift+C | Open or close Crop in Develop |
 | Z / Space | Toggle zoom in Review; Space opens Review from the grid |
 | Ctrl/Cmd + plus / minus / 0 | Zoom in / out / Fit in Review or Compare |
 | A / Shift+A / S | AF overlay / focus-centered zoom / expand burst |

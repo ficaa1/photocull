@@ -212,6 +212,8 @@ async function main() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-tether-ui-')), data = path.join(root, 'data'), photos = path.join(root, 'photos');
   await fixtures(photos, 4);
   await require('sharp')({ create: { width: 960, height: 640, channels: 3, background: '#9b8269' } }).jpeg().toFile(path.join(photos, 'DSC_0002.jpg'));
+  // A readable stand-in RAW: later checks read this exposure's metadata.
+  await fs.copyFile(path.join(photos, 'DSC_0004.jpg'), path.join(photos, 'DSC_0004.ARW'));
   let app; const errors = [], checks = [];
   const check = name => checks.push(name);
   try {
@@ -376,6 +378,61 @@ async function main() {
     await page.locator('#tether-aids-drawer').focus(); await page.keyboard.press('Escape');
     await page.locator('#tether-aids-drawer').waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => document.activeElement.id), 'tether-aids-popover-btn', 'Escape returns focus to Configure aids');
+
+    const originalSelection = await page.evaluate(() => state.selected);
+    const cropPhoto = await page.evaluate(async () => {
+      const id = state.session.items.find(item => item.raw).id, session = state.session.id;
+      const { items } = await api.developSet(session, [id], { recipe: 'neutral', settings: { crop: {
+        geometry: { rect: { x0: .12, y0: .20, x1: .62, y1: .82 }, angle: 0 },
+      } } });
+      developView.host.updateItems(session, items); select(id); return id;
+    });
+    await page.locator('#tether-aids-popover-btn').click();
+    const followCrop = page.getByLabel('Follow crop', { exact: true });
+    await followCrop.uncheck();
+    await page.locator('#tether-guide-x').click();
+    await page.locator('#tether-guide-y').click();
+    await page.locator('#tether-aids-close').click();
+    const guide = page.locator('#image-viewport [data-guide-index="0"]');
+    const guideAtPhotoFraction = expected => {
+      const d = loupe.view.drawn, viewport = document.getElementById('image-viewport').getBoundingClientRect();
+      const g = document.querySelector('#image-viewport [data-guide-index="0"]')?.getBoundingClientRect();
+      return g && d && Math.abs((g.left + g.width / 2 - viewport.left - d.left) / d.width - expected) < .01;
+    };
+    await page.waitForFunction(guideAtPhotoFraction, .5);
+    await page.locator('#tether-aids-popover-btn').click();
+    await followCrop.check();
+    await page.locator('#tether-aids-close').click();
+    await page.waitForFunction(guideAtPhotoFraction, .37);
+    const guideBox = await guide.boundingBox(), cropWidth = await page.evaluate(() => loupe.view.drawn.width * .5);
+    const gx = guideBox.x + guideBox.width / 2, gy = guideBox.y + guideBox.height / 3;
+    await page.mouse.move(gx, gy); await page.mouse.down();
+    await page.mouse.move(gx + cropWidth / 5, gy, { steps: 4 }); await page.mouse.up();
+    await until(s => Math.abs(s.composition.grid.guides[0].at - .7) < .01, 'dragged vertical guide saves a 70% crop-relative position');
+    const hGuide = await page.locator('#image-viewport [data-guide-index="1"]').boundingBox();
+    const hx = hGuide.x + hGuide.width / 4, hy = hGuide.y + hGuide.height / 2;
+    const cropHeight = await page.evaluate(() => loupe.view.drawn.height * .62);
+    await page.mouse.move(hx, hy); await page.mouse.down();
+    await page.mouse.move(hx, hy - cropHeight / 5, { steps: 4 }); await page.mouse.up();
+    await until(s => Math.abs(s.composition.grid.guides[1].at - .3) < .01, 'dragged horizontal guide saves a 30% crop-relative position');
+    await page.locator('#tether-aids-popover-btn').click();
+    assert.ok(Math.abs(Number(await page.getByLabel('Vertical guide position, percent').inputValue()) - 70) < 1);
+    await page.locator('#tether-aspect-shown').check();
+    if (process.env.PHOTOCULL_TETHER_SCREENSHOTS) {
+      const screenshots = path.resolve(process.env.PHOTOCULL_TETHER_SCREENSHOTS);
+      await fs.mkdir(screenshots, { recursive: true });
+      await page.screenshot({ path: path.join(screenshots, 'guides-follow-crop.png') });
+    }
+    await page.locator('#tether-aspect-shown').uncheck();
+    await page.getByRole('button', { name: 'Remove guide' }).first().click();
+    await page.getByRole('button', { name: 'Remove guide' }).first().click();
+    await page.locator('#tether-grid-shown').uncheck();
+    await page.locator('#tether-aids-close').click();
+    await page.evaluate(async ({ cropPhoto, originalSelection }) => {
+      const session = state.session.id, { items } = await api.developSet(session, [cropPhoto], {});
+      developView.host.updateItems(session, items); select(originalSelection);
+    }, { cropPhoto, originalSelection });
+    check('dragging an exact-position guide in the saved crop frame');
 
     await press('m');
     await page.waitForFunction(() => document.querySelector('#overlay-status').textContent === 'Focus mask on');

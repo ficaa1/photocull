@@ -1032,6 +1032,7 @@ function retireDecisionFields(id, keys) {
 
 async function history(direction, expectedMove) {
   if (!state.session) return;
+  if (developView.crop.state) return developView.crop.history(direction === 'redo');
   try {
     const session = state.session;
     developView.finishSpeedEdit(false);
@@ -1054,7 +1055,7 @@ async function history(direction, expectedMove) {
     }
     if (result.develop) {
       developView.host.updateItems(session.id, result.items);
-      developView.speedHistory(result.items);
+      developView.developHistory(result.items, { crop: result.crop });
       setStatus('Saved');
       return;
     }
@@ -1485,6 +1486,7 @@ const commandActions = {
   'view-compare': () => setMode(state.mode==='compare'?stageMode():'compare'), 'develop-split': () => developView.toggleSplit(),
   settings: () => openSettings(), open: () => openFolder(), export: () => imageExport.open(), 'copy-picks': () => $('export').click(), 'configure-editors': () => openSettings('editors'),
   ...Object.fromEntries(PhotoCullCommands.table.filter(c=>c.button).map(c=>[c.id,()=>$(c.button).click()])),
+  'develop-crop': event => { if (!event.repeat) developView.toggleCrop(); },
   'fullscreen-system': () => setFullscreen(), 'fullscreen-key': () => setFullscreen(), fullscreen: () => setFullscreen(),
   'switch-view': () => setMode(photoStage() ? 'grid' : 'review'), edit: () => $('edit-external').click(), original: () => toggleOriginal(),
   escape: () => { if(state.mode==='compare'){setMode(stageMode());return;}if (state.marked.size > 1) { resetSelection(); render(); } else if (state.fullscreen) return setFullscreen(false); else if (photoStage() && loupe.zoomed) loupe.fit(); },

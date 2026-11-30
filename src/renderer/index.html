@@ -216,6 +216,7 @@
       <section id="tether-aids-drawer" class="tether-aids-drawer tether-panel" hidden tabindex="-1" aria-labelledby="tether-aids-title">
         <div class="tether-drawer-header"><h2 id="tether-aids-title">Composition &amp; Review Aids</h2><button id="tether-aids-close" class="icon-button" type="button" aria-label="Close aids" title="Close (Esc)">×</button></div>
         <div class="tether-drawer-body">
+          <label class="toggle-row"><input type="checkbox" id="tether-overlay-crop"> Follow crop</label>
           <fieldset class="tether-aid"><legend><label class="toggle-row"><input type="checkbox" id="tether-grid-shown"> Grid</label></legend>
             <div class="field-row"><label for="tether-grid-type">Type</label><select id="tether-grid-type"><option value="thirds">Rule of thirds</option><option value="goldenRatio">Golden ratio</option><option value="goldenSpiral">Golden spiral</option><option value="crosshair">Crosshair</option><option value="custom">Custom</option></select></div>
             <div class="tether-pair" id="tether-grid-custom"><label>Columns<input id="tether-grid-cols" type="number" min="1" max="128" step="1"></label><label>Rows<input id="tether-grid-rows" type="number" min="1" max="128" step="1"></label></div>
@@ -234,7 +235,6 @@
             <input id="tether-overlay-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
             <div class="tether-pair"><label>Opacity<input id="tether-overlay-opacity" type="range" min="0" max="1" step="0.05"></label><label>Scale<input id="tether-overlay-scale" type="range" min="0.1" max="4" step="0.05"></label></div>
             <div class="tether-pair"><label>X<input id="tether-overlay-x" type="number" min="-1" max="1" step="0.01" class="tabular"></label><label>Y<input id="tether-overlay-y" type="number" min="-1" max="1" step="0.01" class="tabular"></label></div>
-            <label class="toggle-row"><input type="checkbox" id="tether-overlay-crop"> Follow crop</label>
             <div class="tether-row"><button id="tether-overlay-move" class="button toggle" type="button" aria-pressed="false">Move</button><button id="tether-overlay-clear" class="button quiet" type="button">Clear</button></div>
           </fieldset>
           <fieldset class="tether-aid"><legend><label class="toggle-row"><input type="checkbox" id="tether-mask-shown"> Focus mask <kbd>M</kbd></label></legend>
@@ -596,6 +596,8 @@
   <script src="slideshow.js"></script>
   <script src="export.js"></script>
   <script src="histogram.js"></script>
+  <script src="crop-geometry.js"></script>
+  <script src="crop-tool.js"></script>
   <script src="develop.js"></script>
   <script src="overlays.js"></script>
   <script src="focus-meter.js"></script>
