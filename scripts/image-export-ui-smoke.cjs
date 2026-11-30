@@ -20,8 +20,10 @@ async function main() {
     const source = await fs.readFile(path.join(__dirname, '../src/renderer/export.js'), 'utf8');
     await page.route('**/export.js', route => route.fulfill({ contentType: 'text/javascript', body: source + `\nconst realExportInit = PhotoCullExport.init;
 PhotoCullExport.init = context => {
-  let progress, finish;
+  let progress, finish, finishBatch;
   window.exportCalls = [];
+  window.exportBatches = [];
+  window.continueBatch = () => finishBatch(false);
   return realExportInit({ ...context, api: { ...context.api, canDevelop: true, desktop: true,
     pickWatermarkImage: async () => '/logos/studio.png',
     watermarkPreview: () => window.readLogo(),
@@ -33,12 +35,37 @@ PhotoCullExport.init = context => {
       await new Promise(resolve => setTimeout(resolve, 150));
       return { cleanup: {items:context.state.session.items.map(i=>({id:i.id,externalEdit:false,developed:false,tiff:null,editedBy:null,developRevision:1})),failures:[]}, results: args[1].map((i, n) => ({ id: i.id, status: window.failSecond && n === 1 ? 'failed' : 'exported', error: window.failSecond && n === 1 ? 'Test codec failure' : undefined })) };
     },
-    developCancel: async () => { finish?.(); }, revealDestination: async () => { window.revealed = true; },
+    exportPhotoBatch: async (session, sources, presets) => {
+      window.exportBatches.push({ session, sources, presets });
+      const completed = [];
+      for (const [presetIndex, preset] of presets.entries()) {
+        const files = preset.destinations.flatMap((dest, i) => dest ? [{ id: sources[i].id, dest }] : []);
+        progress({ presetIndex, done: 0, total: files.length });
+        const cancelled = await new Promise(resolve => { finishBatch = resolve; });
+        finishBatch = null;
+        if (cancelled) {
+          completed.push({ results: files.map(({ id }) => ({ id, status: 'cancelled' })) });
+          return { presets: completed, cancelled: true };
+        }
+        for (const { dest } of files) await window.writeBatchOutput(dest, preset.options.format);
+        completed.push({ results: files.map(({ id }) => ({ id, status: 'exported' })) });
+        progress({ presetIndex, done: files.length, total: files.length });
+      }
+      return { presets: completed, cancelled: false };
+    },
+    developCancel: async () => { if (finishBatch) finishBatch(true); else finish?.(); },
+    revealDestination: async folder => { window.revealed = true; window.revealedFolder = folder; },
   } });
 };` }));
     const logo = path.join(root, 'studio.png');
     const writeLogo = color => sharp({ create: { width: 2, height: 2, channels: 4, background: color } }).png().toFile(logo);
     await page.exposeFunction('readLogo', async () => Array.from(await fs.readFile(logo)));
+    await page.exposeFunction('writeBatchOutput', async (file, format) => {
+      assert.ok(file.startsWith(out + path.sep));
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      const image = sharp({ create: { width: 2, height: 2, channels: 3, background: '#456789' } });
+      await image.toFormat(format).toFile(file);
+    });
     await page.reload();
     await page.evaluate(() => photocull.settings({ rawRendering: 'off' }));
     await page.evaluate(folder => window.loadTestFolder(folder, false), photos);
@@ -167,11 +194,65 @@ PhotoCullExport.init = context => {
     await page.waitForFunction(() => document.querySelector('#image-export-wm-status').textContent.includes('ENOENT'));
     await waitForLogo([73, 78, 81]);
     assert.ok(await page.locator('#image-export-start').isDisabled());
+    await page.locator('#image-export-close').click(); await page.locator('#image-export').click();
+    const multi = page.getByRole('checkbox', { name: 'Export multiple presets' });
+    const web = page.getByRole('checkbox', { name: 'Web 2048 px JPEG' });
+    const archive = page.getByRole('checkbox', { name: '16-bit TIFF archive' });
+    const status = page.locator('#image-export-status'), results = page.locator('#image-export-results');
+    await multi.check(); await web.check();
+    assert.ok(await page.getByRole('checkbox', { name: 'Renamed web' }).isVisible());
+    assert.equal(await page.locator('#image-export-start').textContent(), 'Export 2 JPEGs');
+    assert.equal(await page.locator('#image-export-format').isVisible(), true);
+    await archive.check();
+    await page.locator('#image-export-destination').click();
+    assert.equal(await page.locator('#image-export-start').textContent(), 'Export 4 files');
+    await page.screenshot({ path: path.join(reports, 'dialog-multiple-presets.png') });
+    await page.locator('#image-export-start').click();
+    await page.waitForFunction(() => window.exportBatches.length === 1);
+    assert.match(await status.textContent(), /Web 2048 px JPEG · 0 \/ 4/);
+    await page.evaluate(() => window.continueBatch());
+    await page.waitForFunction(() => document.querySelector('#image-export-status').textContent === '16-bit TIFF archive · 2 / 4');
+    assert.deepEqual(await page.locator('#image-export-progress').evaluate(el => [el.value, el.max]), [2, 4]);
+    await page.evaluate(() => window.continueBatch());
+    await page.waitForFunction(() => document.querySelector('#image-export-status').textContent === '4 exported · 0 skipped · 0 failed');
+    const summary = 'Web 2048 px JPEG\n2 exported · 0 skipped · 0 failed\n\n16-bit TIFF archive\n2 exported · 0 skipped · 0 failed';
+    assert.equal(await results.textContent(), summary);
+    await page.screenshot({ path: path.join(reports, 'summary-multiple-presets.png') });
+    assert.deepEqual((await fs.readdir(path.join(out, 'Web 2048 px JPEG'))).sort(), ['a.jpg', 'b.jpg']);
+    assert.deepEqual((await fs.readdir(path.join(out, '16-bit TIFF archive'))).sort(), ['a.tif', 'b.tif']);
+    const [batch] = await page.evaluate(() => window.exportBatches);
+    assert.equal(batch.sources.length, 2);
+    assert.equal(batch.presets[0].options.resize.value, 2048);
+    assert.equal(batch.presets[1].options.bitDepth, 16);
+    await page.locator('#image-export-reveal').click();
+    assert.equal(await page.evaluate(() => window.revealedFolder), out);
+    await page.locator('#image-export-close').click(); await page.locator('#image-export').click();
+    await web.waitFor();
+    assert.ok(await multi.isChecked()); assert.ok(await web.isChecked()); assert.ok(await archive.isChecked());
+    const cancelledOut = path.join(out, 'cancelled');
+    await page.locator('#image-export-folder').fill(cancelledOut);
+    await page.locator('#image-export-start').click();
+    await page.waitForFunction(() => window.exportBatches.length === 2);
+    await page.evaluate(() => window.continueBatch());
+    await page.waitForFunction(() => document.querySelector('#image-export-status').textContent === '16-bit TIFF archive · 2 / 4');
+    await page.locator('#image-export-cancel').click();
+    await page.waitForFunction(() => document.querySelector('#image-export-status').textContent === 'Export cancelled. 2 exported · 2 skipped · 0 failed');
+    assert.match(await results.textContent(), /16-bit TIFF archive\n0 exported · 2 skipped · 0 failed$/);
+    assert.deepEqual(await fs.readdir(cancelledOut), ['Web 2048 px JPEG']);
+    assert.deepEqual((await fs.readdir(path.join(cancelledOut, 'Web 2048 px JPEG'))).sort(), ['a.jpg', 'b.jpg']);
+    await multi.uncheck();
+    assert.ok(await page.locator('#image-export-format').isVisible());
+    await page.locator('#image-export-preset').selectOption('web-jpeg');
+    await page.locator('#image-export-start').click();
+    await page.waitForFunction(() => document.querySelector('#image-export-status').textContent === '2 exported · 0 skipped · 0 failed');
+    await page.locator('#image-export-close').click(); await page.locator('#image-export').click();
+    await multi.waitFor();
+    assert.equal(await multi.isChecked(), false);
     await page.locator('#image-export-close').click(); await page.locator('#export').click();
     assert.equal(await page.locator('#export-dialog').isVisible(), true);
     assert.deepEqual(errors, []);
-    console.log('PASS finished-image Export UI: format constraints, naming preview, option payload, progress, summary, reveal, last used, duplicate preflight, failures, cancel, Copy picks remains separate.');
-    await fs.writeFile(path.join(reports, 'smoke.json'), JSON.stringify({ passed: true, errors, calls }, null, 2));
+    console.log('PASS finished-image Export UI: format constraints, naming preview, option payload, progress, summary, reveal, last used, duplicate preflight, failures, cancel, multiple presets, Copy picks remains separate.');
+    await fs.writeFile(path.join(reports, 'smoke.json'), JSON.stringify({ passed: true, errors, calls, batch }, null, 2));
   } finally { await app.close(); await fs.rm(root, { recursive: true, force: true }); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

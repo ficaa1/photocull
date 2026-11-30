@@ -630,6 +630,9 @@ dialog details > summary:hover { color: var(--text); }
 #image-export-dialog .inline-options input[type=number] { width: 82px; }
 #image-export-dialog .inline-options select { width: auto; }
 .image-export-check { display: flex; align-items: center; gap: 6px; margin-top: var(--s2); color: var(--text-2); }
+#image-export-preset-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--s4); min-width: 0; margin: 0; padding: 0; border: 0; }
+#image-export-preset-checks label { overflow-wrap: anywhere; }
+#image-export-preset-checks input { flex: none; }
 #image-export-dialog section p { margin: 6px 0 0; line-height: 1.45; }
 #image-export-format-note:empty, #image-export-status:empty, #image-export-counts:empty, #image-export-source-note:empty, #image-export-metadata-note:empty { display: none; }
 #image-export-progress { margin-top: var(--s2); }

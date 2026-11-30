@@ -5,7 +5,8 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { atomicWrite } = require('./xmp.cjs');
 const { normalizeSettings } = require('./preferences.cjs');
-const { renderName, needsCapture } = require('./renderer/naming.js');
+const { renderName, needsCapture, validStem } = require('./renderer/naming.js');
+const { FORMATS } = require('./renderer/export.js');
 
 // Recipes hold partial Lightcraft develop settings (crates/develop/src/settings.rs field names), applied over
 // PhotoCull's base: Lightcraft's raw defaults with sharpening and noise reduction off and the lens profile on.
@@ -156,13 +157,81 @@ function developState(input) {
   return state.recipe || state.settings || state.tiff || state.handoffs.length ? state : null;
 }
 
+function presetFolderName(name) {
+  name = name.trim().replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '-').replace(/[. ]+$/, '');
+  if (!name) return 'Export';
+  return validStem(name.replace(/[{}]/g, '-'), '') ? name : `Export - ${name}`;
+}
+
+async function planExportBatch(items, input) {
+  const { folder, presets, captureDate, protectedPaths = [] } = input;
+  if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('Choose an export folder.');
+  if (!Array.isArray(presets) || presets.length < 2) throw new Error('Choose at least two export presets.');
+  const jobs = normalizeSettings({ exportPresets: presets }).exportPresets.slice(0, presets.length);
+  const key = name => name.normalize('NFC').toLowerCase();
+  const entries = await fs.readdir(folder, { withFileTypes: true }).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
+  const existing = new Map();
+  for (const entry of entries) {
+    const k = key(entry.name), matches = existing.get(k) || [];
+    matches.push(entry); existing.set(k, matches);
+  }
+  const assigned = new Map(), taken = new Set();
+  // Reserve explicitly named folders before falling back to preset names.
+  for (const job of [...jobs.filter(p => p.subfolder), ...jobs.filter(p => !p.subfolder)]) {
+    const base = presetFolderName(job.subfolder || job.name);
+    for (let n = 1; ; n++) {
+      const suffix = n === 1 ? '' : ` (${n})`;
+      let stem = base;
+      for (const ch of [...base].reverse()) {
+        if (stem.length + suffix.length <= 120 && Buffer.byteLength(stem + suffix) <= 255) break;
+        stem = stem.slice(0, -ch.length);
+      }
+      const candidate = stem.replace(/[. ]+$/, '') + suffix, k = key(candidate);
+      const matches = existing.get(k) || [];
+      const entry = matches.find(e => e.name === candidate) || matches[0];
+      if (taken.has(k) || matches.length > 1 && entry.name !== candidate || entry && !entry.isDirectory()) continue;
+      taken.add(k);
+      assigned.set(job.id, entry?.name || candidate);
+      break;
+    }
+  }
+  const logos = jobs.map(p => p.options.watermark).filter(w => w.enabled && w.type === 'image' && path.isAbsolute(w.imagePath));
+  const sources = await resolveExportSources(items, [...protectedPaths, ...logos.map(w => w.imagePath)]);
+  const now = new Date(), plan = [];
+  for (const preset of jobs) {
+    const subfolder = assigned.get(preset.id), { naming, conflict, options } = preset;
+    const rows = await planExportFiles(items, { folder, subfolder, naming, conflict, extension: FORMATS[options.format].extension, captureDate }, sources, now);
+    plan.push({ ...preset, subfolder, rows });
+  }
+  return plan;
+}
+
 // Destination paths for an export: the naming template, an extension, an optional subfolder, and unique names
 // when asked ("unique" adds -2, -3 … to names that exist or repeat; otherwise duplicates are reported).
 async function planExport(items, input) {
+  if ('presets' in input) return planExportBatch(items, input);
   if (input.preset) {
     const preset = normalizeSettings({ exportPresets: [input.preset] }).exportPresets.find(p => p.id === input.preset.id);
-    input = { naming: preset.naming, subfolder: preset.subfolder, conflict: preset.conflict, extension: require('./renderer/export.js').FORMATS[preset.options.format].extension, ...input };
+    input = { naming: preset.naming, subfolder: preset.subfolder, conflict: preset.conflict, extension: FORMATS[preset.options.format].extension, ...input };
   }
+  return planExportFiles(items, input);
+}
+
+const exportPathKey = file => path.resolve(file).toLowerCase();
+async function resolveExportSources(items, protectedPaths) {
+  const sourcePaths = [...new Set([...protectedPaths, ...items.flatMap(i => [i.path, i.companion, i.develop?.tiff])].filter(Boolean))];
+  const sources = new Set(sourcePaths.map(exportPathKey));
+  // Sources and destinations must use the same resolved parents (e.g. /var -> /private/var on macOS).
+  for (const file of sourcePaths) {
+    try { sources.add(exportPathKey(await fs.realpath(file))); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      try { sources.add(exportPathKey(path.join(await fs.realpath(path.dirname(file)), path.basename(file)))); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+  }
+  return sources;
+}
+
+async function planExportFiles(items, input, sources, now = new Date()) {
   let { folder, naming, subfolder = '', extension, conflict = 'unique', captureDate, protectedPaths = [] } = input;
   if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('Choose an export folder.');
   if (!['jpg', 'jxl', 'tif', 'png', 'avif', 'webp'].includes(extension)) throw new Error('Invalid export format.');
@@ -170,17 +239,9 @@ async function planExport(items, input) {
   naming = normalizeSettings({ naming: naming || {} }).naming;
   subfolder = normalizeSettings({ folders: { mode: subfolder ? 'named' : 'flat', name: subfolder } }).folders.name;
   const dir = subfolder ? path.join(folder, subfolder) : folder;
-  const key = file => path.resolve(file).toLowerCase();
-  const sourcePaths = [...new Set([...protectedPaths, ...items.flatMap(i => [i.path, i.companion, i.develop?.tiff])].filter(Boolean))];
-  const sources = new Set(sourcePaths.map(key));
-  // Sources and destinations must use the same resolved parents (e.g. /var -> /private/var on macOS).
-  for (const file of sourcePaths) {
-    try { sources.add(key(await fs.realpath(file))); } catch (e) {
-      if (e.code !== 'ENOENT') throw e;
-      try { sources.add(key(path.join(await fs.realpath(path.dirname(file)), path.basename(file)))); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    }
-  }
-  const now = new Date(), taken = new Map(), plan = [];
+  const key = exportPathKey;
+  sources ??= await resolveExportSources(items, protectedPaths);
+  const taken = new Map(), plan = [];
   const stat = async file => fs.lstat(file).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
   // Resolve the existing parent to detect output folders aliased onto a source folder.
   let realDir;

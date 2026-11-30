@@ -579,6 +579,7 @@ pub fn run() {
             develop::edit_external,
             develop::clean_handoffs,
             develop::export_photos,
+            develop::export_photo_batch,
             develop::lens_database,
             develop::download_lens_database,
             tether::tether_open,

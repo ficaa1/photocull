@@ -26,6 +26,7 @@ const TETHER = { version: 1, layout: 'single', namingTemplate: '{Name}-{Counter:
   } };
 const EXPORT_PRESETS = exportLogic.PRESETS.map(p => ({ ...p, options: exportLogic.options(p.options), naming: NAMING, subfolder: '', conflict: 'unique' }));
 const DEFAULTS = { version: 1, zoomPercent: 100, zoomClickCenter: false, focusOverlay: false, burstGap: 1, rawRendering: 'missing', previewCacheGB: 2, autoAdvance: true, recursive: false, autoOpenCards: true, autoCheckUpdates: true, deleteMode: 'trash',
+  exportPresetIds: [],
   shortcuts: {}, welcomeDismissed: false, cardFolders: ['DCIM'], manualCards: [], backupTemplate: '{date}-{card}', copyVerify: false, copyJpeg: false, copyXmp: false, copyMetadata: false, writeSidecars: 'except-cards', folders: FOLDERS,
   editors: [dehancerPreset()], defaultEditor: 'dehancer', handoffFolder: '', handoffSubfolder: '_develop', handoffAlways: false, deleteHandoffsAfterExport: false, defaultRecipe: 'neutral', exportOptions: exportLogic.options(), exportSubfolder: '', exportConflict: 'unique', exportPresets: EXPORT_PRESETS, activePreset: 'standard', naming: NAMING, metadata: METADATA, colors: COLORS, tether: TETHER };
 const BUILTINS = [
@@ -240,6 +241,16 @@ function normalizeSettings(value = {}, base = DEFAULTS) {
     if (result.exportPresets.length > 100) throw new Error('Use at most 100 export presets including built-ins.');
   } else if (base === DEFAULTS && 'exportOptions' in value) {
     result.exportPresets.push({ id: 'migrated-last-export', name: 'My last export', options: clone(result.exportOptions), naming: clone(result.naming), subfolder: result.exportSubfolder, conflict: result.exportConflict, builtin: false });
+  }
+  if ('exportPresetIds' in value) {
+    const ids = value.exportPresetIds;
+    if (!Array.isArray(ids) || ids.length > 100 || new Set(ids).size !== ids.length ||
+        ids.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(id))) throw new Error('Invalid export preset selection.');
+    result.exportPresetIds = ids;
+  }
+  if ('exportPresetIds' in value || 'exportPresets' in value) {
+    const ids = result.exportPresets.map(p => p.id).filter(id => result.exportPresetIds.includes(id));
+    result.exportPresetIds = ids.length > 1 ? ids : [];
   }
   return result;
 }

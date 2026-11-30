@@ -58,6 +58,19 @@
     ctx.fillText(text, 2 + metrics.actualBoundingBoxLeft, 2 + metrics.actualBoundingBoxAscent);
     return canvas;
   }
+  async function encoderOptions(o) {
+    if (!o.watermark.enabled || o.watermark.type !== 'text') return o;
+    const png = await new Promise(resolve => textImage(o.watermark.text, 4096).toBlob(resolve, 'image/png'));
+    if (!png) throw new Error('Could not rasterize watermark text.');
+    const textPng = Array.from(new Uint8Array(await png.arrayBuffer()));
+    return { ...o, watermark: { ...o.watermark, textPng } };
+  }
+  const countRows = rows => ({
+    exported: rows.filter(r => r.status === 'exported').length,
+    skipped: rows.filter(r => r.status === 'exists' || r.status === 'cancelled').length,
+    failed: rows.filter(r => r.status === 'failed').length,
+  });
+  const summaryText = ({ exported, skipped, failed }) => `${exported} exported · ${skipped} skipped · ${failed} failed`;
   function options(input = {}) {
     const format = choice(input.format, Object.keys(FORMATS), 'jpeg', 'format'), spec = FORMATS[format];
     const result = { format, quality: spec.quality ? number(input.quality, 90, 1, 100, 'Quality') : 90,
@@ -89,7 +102,9 @@
 
   function init({ api, state, selection, buildNaming, readNaming, toast, updateItems }) {
     const $ = id => document.getElementById('image-export-' + id), dialog = $('dialog');
-    let destination = '', running = false, cancelRequested = false, lastUsed, previewGeneration = 0, snapshot = [], session;
+    let destination = '', running = false, cancelRequested = false, nativeRunning = false;
+    let lastUsed, previewGeneration = 0, snapshot = [], session, batchProgress, batchDestination, awaitingBatchStart = false;
+    const singleControls = dialog.querySelectorAll('[data-single-export]');
     const opt = (value, label) => { const node = document.createElement('option'); node.value = value; node.textContent = label; return node; };
     const setChoices = (id, values) => $(id).replaceChildren(...Object.entries(values).map(([v, label]) => opt(v, label)));
     setChoices('format', Object.fromEntries(Object.entries(FORMATS).map(([v, spec]) => [v, spec.label])));
@@ -174,18 +189,50 @@
       catch (error) { $('wm-status').textContent = error.message || String(error); }
     };
     let presets = [], presetSaving = false;
+    const checkedPresetIds = new Set();
     const presetName = () => $('preset-name').value.trim();
     const selectedPreset = () => presets.find(p => p.id === $('preset').value);
     function presetChoices(id = $('preset').value) {
       presets = state.settings.exportPresets || PRESETS;
+      for (const checked of checkedPresetIds) if (!presets.some(p => p.id === checked)) checkedPresetIds.delete(checked);
       $('preset').replaceChildren(opt('last', 'Last used'), ...presets.map(p => opt(p.id, p.name)));
       $('preset').value = presets.some(p => p.id === id) ? id : 'last';
+      updatePresetControls();
+      $('preset-checks').replaceChildren(...presets.map(p => {
+        const label = document.createElement('label'), input = document.createElement('input');
+        label.className = 'image-export-check';
+        input.type = 'checkbox'; input.value = p.id; input.checked = checkedPresetIds.has(p.id);
+        const name = document.createElement('span');
+        name.textContent = p.name;
+        label.append(input, name);
+        return label;
+      }));
+    }
+    function updatePresetControls() {
       const p = selectedPreset();
       $('preset-name').value = p?.name || '';
       for (const action of ['rename', 'delete']) $('preset-' + action).disabled = !p || !!p.builtin;
       for (const action of ['duplicate', 'up', 'down']) $('preset-' + action).disabled = !p;
       $('preset-reset').disabled = !p?.builtin;
     }
+    function clearPresetChecks() {
+      checkedPresetIds.clear();
+      for (const input of $('preset-checks').querySelectorAll('input')) input.checked = false;
+    }
+    $('multiple').onchange = () => {
+      if (!$('multiple').checked) clearPresetChecks();
+      refresh();
+    };
+    $('preset-checks').onchange = ({ target }) => {
+      if (target.checked) checkedPresetIds.add(target.value);
+      else checkedPresetIds.delete(target.value);
+      if (checkedPresetIds.size === 1) {
+        const p = presets.find(p => checkedPresetIds.has(p.id));
+        $('preset').value = p.id;
+        updatePresetControls();
+        applyPreset(p);
+      } else refresh();
+    };
     async function storePresets(next, id) {
       const controls = ['preset', 'preset-name', ...['save','rename','duplicate','delete','up','down','reset'].map(v=>'preset-'+v)];
       presetSaving = true; controls.forEach(v=>$(v).disabled=true); refresh();
@@ -254,6 +301,10 @@
       } catch (e) { if (generation === previewGeneration) $('name-preview').textContent = (e.message || String(e)); }
     }
     function refresh() {
+      const multiple = checkedPresetIds.size > 1;
+      for (const control of singleControls) control.hidden = multiple;
+      $('multiple-options').hidden = !$('multiple').checked;
+      $('multiple').disabled = $('preset-checks').disabled = running || presetSaving;
       const format = $('format').value, spec = FORMATS[format], resize = $('resize').value;
       $('quality-row').hidden = !spec.quality || format === 'jxl' && $('lossless').checked || format === 'webp' && $('webp-lossless').checked;
       $('webp-row').hidden = format !== 'webp'; $('avif-row').hidden = format !== 'avif'; $('jxl-row').hidden = format !== 'jxl'; $('compression-row').hidden = format !== 'tiff'; $('limit-row').hidden = format !== 'jpeg';
@@ -269,7 +320,7 @@
       $('scope').options[0].textContent = `All picks (${PhotoCullPresentation.count(picked().filter(i => !i.trashed).length)})`;
       $('scope').options[1].textContent = `Selected photos (${PhotoCullPresentation.count(selection().filter(i => !i.trashed).length)})`;
       const formatName = format === 'avif' ? 'AVIF' : spec.label;
-      $('start').textContent = `Export ${items.length} ${formatName}${items.length === 1 ? '' : 's'}`;
+      $('start').textContent = multiple ? `Export ${PhotoCullPresentation.quantity(items.length * checkedPresetIds.size, 'file')}` : `Export ${items.length} ${formatName}${items.length === 1 ? '' : 's'}`;
       const raw = items.filter(i => i.raw && !($('source').value === 'edited' && i.externalEdit)).length;
       $('counts').textContent = `${PhotoCullPresentation.quantity(items.length, 'photo')} · ${PhotoCullPresentation.quantity(edits, 'external edit')} · ${PhotoCullPresentation.count(raw)} developed from RAW · ${PhotoCullPresentation.quantity(items.length - edits - raw, 'image original')}`;
       $('source-note').textContent = edits ? 'Exports use saved external edits. Output bit depth and color space cannot recover detail absent from the hand-off.' : 'RAWs use each photo’s current develop settings. Other images are re-encoded from the original.';
@@ -277,10 +328,10 @@
       $('destination-path').textContent = destination || 'Choose folder…';
       $('destination-summary-path').textContent = destination || 'No folder chosen';
       if (document.activeElement !== $('folder')) $('folder').value = destination;
-      const markValid = drawMark(items);
+      const markValid = multiple || drawMark(items);
       $('start').disabled = !markValid || running || presetSaving || !items.length || !destination || !api.canDevelop || state.pendingSaves > 0 || state.deleting || state.copy.running;
       $('cancel').hidden = !running; $('close').disabled = running;
-      void preview();
+      if (!multiple) void preview();
     }
     async function open() {
       if (running || state.busy || state.copy.running || state.deleting || !state.session) return;
@@ -291,14 +342,18 @@
           const develop = await api.developGet(state.session.id, item.id); item.externalEdit = !!(develop.edited && develop.tiff);
         }));
         $('subfolder').value = state.settings.exportSubfolder || ''; $('conflict').value = state.settings.exportConflict || 'unique';
-        $('scope').value = selection().length > 1 ? 'selection' : 'picks'; $('source').value = 'edited'; presetChoices('last');
+        $('scope').value = selection().length > 1 ? 'selection' : 'picks'; $('source').value = 'edited';
+        checkedPresetIds.clear();
+        for (const id of state.settings.exportPresetIds || []) checkedPresetIds.add(id);
+        $('multiple').checked = checkedPresetIds.size > 1;
+        presetChoices('last');
         $('naming-preset').replaceChildren(opt('', 'Current naming'), ...(state.settings.presets || []).map(p => opt(p.id, p.name)));
         buildNaming('image-export', state.settings.naming, preview); fill(lastUsed);
         $('status').textContent = api.canDevelop ? '' : 'Finished-image export needs the desktop app.'; $('results').hidden = true; $('reveal').hidden = true; $('progress').hidden = true;
         dialog.showModal(); refresh();
       } catch (e) { toast((e.message || String(e))); }
     }
-    $('preset').onchange = () => { const p = selectedPreset(); presetChoices(); applyPreset(p); };
+    $('preset').onchange = () => { const p = selectedPreset(); clearPresetChecks(); updatePresetControls(); applyPreset(p); };
     $('naming-preset').onchange = () => {
       const preset = state.settings.presets?.find(p => p.id === $('naming-preset').value);
       buildNaming('image-export', preset?.naming || state.settings.naming, preview);
@@ -307,7 +362,7 @@
     let logoTimer;
     function revalidateLogo() {
       clearTimeout(logoTimer);
-      if (dialog.open && !running && $('wm-enabled').checked && $('wm-type').value === 'image' && imagePath) void loadLogo(imagePath);
+      if (dialog.open && !running && checkedPresetIds.size < 2 && $('wm-enabled').checked && $('wm-type').value === 'image' && imagePath) void loadLogo(imagePath);
     }
     function controlsChanged(event) {
       const target = event.target;
@@ -324,52 +379,157 @@
     $('folder').oninput = () => { destination = $('folder').value.trim(); refresh(); };
     $('close').onclick = () => { if (!running) dialog.close(); };
     dialog.addEventListener('cancel', e => { if (running) { e.preventDefault(); $('status').textContent = 'Cancel the export first. Active encoders must finish before it can stop.'; } });
-    api.onExportProgress(p => { if (running) { $('progress').max = Math.max(1, p.total); $('progress').value = p.done; $('status').textContent = `${p.done} / ${p.total}${p.name ? ' · ' + p.name : ''}`; } });
-    $('cancel').onclick = async () => { cancelRequested = true; $('cancel').disabled = true; $('status').textContent = 'Cancelling after active encoders finish…'; try { await api.developCancel(); } catch (e) { $('status').textContent = (e.message || String(e)); } };
-    $('reveal').onclick = () => { void api.revealDestination(destination).catch(e => { $('status').textContent = (e.message || String(e)); }); };
+    api.onExportProgress(p => {
+      if (!running) return;
+      if (p.presetIndex !== undefined && awaitingBatchStart) {
+        awaitingBatchStart = false;
+        if (cancelRequested) void cancelNative();
+      }
+      if (cancelRequested) return;
+      if (p.presetIndex !== undefined) batchProgress?.(p);
+      else if (!batchProgress) {
+        $('progress').max = Math.max(1, p.total);
+        $('progress').value = p.done;
+        $('status').textContent = `${p.done} / ${p.total}${p.name ? ' · ' + p.name : ''}`;
+      }
+    });
+    async function cancelNative() {
+      try { await api.developCancel(); }
+      catch (e) { if (running) $('status').textContent = e.message || String(e); }
+    }
+    $('cancel').onclick = async () => {
+      cancelRequested = true;
+      $('cancel').disabled = true;
+      $('status').textContent = nativeRunning ? 'Cancelling after active encoders finish…' : 'Cancelling export…';
+      if (nativeRunning && !awaitingBatchStart) await cancelNative();
+    };
+    $('reveal').onclick = () => { void api.revealDestination(batchDestination || destination).catch(e => { $('status').textContent = (e.message || String(e)); }); };
+    function reportCleanup(result) {
+      if (result.cleanupWarning) toast(result.cleanupWarning);
+      else if (result.cleanup?.failures?.length) toast('Export succeeded; some hand-off files could not be removed. Use Clean up hand-off files to retry.');
+      return result.cleanup?.items && state.session?.id === session ? result.cleanup.items : null;
+    }
+    function reportPreflight(errors) {
+      $('status').textContent = 'Export has not started. Fix the filenames or destination.';
+      $('results').textContent = errors.join('\n');
+      $('results').hidden = false;
+    }
+    function cancelledBeforeWriting() {
+      if (cancelRequested) $('status').textContent = 'Export cancelled before writing files.';
+      return cancelRequested;
+    }
+    async function runBatch(selected) {
+      const folder = destination;
+      const jobs = await api.exportPlan(session, snapshot.map(i => i.id), { folder, presets: selected });
+      if (cancelledBeforeWriting()) return;
+      const errors = jobs.flatMap(job => job.rows.filter(p => p.error).map(p => `${job.name} · ${p.name} — ${p.error}`));
+      if (errors.length) { reportPreflight(errors); return; }
+      const needed = new Set(jobs.flatMap(job => job.rows.filter(p => !p.skip).map(p => p.id)));
+      const sources = [];
+      const edited = $('source').value === 'edited';
+      for (const photo of snapshot) {
+        if (cancelledBeforeWriting()) return;
+        if (!needed.has(photo.id)) continue;
+        const develop = await api.developGet(session, photo.id);
+        sources.push({ id: photo.id, settings: develop.settings, edited: edited && develop.edited && !!develop.tiff });
+      }
+      const requests = [];
+      const offsets = [];
+      let total = 0;
+      for (const job of jobs) {
+        if (cancelledBeforeWriting()) return;
+        const paths = new Map(job.rows.filter(p => !p.skip).map(p => [p.id, p.dest]));
+        const destinations = sources.map(p => paths.get(p.id) || null);
+        requests.push({ destinations, options: paths.size ? await encoderOptions(job.options) : job.options, overwrite: job.conflict === 'overwrite' });
+        offsets.push({ done: total, skipped: job.rows.length - paths.size });
+        total += job.rows.length;
+      }
+      if (cancelledBeforeWriting()) return;
+      state.settings = await api.settings({ exportPresetIds: selected.map(p => p.id) });
+      if (cancelledBeforeWriting()) return;
+      $('progress').hidden = false; $('progress').value = 0; $('progress').max = total;
+      let activePreset = 0;
+      batchProgress = ({ presetIndex, done, name }) => {
+        if (presetIndex < activePreset) return;
+        activePreset = presetIndex;
+        const count = Math.max($('progress').value, offsets[presetIndex].done + offsets[presetIndex].skipped + done);
+        $('progress').value = count;
+        $('status').textContent = `${jobs[presetIndex].name} · ${count} / ${total}${name ? ' · ' + name : ''}`;
+      };
+      batchProgress({ presetIndex: 0, done: 0 });
+      let result;
+      nativeRunning = awaitingBatchStart = true;
+      try { result = await api.exportPhotoBatch(session, sources, requests, state.settings.metadata); }
+      catch (e) { result = { presets: jobs.map(() => ({ error: e.message || String(e) })) }; }
+      batchProgress = null;
+      const totals = { exported: 0, skipped: 0, failed: 0 }, details = [];
+      let canReveal = false;
+      const summaries = jobs.map((job, index) => {
+        const current = result.presets[index], completed = new Map(current?.results?.map(r => [r.id, r]));
+        const rows = job.rows.map(p => p.skip ? { status: 'exists' } : completed.get(p.id) ||
+          { status: !current?.error && result.cancelled ? 'cancelled' : 'failed', error: current?.error });
+        const counts = countRows(rows);
+        for (const key of Object.keys(totals)) totals[key] += counts[key];
+        canReveal ||= rows.some(r => r.status === 'exported' || r.status === 'exists');
+        if (current?.error) details.push(`${job.name} — ${current.error}`);
+        else rows.forEach((r, i) => {
+          if (r.status === 'failed') details.push(`${job.name} · ${job.rows[i].name} — ${r.error || 'Export failed.'}`);
+        });
+        const label = job.name === job.subfolder ? job.name : `${job.name} → ${job.subfolder}`;
+        return `${label}\n${summaryText(counts)}`;
+      });
+      if (!result.cancelled) $('progress').value = total;
+      $('status').textContent = (result.cancelled ? 'Export cancelled. ' : '') + summaryText(totals);
+      $('results').textContent = [...summaries, ...details].join('\n\n');
+      $('results').hidden = false;
+      $('reveal').hidden = !canReveal;
+      batchDestination = folder;
+      return reportCleanup(result);
+    }
     $('start').onclick = async () => {
       if (running || $('start').disabled || state.busy) return;
+      const selected = presets.filter(p => checkedPresetIds.has(p.id));
       let cleanupItems=null;
-      let o; try { o = read(); } catch (e) { $('status').textContent = (e.message || String(e)); return; }
-      if (o.watermark.enabled && o.watermark.type === 'image' && imagePath) {
-        clearTimeout(logoTimer);
-        if (!(await loadLogo(imagePath)) || !logo) return;
+      let o;
+      if (selected.length < 2) {
+        try { o = read(); } catch (e) { $('status').textContent = (e.message || String(e)); return; }
+        if (o.watermark.enabled && o.watermark.type === 'image' && imagePath) {
+          clearTimeout(logoTimer);
+          if (!(await loadLogo(imagePath)) || !logo) return;
+        }
       }
       snapshot = scoped().map(i => ({ ...i })); session = state.session.id; running = true; cancelRequested = false; state.busy = true;
+      batchDestination = null;
       $('results').hidden = true; $('reveal').hidden = true; $('status').textContent = 'Checking names and destinations…'; $('cancel').disabled = false;
       dialog.querySelectorAll('input,select,button').forEach(el => { el.disabled = true; }); $('cancel').disabled = false; refresh();
       try {
+        if (selected.length > 1) { cleanupItems = await runBatch(selected); return; }
         const plan = await api.exportPlan(session, snapshot.map(i => i.id), { folder: destination, naming: readNaming('image-export'), subfolder: $('subfolder').value, extension: FORMATS[o.format].extension, conflict: $('conflict').value });
         const errors = plan.filter(p => p.error);
-        if (errors.length) { $('status').textContent = 'Export has not started. Fix the filenames or destination.'; $('results').textContent = errors.map(p => `${p.name}: ${p.error}`).join('\n'); $('results').hidden = false; return; }
+        if (errors.length) { reportPreflight(errors.map(p => `${p.name}: ${p.error}`)); return; }
         const items = [];
         for (const p of plan.filter(p => !p.skip)) {
           if (cancelRequested) break;
           const develop = await api.developGet(session, p.id);
           items.push({ id: p.id, dest: p.dest, settings: develop.settings, edited: $('source').value === 'edited' && develop.edited && !!develop.tiff });
         }
-        if (cancelRequested) { $('status').textContent = 'Export cancelled before writing files.'; return; }
-        state.settings = await api.settings({ exportOptions: o, exportSubfolder: $('subfolder').value, exportConflict: $('conflict').value, naming: readNaming('image-export') });
+        if (cancelledBeforeWriting()) return;
+        state.settings = await api.settings({ exportOptions: o, exportSubfolder: $('subfolder').value, exportConflict: $('conflict').value, naming: readNaming('image-export'), exportPresetIds: [] });
         lastUsed = o; $('progress').hidden = false; $('progress').value = 0; $('progress').max = Math.max(1, items.length);
-        const request = { ...o };
-        if (o.watermark.enabled && o.watermark.type === 'text') {
-          const png = await new Promise(resolve => textImage(o.watermark.text, 4096).toBlob(resolve, 'image/png'));
-          if (!png) throw new Error('Could not rasterize watermark text.');
-          request.watermark = { ...o.watermark, textPng: Array.from(new Uint8Array(await png.arrayBuffer())) };
-        }
-        const result = items.length ? await api.exportPhotos(session, items, request, $('conflict').value === 'overwrite', state.settings.metadata) : { results: [] };
-        if (result.cleanup?.items && state.session?.id === session) cleanupItems=result.cleanup.items;
-        if (result.cleanupWarning) toast(result.cleanupWarning);
-        else if (result.cleanup?.failures?.length) toast('Export succeeded; some hand-off files could not be removed. Use Clean up hand-off files to retry.');
+        const request = await encoderOptions(o);
+        if (cancelledBeforeWriting()) return;
+        nativeRunning = items.length > 0;
+        const result = nativeRunning ? await api.exportPhotos(session, items, request, $('conflict').value === 'overwrite', state.settings.metadata) : { results: [] };
+        cleanupItems = reportCleanup(result);
         const completed = new Map(result.results.map(r => [r.id, r]));
         const rows = plan.map(p => p.skip ? { ...p, status: 'exists', error: p.reason } : completed.get(p.id)).filter(Boolean);
-        const count = status => rows.filter(r => status.includes(r.status)).length;
-        $('status').textContent = `${count(['exported'])} exported · ${count(['exists', 'cancelled'])} skipped · ${count(['failed'])} failed`;
+        const counts = countRows(rows);
+        $('status').textContent = summaryText(counts);
         $('results').textContent = rows.filter(r => r.status !== 'exported').map(r => `${snapshot.find(i => i.id === r.id)?.name || r.id}: ${r.error || (r.status === 'cancelled' ? 'Cancelled' : 'Already exists')}`).join('\n');
-        $('results').hidden = !$('results').textContent; $('reveal').hidden = !count(['exported']);
+        $('results').hidden = !$('results').textContent; $('reveal').hidden = !counts.exported;
       } catch (e) { $('status').textContent = (e.message || String(e)); }
       finally {
-        running = false; state.busy = false;
+        running = false; nativeRunning = false; awaitingBatchStart = false; state.busy = false; batchProgress = null;
         if (cleanupItems) updateItems(session,cleanupItems);
         dialog.querySelectorAll('input,select,button').forEach(el => { el.disabled = false; }); presetChoices(); refresh();
       }

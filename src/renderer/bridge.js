@@ -194,6 +194,7 @@
     handoffUsage: session => backend('handoff-usage', session),
     handoffClean: (session, token, allowUnexported) => tauri ? shell('clean_handoffs', { session, token, allowUnexported }) : backend('handoff-clean', session, token, allowUnexported),
     exportPhotos: (session, items, options, overwrite = false, metadataOverrides = null) => shell('export_photos', { session, items, options, overwrite, metadataOverrides }),
+    exportPhotoBatch: (session, sources, presets, metadataOverrides) => shell('export_photo_batch', { session, sources, presets, metadataOverrides }),
     lensDatabase: () => shell('lens_database', {}),
     downloadLensDatabase: () => shell('download_lens_database', {}),
     onDevelopProgress: callback => subscribe('develop-progress', callback),

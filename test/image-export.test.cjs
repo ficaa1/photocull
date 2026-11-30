@@ -107,6 +107,68 @@ test('export planner protects unresolved source paths through symlinked parents'
   assert.equal(await fs.readFile(source, 'utf8'), 'keep');
 });
 
+test('batch export plans the same photos with each preset’s filenames and conflict policy', async t => {
+  const { root, items } = await fixture(t);
+  const folder = path.join(root, 'out');
+  await fs.mkdir(path.join(folder, 'web'), { recursive: true });
+  await fs.writeFile(path.join(folder, 'web', 'Web_007.jpg'), 'keep');
+  const recipes = [
+    { id: 'archive', name: 'Archive', options: { format: 'tiff', bitDepth: 16, colorSpace: 'adobeRgb' }, naming: { template: 'Master_{seq:2}' }, conflict: 'overwrite' },
+    { id: 'web', name: 'Small JPEG', subfolder: 'Web', options: { format: 'jpeg', resize: { value: 2048 } }, naming: { template: 'Web_{seq:3}', start: 7 }, conflict: 'skip' },
+  ];
+  const jobs = await planExport(items, { folder, presets: recipes });
+  assert.deepEqual(jobs.map(({ id, options, conflict, rows }) => ({
+    id, format: options.format, conflict,
+    files: rows.map(r => [r.id, path.relative(folder, r.dest), r.skip === true]),
+  })), [
+    { id: 'archive', format: 'tiff', conflict: 'overwrite', files: [
+      ['a', path.join('Archive', 'Master_01.tif'), false], ['b', path.join('Archive', 'Master_02.tif'), false],
+    ] },
+    { id: 'web', format: 'jpeg', conflict: 'skip', files: [
+      ['a', path.join('web', 'Web_007.jpg'), true], ['b', path.join('web', 'Web_008.jpg'), false],
+    ] },
+  ]);
+  assert.equal(jobs[0].options.colorSpace, 'adobeRgb');
+  assert.equal(jobs[1].options.resize.value, 2048);
+  assert.equal(await fs.readFile(path.join(folder, 'web', 'Web_007.jpg'), 'utf8'), 'keep');
+});
+
+test('batch export assigns separate folders when preset names or subfolders collide', async t => {
+  const { root, items } = await fixture(t);
+  const folder = path.join(root, 'out'), target = path.join(root, 'outside');
+  await fs.mkdir(folder); await fs.mkdir(target);
+  await fs.symlink(target, path.join(folder, 'Proof-Web (2)'), 'junction');
+  await fs.writeFile(path.join(folder, 'Export - CON'), 'keep');
+  const jobs = await planExport(items.slice(0, 1), { folder, presets: [
+    { id: 'implicit', name: 'Proof/Web' },
+    { id: 'explicit', name: 'Set folder', subfolder: 'Proof-Web' },
+    { id: 'same-folder', name: 'Use same folder', subfolder: 'proof-web' },
+    { id: 'collision', name: 'Proof:Web' },
+    { id: 'reserved', name: 'CON' },
+  ] });
+  assert.deepEqual(jobs.map(j => path.relative(folder, j.rows[0].dest)), [
+    path.join('Proof-Web (4)', 'IMG.jpg'),
+    path.join('Proof-Web', 'IMG.jpg'),
+    path.join('proof-web (3)', 'IMG.jpg'),
+    path.join('Proof-Web (5)', 'IMG.jpg'),
+    path.join('Export - CON (2)', 'IMG.jpg'),
+  ]);
+});
+
+test('batch export protects a source image even when a preset overwrites existing files', async t => {
+  const { root } = await fixture(t);
+  const folder = path.join(root, 'out'), source = path.join(folder, 'Proof', 'IMG.jpg');
+  await fs.mkdir(path.dirname(source), { recursive: true });
+  await fs.writeFile(source, 'keep');
+  const [proof, archive] = await planExport([{ id: 'a', name: 'IMG.jpg', path: source }], { folder, presets: [
+    { id: 'proof', name: 'Proof', conflict: 'overwrite' },
+    { id: 'archive', name: 'Archive', options: { format: 'tiff' } },
+  ] });
+  assert.match(proof.rows[0].error, /replace a source/);
+  assert.equal(archive.rows[0].error, undefined);
+  assert.equal(await fs.readFile(source, 'utf8'), 'keep');
+});
+
 test('export presets migrate last settings and retain every output and naming option', async t => {
   const { root, items } = await fixture(t);
   const value = normalizeSettings({ exportOptions: {format:'webp',quality:73,webpLossless:false}, exportSubfolder:'Web', exportConflict:'skip', naming:{template:'{seq:3}',start:8} });
@@ -133,9 +195,18 @@ test('saved export presets migrate once across settings restart and edits preser
   const migrated = store.snapshot().exportPresets.find(p=>p.id==='migrated-last-export');
   assert.equal(migrated.options.colorSpace,'proPhoto');assert.equal(migrated.options.metadata,'copyright');assert.equal(migrated.conflict,'overwrite');
   const ordered = [...store.snapshot().exportPresets].reverse(); await store.update({exportPresets:ordered});
+  assert.deepEqual(store.snapshot().exportPresetIds, []);
+  await store.update({ exportPresetIds: ['web-jpeg', migrated.id, 'deleted'] });
   const reopened = new SettingsStore(root); await reopened.init();
   assert.deepEqual(reopened.snapshot().exportPresets.map(p=>p.id),ordered.map(p=>p.id));
   assert.equal(reopened.snapshot().exportPresets.filter(p=>p.id==='migrated-last-export').length,1);
+  assert.deepEqual(reopened.snapshot().exportPresetIds, [migrated.id, 'web-jpeg']);
+  const withoutMigrated = ordered.filter(p => p.id !== migrated.id);
+  assert.deepEqual((await reopened.update({ exportPresets: withoutMigrated })).exportPresetIds, []);
+  for (const invalid of ['web-jpeg', [3], ['../escape'], ['web-jpeg', 'web-jpeg'], Array(101).fill('web-jpeg')]) {
+    await assert.rejects(reopened.update({ exportPresetIds: invalid }), /Invalid export preset selection/);
+  }
+  assert.deepEqual(reopened.snapshot().exportPresetIds, []);
   assert.throws(()=>normalizeSettings({exportPresets:[{...migrated,id:'user',name:'Full-size JPEG'}]}),/reserved/);
 });
 

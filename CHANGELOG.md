@@ -4,6 +4,10 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 ## [Unreleased]
 
+### Export finished images
+
+- Turn on **Export multiple presets** to create several versions of the same photos in one run. Each preset writes to its own subfolder, and the summary shows what each preset exported, skipped or failed to write.
+
 ## [0.9.8] - 2026-11-27
 
 ### Copy selected originals

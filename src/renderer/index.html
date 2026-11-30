@@ -419,15 +419,22 @@
   </dialog>
   <dialog id="image-export-dialog" aria-labelledby="image-export-title">
     <div class="dialog-header"><h2 id="image-export-title">Export finished images</h2><button id="image-export-close" aria-label="Close export">×</button></div>
-    <div class="field-row"><label for="image-export-preset">Preset</label><select id="image-export-preset"></select></div>
-    <div class="inline-options"><input id="image-export-preset-name" aria-label="Export preset name" placeholder="Preset name" maxlength="80"><button id="image-export-preset-save" class="button quiet">Save as preset</button><button id="image-export-preset-rename" class="button quiet">Rename</button><button id="image-export-preset-duplicate" class="button quiet">Duplicate</button><button id="image-export-preset-delete" class="button quiet">Delete</button><button id="image-export-preset-up" class="button quiet" aria-label="Move preset up">↑</button><button id="image-export-preset-down" class="button quiet" aria-label="Move preset down">↓</button><button id="image-export-preset-reset" class="button quiet">Reset built-in</button></div>
+    <div class="field-row" data-single-export><label for="image-export-preset">Preset</label><select id="image-export-preset"></select></div>
+    <div class="inline-options" data-single-export><input id="image-export-preset-name" aria-label="Export preset name" placeholder="Preset name" maxlength="80"><button id="image-export-preset-save" class="button quiet">Save as preset</button><button id="image-export-preset-rename" class="button quiet">Rename</button><button id="image-export-preset-duplicate" class="button quiet">Duplicate</button><button id="image-export-preset-delete" class="button quiet">Delete</button><button id="image-export-preset-up" class="button quiet" aria-label="Move preset up">↑</button><button id="image-export-preset-down" class="button quiet" aria-label="Move preset down">↓</button><button id="image-export-preset-reset" class="button quiet">Reset built-in</button></div>
     <div class="image-export-scroll">
       <section><h3>Source</h3>
         <div class="field-row"><label for="image-export-scope">Export</label><select id="image-export-scope"><option value="picks">All picks</option><option value="selection">Current selection</option></select></div>
         <select id="image-export-source" aria-label="Export source"><option value="edited">Use external edit when available</option><option value="raw">Always develop from RAW</option></select>
         <p id="image-export-counts" class="subtle small"></p><p id="image-export-source-note" class="subtle small"></p>
       </section>
-      <section><h3>File settings</h3>
+      <section>
+        <label class="image-export-check"><input id="image-export-multiple" type="checkbox" aria-controls="image-export-multiple-options"> Export multiple presets</label>
+        <div id="image-export-multiple-options" hidden>
+          <p class="subtle small">Choose two or more presets to export each to its own subfolder.</p>
+          <fieldset id="image-export-preset-checks" aria-label="Export presets"></fieldset>
+        </div>
+      </section>
+      <section data-single-export><h3>File settings</h3>
         <div class="image-export-grid"><label>Format<select id="image-export-format"></select></label><label>Bit depth<select id="image-export-depth"></select></label>
         <label id="image-export-quality-row">Quality<input id="image-export-quality" type="number" min="1" max="100" value="90"></label><label>Color space<select id="image-export-space"></select></label>
         <label>Resolution (ppi)<input id="image-export-ppi" type="number" min="1" max="65535" value="240"></label>
@@ -438,10 +445,10 @@
         <div id="image-export-limit-row" class="inline-options"><label><input id="image-export-limit" type="checkbox"> Limit file size</label><label><input id="image-export-limit-kb" type="number" min="1" max="4294967295" value="2000" aria-label="Maximum file size in KB"> KB</label></div>
         <p id="image-export-format-note" class="subtle small"></p>
       </section>
-      <section><h3>Image sizing</h3><select id="image-export-resize" aria-label="Resize mode"></select>
+      <section data-single-export><h3>Image sizing</h3><select id="image-export-resize" aria-label="Resize mode"></select>
         <div id="image-export-size-row" class="inline-options"><label>Size <input id="image-export-size" type="number" min="0.01" max="65535" step="any" value="2048"> <span id="image-export-size-unit">px</span></label><label id="image-export-height-field">× <input id="image-export-height" type="number" min="1" max="65535" value="2048" aria-label="Height in pixels"> px</label><label><input id="image-export-enlarge" type="checkbox" checked> Don’t enlarge</label></div>
       </section>
-      <section><h3>Watermark</h3><label><input id="image-export-wm-enabled" type="checkbox"> Add watermark</label>
+      <section data-single-export><h3>Watermark</h3><label><input id="image-export-wm-enabled" type="checkbox"> Add watermark</label>
         <div id="image-export-wm-controls" hidden>
           <div class="image-export-grid"><label>Type<select id="image-export-wm-type"><option value="text">Text</option><option value="image">PNG image</option></select></label>
           <label>Anchor<select id="image-export-wm-anchor"></select></label></div>
@@ -452,13 +459,13 @@
           <span id="image-export-wm-status" role="status" class="subtle small"></span>
         </div>
       </section>
-      <section><h3>Output sharpening</h3><div class="image-export-grid"><label>Sharpen for<select id="image-export-sharpen"><option value="none">None</option><option value="screen">Screen</option><option value="matte">Matte paper</option><option value="glossy">Glossy paper</option></select></label><label>Amount<select id="image-export-amount"><option value="low">Low</option><option value="standard" selected>Standard</option><option value="high">High</option></select></label></div></section>
-      <section><h3>Metadata</h3><select id="image-export-metadata" aria-label="Metadata policy"><option value="all">All</option><option value="allExceptCamera">All except camera &amp; camera-raw info</option><option value="copyright">Copyright &amp; creator only</option><option value="none">None</option></select><label class="image-export-check"><input id="image-export-location" type="checkbox"> Remove location</label><p id="image-export-metadata-note" class="subtle small"></p></section>
-      <section><h3>File naming</h3><div class="field-row"><label for="image-export-naming-preset">Naming preset</label><select id="image-export-naming-preset"></select></div><div id="image-export-naming-fields"></div><div id="image-export-name-preview" class="name-preview"></div></section>
-      <section><h3>Destination</h3><button id="image-export-destination" class="destination-button"><span id="image-export-destination-path">Choose folder…</span><span>↗</span></button><div class="field-row"><label for="image-export-folder">Folder path</label><input id="image-export-folder" placeholder="Paste a destination path" spellcheck="false"></div><div class="field-row"><label for="image-export-subfolder">Subfolder</label><input id="image-export-subfolder" maxlength="120" placeholder="Optional"></div><div class="field-row"><label for="image-export-conflict">Existing files</label><select id="image-export-conflict"><option value="unique">Use unique names</option><option value="skip">Skip existing</option><option value="overwrite">Overwrite</option></select></div></section>
+      <section data-single-export><h3>Output sharpening</h3><div class="image-export-grid"><label>Sharpen for<select id="image-export-sharpen"><option value="none">None</option><option value="screen">Screen</option><option value="matte">Matte paper</option><option value="glossy">Glossy paper</option></select></label><label>Amount<select id="image-export-amount"><option value="low">Low</option><option value="standard" selected>Standard</option><option value="high">High</option></select></label></div></section>
+      <section data-single-export><h3>Metadata</h3><select id="image-export-metadata" aria-label="Metadata policy"><option value="all">All</option><option value="allExceptCamera">All except camera &amp; camera-raw info</option><option value="copyright">Copyright &amp; creator only</option><option value="none">None</option></select><label class="image-export-check"><input id="image-export-location" type="checkbox"> Remove location</label><p id="image-export-metadata-note" class="subtle small"></p></section>
+      <section data-single-export><h3>File naming</h3><div class="field-row"><label for="image-export-naming-preset">Naming preset</label><select id="image-export-naming-preset"></select></div><div id="image-export-naming-fields"></div><div id="image-export-name-preview" class="name-preview"></div></section>
+      <section><h3>Destination</h3><button id="image-export-destination" class="destination-button"><span id="image-export-destination-path">Choose folder…</span><span>↗</span></button><div class="field-row"><label for="image-export-folder">Folder path</label><input id="image-export-folder" placeholder="Paste a destination path" spellcheck="false"></div><div class="field-row" data-single-export><label for="image-export-subfolder">Subfolder</label><input id="image-export-subfolder" maxlength="120" placeholder="Optional"></div><div class="field-row" data-single-export><label for="image-export-conflict">Existing files</label><select id="image-export-conflict"><option value="unique">Use unique names</option><option value="skip">Skip existing</option><option value="overwrite">Overwrite</option></select></div></section>
     </div>
     <div class="copy-actions dialog-actions"><button id="image-export-reveal" class="button quiet" hidden>Show in folder</button><button id="image-export-destination-summary" class="destination-summary" type="button" title="Change destination"><span class="destination-summary-label">To</span><span id="image-export-destination-summary-path"></span><span class="destination-summary-change">Change…</span></button><button id="image-export-cancel" class="button" hidden>Cancel</button><button id="image-export-start" class="button primary">Export</button></div>
-    <progress id="image-export-progress" max="1" value="0" hidden></progress><p id="image-export-status" class="subtle small" role="status" aria-live="polite"></p><pre id="image-export-results" hidden></pre>
+    <progress id="image-export-progress" aria-label="Export progress" max="1" value="0" hidden></progress><p id="image-export-status" class="subtle small" role="status" aria-live="polite"></p><pre id="image-export-results" hidden></pre>
   </dialog>
   <!-- End finished-image Export dialog. -->
   <dialog id="burst-dialog" aria-labelledby="burst-title"><div class="dialog-header"><h2 id="burst-title">Keep sharpest in burst</h2></div><p id="burst-summary"></p><pre id="burst-changes"></pre><p class="subtle small">Flags only. Files stay on disk. Undo restores the whole burst.</p><div class="copy-actions dialog-actions"><button id="burst-cancel" class="button">Cancel</button><button id="burst-confirm" class="button primary">Apply flags</button></div></dialog>

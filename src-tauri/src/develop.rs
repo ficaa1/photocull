@@ -801,6 +801,20 @@ pub struct ExportItem {
     edited: bool,
 }
 
+#[derive(Deserialize)]
+pub struct ExportSource {
+    id: String,
+    settings: Value,
+    edited: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ExportPresetJob {
+    destinations: Vec<Option<String>>,
+    options: Value,
+    overwrite: bool,
+}
+
 fn resize_rgba(img: &Rgba8, w: usize, h: usize) -> Rgba8 {
     if img.width == w && img.height == h {
         return img.clone();
@@ -1022,7 +1036,193 @@ pub async fn export_photos(
     overwrite: bool,
     metadata_overrides: Option<Value>,
 ) -> Result<Value, String> {
-    let mut options = options;
+    check_export_destinations(items.iter().map(|item| item.dest.as_str()))?;
+    let _busy = engine.reserve_file_job()?;
+    engine.cancel.store(false, Ordering::SeqCst);
+    let (results, exported) = run_export(
+        &app,
+        engine.inner(),
+        &backend,
+        &session,
+        ExportJob {
+            items,
+            options,
+            overwrite,
+        },
+        metadata_overrides,
+        None,
+    )
+    .await?;
+    Ok(export_response(&backend, &session, json!({ "results": results }), exported).await)
+}
+
+#[tauri::command]
+pub async fn export_photo_batch(
+    app: AppHandle,
+    engine: State<'_, Arc<Engine>>,
+    backend: State<'_, Backend>,
+    session: String,
+    sources: Vec<ExportSource>,
+    presets: Vec<ExportPresetJob>,
+    metadata_overrides: Option<Value>,
+) -> Result<Value, String> {
+    if !(2..=100).contains(&presets.len())
+        || presets
+            .iter()
+            .any(|p| p.destinations.len() != sources.len())
+    {
+        return Err("Invalid export preset batch.".into());
+    }
+    check_export_destinations(
+        presets
+            .iter()
+            .flat_map(|p| p.destinations.iter().filter_map(Option::as_deref)),
+    )?;
+    let _busy = engine.reserve_file_job()?;
+    engine.cancel.store(false, Ordering::SeqCst);
+    let preset_count = presets.len();
+    let mut completed = Vec::with_capacity(preset_count);
+    let mut handoffs: HashMap<String, Value> = HashMap::new();
+    for (index, preset) in presets.into_iter().enumerate() {
+        if engine.cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let items: Vec<_> = sources
+            .iter()
+            .zip(preset.destinations)
+            .filter_map(|(source, dest)| {
+                dest.map(|dest| ExportItem {
+                    id: source.id.clone(),
+                    settings: source.settings.clone(),
+                    dest,
+                    edited: source.edited,
+                })
+            })
+            .collect();
+        export_progress(&app, Some(index), 0, items.len(), None);
+        let job = ExportJob {
+            items,
+            options: preset.options,
+            overwrite: preset.overwrite,
+        };
+        match run_export(
+            &app,
+            engine.inner(),
+            &backend,
+            &session,
+            job,
+            metadata_overrides.clone(),
+            Some(index),
+        )
+        .await
+        {
+            Ok((results, exported)) => {
+                let records: HashMap<_, _> = exported
+                    .into_iter()
+                    .filter_map(|e| {
+                        let id = e["id"].as_str()?.to_owned();
+                        Some((id, e))
+                    })
+                    .collect();
+                // Every preset must publish the same version of the hand-off before cleanup.
+                if index == 0 {
+                    handoffs = records;
+                } else {
+                    handoffs.retain(|id, record| records.get(id) == Some(&*record));
+                }
+                completed.push(json!({ "results": results }));
+            }
+            Err(error) => {
+                handoffs.clear();
+                completed.push(json!({ "error": error }));
+            }
+        }
+    }
+    if completed.len() != preset_count {
+        handoffs.clear();
+    }
+    let cancelled = engine.cancel.load(Ordering::SeqCst);
+    let result = json!({ "presets": completed, "cancelled": cancelled });
+    Ok(export_response(&backend, &session, result, handoffs.into_values().collect()).await)
+}
+
+fn check_export_destinations<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut destinations = std::collections::HashSet::new();
+    for file in paths {
+        let dest = Path::new(file);
+        if !dest.is_absolute() {
+            return Err("Export destinations must be absolute and unique.".into());
+        }
+        let parent = dest.parent().ok_or("Invalid export destination.")?;
+        let resolved = std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(dest.file_name().ok_or("Invalid export filename.")?);
+        if !destinations.insert(resolved.to_string_lossy().to_lowercase()) {
+            return Err("Export destinations must be absolute and unique.".into());
+        }
+    }
+    Ok(())
+}
+
+fn export_progress(
+    app: &AppHandle,
+    preset_index: Option<usize>,
+    done: usize,
+    total: usize,
+    name: Option<&str>,
+) {
+    let mut progress = json!({ "done": done, "total": total, "name": name });
+    if let Some(index) = preset_index {
+        progress["presetIndex"] = json!(index);
+    }
+    emit_progress(app, "export-progress", progress);
+}
+
+async fn export_response(
+    backend: &Backend,
+    session: &str,
+    mut result: Value,
+    exported: Vec<Value>,
+) -> Value {
+    match backend
+        .call("handoff-exported", json!([session, exported]))
+        .await
+    {
+        Ok(cleanup) => {
+            result["cleanup"] = cleanup;
+            result["cleanupWarning"] = Value::Null;
+        }
+        Err(error) => {
+            result["cleanup"] = Value::Null;
+            result["cleanupWarning"] = json!(error);
+        }
+    }
+    result
+}
+
+struct ExportJob {
+    items: Vec<ExportItem>,
+    options: Value,
+    overwrite: bool,
+}
+
+async fn run_export(
+    app: &AppHandle,
+    engine: &Arc<Engine>,
+    backend: &Backend,
+    session: &str,
+    job: ExportJob,
+    metadata_overrides: Option<Value>,
+    preset_index: Option<usize>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let ExportJob {
+        items,
+        mut options,
+        overwrite,
+    } = job;
+    if items.is_empty() && preset_index.is_some() {
+        return Ok((vec![], vec![]));
+    }
     // Lightcraft's command params use lowercase, but TiffCompression's serde variants are capitalized.
     if let Some(value) = options.get_mut("tiffCompression") {
         if let Some(name) = value.as_str() {
@@ -1070,7 +1270,6 @@ pub async fn export_photos(
     {
         return Err("Invalid export size.".into());
     }
-    let _busy = engine.reserve_file_job()?;
     let logo_file = watermark.image_source().map(Path::to_owned);
     extra.watermark = watermark.prepare(&engine.data_dir, &o)?;
     let mut protected = Vec::new();
@@ -1080,8 +1279,11 @@ pub async fn export_photos(
     let mut jobs = Vec::new();
     let mut edited_exports = Vec::new();
     for item in items {
-        let ctx = Engine::context(&backend, &session, &item.id).await?;
-        if item.edited || ctx.edited_by.is_none() {
+        if preset_index.is_some() && engine.cancel.load(Ordering::SeqCst) {
+            return Ok((vec![], vec![]));
+        }
+        let ctx = Engine::context(backend, session, &item.id).await?;
+        if ctx.tiff.is_some() && (item.edited || ctx.edited_by.is_none()) {
             edited_exports
                 .push(json!({"id": item.id, "path": ctx.tiff, "stamp": ctx.handoff_stamp}));
         }
@@ -1092,25 +1294,11 @@ pub async fn export_photos(
         }
         jobs.push((item, ctx));
     }
-    let mut destinations = std::collections::HashSet::new();
-    for (item, _) in &jobs {
-        let dest = PathBuf::from(&item.dest);
-        if !dest.is_absolute() {
-            return Err("Export destinations must be absolute and unique.".into());
-        }
-        let parent = dest.parent().ok_or("Invalid export destination.")?;
-        let resolved = std::fs::canonicalize(parent)
-            .unwrap_or_else(|_| parent.to_path_buf())
-            .join(dest.file_name().ok_or("Invalid export filename.")?);
-        if !destinations.insert(resolved.to_string_lossy().to_lowercase()) {
-            return Err("Export destinations must be absolute and unique.".into());
-        }
-    }
-    let engine = engine.inner().clone();
+    let worker_engine = Arc::clone(engine);
     let total = jobs.len();
-    engine.cancel.store(false, Ordering::SeqCst);
     let progress_app = app.clone();
     let results = blocking(move || {
+        let engine = worker_engine;
         let done = Mutex::new(0usize);
         let results = ordered_export_map(jobs, export_workers(), |(item, ctx)| {
             if engine.cancel.load(Ordering::SeqCst) {
@@ -1194,31 +1382,25 @@ pub async fn export_photos(
                 Err(error) => json!({ "id": item.id, "status": "failed", "dest": item.dest, "error": error }),
             };
             let mut count = lock(&done); *count += 1;
-            emit_progress(&progress_app, "export-progress", json!({ "done": *count, "total": total, "name": ctx.name }));
+            export_progress(&progress_app, preset_index, *count, total, Some(&ctx.name));
             row
         });
         Ok(results)
     })
     .await?;
-    emit_progress(
-        &app,
-        "export-progress",
-        json!({ "done": total, "total": total }),
-    );
-    let exported: Vec<_> = edited_exports
+    if preset_index.is_none() || !engine.cancel.load(Ordering::SeqCst) {
+        export_progress(app, preset_index, total, total, None);
+    }
+    let written: std::collections::HashSet<_> = results
         .iter()
-        .filter(|e| {
-            results
-                .iter()
-                .any(|r| r["status"] == "exported" && r["id"] == e["id"])
-        })
+        .filter(|r| r["status"] == "exported")
+        .filter_map(|r| r["id"].as_str())
         .collect();
-    let cleanup = backend
-        .call("handoff-exported", json!([session, exported]))
-        .await;
-    Ok(
-        json!({ "results": results, "cleanup": cleanup.as_ref().ok(), "cleanupWarning": cleanup.err() }),
-    )
+    let exported = edited_exports
+        .into_iter()
+        .filter(|e| e["id"].as_str().is_some_and(|id| written.contains(id)))
+        .collect();
+    Ok((results, exported))
 }
 
 // A 33 MP float source alone is ~400 MB, with multiple render/codec buffers in flight.

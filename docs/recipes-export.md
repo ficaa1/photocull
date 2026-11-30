@@ -59,6 +59,20 @@ options, naming, subfolder and conflict policy migrate into My last export.
 Legacy WebP options retain lossless mode.
 Last used also remains available independently of presets.
 
+Turn on **Export multiple presets** and check the saved presets you want to
+run. With two or more selected, each runs in preset list order on the same
+photos and uses its saved output settings, naming and existing-file policy.
+Choose one destination. Inside it, each preset uses its saved subfolder or a
+folder based on its name. PhotoCull adds numbers when folder names collide.
+With a single preset checked, the regular export controls apply.
+
+PhotoCull remembers the batch selection the next time you open Export.
+Progress covers every preset, and **Cancel** stops the whole batch after the
+active encoders finish. The summary shows exported, skipped and failed counts
+for each preset. **Show in folder** opens the shared destination. When automatic
+hand-off cleanup is enabled, a hand-off qualifies after every selected preset
+has written that photo successfully.
+
 WebP offers lossy quality 1–100 and a lossless checkbox. The pinned Lightcraft
 codec only encodes lossless; `webp` 0.3.1 supplies lossy encoding through
 bundled libwebp (`libwebp-sys` 0.9.6). Its default image integration is disabled.
