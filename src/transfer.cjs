@@ -9,6 +9,10 @@ const { updateXmp, captureSettings } = require('./xmp.cjs');
 
 const canceled = () => Object.assign(new Error('Copy canceled. Completed images are kept.'), { code: 'CANCELED' });
 const inside = (parent, file) => { const relative = path.relative(parent, file); return relative === '' || !relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative); };
+const sameDir = (a, b) => path.relative(a, b) === '';
+async function existingRealpath(dir) {
+  try { return await fs.realpath(dir); } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null; throw error; }
+}
 async function sourceStat(file) {
   const stat = await fs.lstat(file);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Source must be a regular file.');
@@ -52,7 +56,9 @@ class TransferService {
     const signal = operation.controller.signal;
     const root = await fs.realpath(destination), sourceRoot = await fs.realpath(session.folder);
     if (!(await fs.stat(root)).isDirectory()) throw new Error('Choose a destination folder.');
-    if (inside(sourceRoot, root)) throw new Error('Choose a destination outside the source folder.');
+    const targetRoot = options.folders.mode === 'named' ? path.join(root, options.folders.name) : root;
+    const realTargetRoot = targetRoot === root ? root : await existingRealpath(targetRoot);
+    if (realTargetRoot && sameDir(sourceRoot, realTargetRoot)) throw new Error('Choose a different destination folder.');
     const progress = { id: operation.id, destination: options.folders.mode === 'named' ? path.join(root, options.folders.name) : root, state: 'planning', total: picks.length, completed: 0, copied: 0,
       copiedFiles: 0, skipped: [], failures: [], bytesCopied: 0, totalBytes: 0, file: '' };
     let lastEvent = 0;
@@ -69,6 +75,8 @@ class TransferService {
         const directory = options.folders.mode === 'preserve' ? path.dirname(originalRelative) : options.folders.mode === 'named' ? options.folders.name : '';
         const relative = path.join(directory, renamed.filename);
         if (!relative || !inside(sourceRoot, sourcePath)) throw new Error('Photo is outside the source folder.');
+        const realTargetDir = await existingRealpath(path.dirname(path.resolve(root, relative)));
+        if (realTargetDir && sameDir(path.dirname(sourcePath), realTargetDir)) throw new Error('Choose a destination folder other than the photo’s source folder.');
         if (stat.size !== item.size || stat.mtimeMs !== item.mtimeMs) throw new Error('Source changed. Reopen the folder before copying.');
         const files = [{ source: sourcePath, relative, stat }];
         if (options.includeJpeg && item.companion) {

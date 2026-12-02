@@ -57,6 +57,24 @@ test('desktop bridge invokes the updater and delivers native menu and progress e
   assert.deepEqual(received, ['check', payload]);
 });
 
+test('desktop bridge wraps Tauri string and structured rejections in Error instances', async () => {
+  const { isNativeError } = require('node:util').types;
+  const rejections = [
+    'Choose a different destination folder.',
+    { message: 'Rename failed.', detail: { sessionClosed: true } },
+    JSON.stringify({ error: { code: 'DEST_CHANGED', message: 'Destination moved.', retryable: false } }),
+  ];
+  const window = { __PHOTOCULL__: { platform: 'darwin' }, __TAURI__: {
+    core: { invoke: async () => { throw rejections.shift(); } },
+    event: { listen() {} },
+  } };
+  vm.runInNewContext(bridge, { window });
+  const api = window.photocull;
+  await assert.rejects(api.copyPicks('s', '/dest'), error => isNativeError(error) && error.message === 'Choose a different destination folder.');
+  await assert.rejects(api.batchRenameApply('s', ['1'], {}), error => isNativeError(error) && error.message === 'Rename failed.' && error.detail?.sessionClosed === true);
+  await assert.rejects(api.tetherState('s'), error => isNativeError(error) && error.code === 'DEST_CHANGED' && error.message === 'Destination moved.');
+});
+
 test('browser bridge reports updates as unsupported', async () => {
   const window = {};
   vm.runInNewContext(bridge, { window, location: { search: '', origin: 'http://localhost' }, URLSearchParams,

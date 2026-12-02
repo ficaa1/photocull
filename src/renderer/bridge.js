@@ -17,23 +17,34 @@
   const EVENTS = ['contact-sheet-progress', 'slideshow-shortcut', 'backup-progress','edit-shortcut', 'open-folder-shortcut', 'settings-shortcut', 'fullscreen-toggle', 'fullscreen-changed', 'devices-changed', 'copy-progress', 'sidecar-warning', 'preview-state', 'develop-progress', 'export-progress', 'lens-database-progress', 'prepare-progress',
     'update-progress', 'check-updates-shortcut', 'tether-connection', 'tether-properties', 'tether-config-changed', 'tether-backup-changed', 'tether-hot-folder-status', 'tether-transfer', 'tether-library-delta', 'tether-live-state', 'tether-issue', 'tether-composition', 'tether-backfill'];
 
+  const invokeError = error => {
+    if (error instanceof Error) return error;
+    if (typeof error === 'string') return new Error(error);
+    if (error && typeof error === 'object') {
+      const message = typeof error.message === 'string' ? error.message : typeof error.error === 'string' ? error.error : JSON.stringify(error);
+      return Object.assign(new Error(message), error.detail !== undefined ? { detail: error.detail } : {}, typeof error.code === 'string' ? { code: error.code } : {});
+    }
+    return new Error(String(error));
+  };
+
   let backend, imageBase, platform, host, shell;
   if (tauri) {
     const info = window.__PHOTOCULL__;
     platform = info.platform;
     imageBase = { prefix: `http://127.0.0.1:${info.port}/image`, query: `t=${info.token}` };
-    backend = (method, ...params) => tauri.core.invoke('backend', { method, params });
+    const invoke = async (command, args) => { try { return await tauri.core.invoke(command, args); } catch (error) { throw invokeError(error); } };
+    backend = (method, ...params) => invoke('backend', { method, params });
     for (const name of EVENTS) void tauri.event.listen(name, event => dispatch(name, event.payload));
     // Develop and export run in the Rust shell (src-tauri/src/develop.rs), so they need the desktop app.
-    shell = (command, args) => tauri.core.invoke(command, args);
+    shell = (command, args) => invoke(command, args);
     host = {
-      pickEditor: () => tauri.core.invoke('pick_editor'),
-      pickFolder: title => tauri.core.invoke('pick_folder', { title }),
-      pickSaveFile: (defaultName, filterName, extension) => tauri.core.invoke('pick_save_file', { defaultName, filterName, extension }),
-      openFolder: folder => tauri.core.invoke('open_folder', { path: folder }),
-      fullscreen: value => tauri.core.invoke('set_fullscreen', { value }),
-      deletePhotos: (session, ids, mode) => tauri.core.invoke('delete_photos', { session, ids, mode }),
-      saveManifest: session => tauri.core.invoke('save_manifest', { session }),
+      pickEditor: () => invoke('pick_editor'),
+      pickFolder: title => invoke('pick_folder', { title }),
+      pickSaveFile: (defaultName, filterName, extension) => invoke('pick_save_file', { defaultName, filterName, extension }),
+      openFolder: folder => invoke('open_folder', { path: folder }),
+      fullscreen: value => invoke('set_fullscreen', { value }),
+      deletePhotos: (session, ids, mode) => invoke('delete_photos', { session, ids, mode }),
+      saveManifest: session => invoke('save_manifest', { session }),
     };
   } else {
     shell = async () => { throw new Error('Developing and exporting need the desktop app.'); };

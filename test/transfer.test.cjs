@@ -94,11 +94,29 @@ test('subfolders retain duplicate filenames; existing destination files are neve
   assert.equal(await fs.readFile(path.join(destination, '100SONY', 'a.ARW'), 'utf8'), 'keep existing');
   assert.equal(await fs.readFile(path.join(destination, '101SONY', 'a.ARW'), 'utf8'), '101SONY');
 });
-test('copy rejects source destinations, changed originals, and conflicting XMP names', async t => {
-  const { photos, destination, library } = await setup(t);
+test('copy allows subfolders inside an open card or folder while refusing same-folder destinations, changed originals, and conflicting XMP names', async t => {
+  const { root, photos, destination, library } = await setup(t);
   for (const file of ['a.ARW', 'a.DNG']) await fs.writeFile(path.join(photos, file), file);
   const session = await pickAll(library, photos), copies = new TransferService();
-  await assert.rejects(copies.copy(session, photos), /outside the source/);
+  await assert.rejects(copies.copy(session, photos), /different destination/);
+  await assert.rejects(copies.copy(session, photos, { folders: { mode: 'preserve', name: '' } }), /different destination/);
+  await assert.rejects(copies.copy(session, root, { folders: { mode: 'named', name: 'photos' } }), /different destination/);
+  const subfolder = path.join(photos, 'picks'); await fs.mkdir(subfolder);
+  const card = { ...session, removable: true };
+  const nested = await copies.copy(card, subfolder, { ids: [session.items.find(i => i.name === 'a.ARW').id], metadataSettings: normalizeSettings({}) });
+  assert.equal(nested.copied, 1); assert.equal(nested.failures.length, 0);
+  assert.deepEqual((await fs.readdir(subfolder)).sort(), ['a.ARW', 'a.xmp']);
+  assert.equal(await fs.readFile(path.join(subfolder, 'a.ARW'), 'utf8'), 'a.ARW');
+  assert.deepEqual((await fs.readdir(photos)).sort(), ['a.ARW', 'a.DNG', 'picks']);
+  const named = await copies.copy(card, photos, { ids: [session.items.find(i => i.name === 'a.DNG').id], folders: { mode: 'named', name: 'selects' }, metadataSettings: normalizeSettings({}) });
+  assert.equal(named.copied, 1); assert.equal(named.failures.length, 0);
+  assert.deepEqual((await fs.readdir(path.join(photos, 'selects'))).sort(), ['a.DNG', 'a.xmp']);
+  await fs.mkdir(path.join(photos, '100SONY')); await fs.writeFile(path.join(photos, '100SONY', 'b.ARW'), 'b');
+  const recursive = await pickAll(library, photos, true);
+  const b = recursive.items.find(i => i.name === 'b.ARW');
+  const samePhotoDir = await copies.copy(recursive, path.join(photos, '100SONY'), { ids: [b.id], naming: { template: 'pick-{filename}', text: '', start: 1 } });
+  assert.equal(samePhotoDir.copied, 0); assert.equal(samePhotoDir.failures.length, 1); assert.match(samePhotoDir.failures[0].reason, /source folder/);
+  assert.deepEqual(await fs.readdir(path.join(photos, '100SONY')), ['b.ARW']);
   const conflict = await copies.copy(session, destination, { includeXmp: true });
   assert.equal(conflict.skipped.length, 2); assert.equal(conflict.copiedFiles, 0);
   await fs.appendFile(path.join(photos, 'a.ARW'), 'changed');
