@@ -4,6 +4,8 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-12-02
+
 ### Tether
 
 - **Recover from card…** in Tether previews and imports missed Sony ARW and JPEG captures from a mounted card while the shoot stays open. Tether also tries listing all USB storages when the camera reports no logical card volume. Files from another camera are skipped and counted.
@@ -23,6 +25,11 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 - Hold a **Speed Edit** shortcut and drag or scroll over a RAW photo in Develop, Review or the Tether loupe. See the value as you adjust it and undo the whole gesture in one step.
 - Open **Crop** to reframe a RAW with presets or a custom aspect ratio. Straighten with the slider or draw a horizon line, then rotate or flip the photo as needed. RAW exports use the saved framing.
 - Open **Perspective** to straighten converging lines with automatic Upright, guides drawn on the photo, or manual sliders. Trim empty corners with **Constrain crop**. RAW exports use the saved correction.
+
+### Fixed
+
+- **Copy picks** can now copy into a subfolder inside an open folder or SD card (including named subfolders), while still refusing to overwrite existing files or copy directly into a photo’s source folder.
+- Desktop error messages from the Tauri shell now surface properly in dialogs and toasts instead of failing silently.
 
 ## [0.9.8] - 2026-11-27
 
@@ -136,7 +143,8 @@ Select photos in the grid and open **Copy picks** to see their thumbnails and fi
 
 0.7.0 is reconstructed from the versioned Tauri migration commits; it has no release tag. 0.6.0 and 0.8.0 correspond to the repository tags and 0.8.0 release notes.
 
-[Unreleased]: https://github.com/ficaa1/photocull/compare/v0.9.8...HEAD
+[Unreleased]: https://github.com/ficaa1/photocull/compare/v0.9.9...HEAD
+[0.9.9]: https://github.com/ficaa1/photocull/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/ficaa1/photocull/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/ficaa1/photocull/compare/v0.9.6...v0.9.7
 [0.9.2]: https://github.com/ficaa1/photocull/compare/v0.9.1...v0.9.2
