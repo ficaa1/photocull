@@ -70,26 +70,30 @@
     return mask;
   }
 
+  function focusNoise(lap) {
+    const histogram = new Uint32Array(4 * 255 + 1);
+    let peak = 0;
+    for (let i = 0; i < lap.length; i++) {
+      const bin = Math.round(lap[i] * 255);
+      histogram[bin]++;
+      peak = Math.max(peak, bin);
+    }
+    let median = 0, cumulative = histogram[0];
+    while (cumulative * 2 < lap.length) cumulative += histogram[++median];
+    return Math.min(1.5 * median, peak / 2) / 255;
+  }
+
   // Smoothed luma → |Laplacian| → 5×5 local mean: in-focus texture stands out, noise and soft edges do not.
   function computeFocusMask(rgba, w, h, { color = '#00ff00', opacity = 0.55, threshold = 0.03 } = {}) {
     const L = lumaPlane(rgba, w, h), at = (x, max) => x < 0 ? 0 : x > max ? max : x;
     const horizontal = new Float32Array(w * h), blurred = new Float32Array(w * h), lap = new Float32Array(w * h);
-    const histogram = new Uint32Array(4 * 255 + 1);
-    let peak = 0;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) horizontal[y * w + x] = (L[y * w + at(x - 1, w - 1)] + 2 * L[y * w + x] + L[y * w + at(x + 1, w - 1)]) / 4;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) blurred[y * w + x] = (horizontal[at(y - 1, h - 1) * w + x] + 2 * horizontal[y * w + x] + horizontal[at(y + 1, h - 1) * w + x]) / 4;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const i = y * w + x;
       lap[i] = Math.abs(4 * blurred[i] - blurred[at(y - 1, h - 1) * w + x] - blurred[at(y + 1, h - 1) * w + x] - blurred[y * w + at(x - 1, w - 1)] - blurred[y * w + at(x + 1, w - 1)]);
-      const bin = Math.round(lap[i] * 255);
-      histogram[bin]++;
-      peak = Math.max(peak, bin);
     }
-    // Include the preview's noise floor while keeping the sensitivity slider effective.
-    let median = 0, cumulative = histogram[0];
-    while (cumulative * 2 < lap.length) cumulative += histogram[++median];
-    const noise = Math.min(1.5 * median, peak / 2) / 255;
-    threshold = Math.hypot(threshold, noise);
+    threshold = Math.hypot(threshold, focusNoise(lap));
     const rows = new Float32Array(w * h), mask = new Uint8Array(w * h), limit = clamp(threshold, 0.005, 0.20);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0; for (let d = -2; d <= 2; d++) s += lap[y * w + at(x + d, w - 1)]; rows[y * w + x] = s; }
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0; for (let d = -2; d <= 2; d++) s += rows[at(y + d, h - 1) * w + x]; if (s / 25 >= limit) mask[y * w + x] = 1; }
