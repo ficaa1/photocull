@@ -2,7 +2,7 @@ const api = window.photocull;
 const $ = id => document.getElementById(id);
 const state = { deleting: false, session: null, selected: null, marked: new Set(), anchor: null, filter: 'all', query: '', metadataFilters: {}, mode: 'review', studio: false, fullscreen: false,
   generation: 0, previewRevision: 0, showOriginal: false, proposals: [], proposalsLoading: false, proposalsBusy: false, proposalWarning: '', pendingSaves: 0, saveError: false, busy: false, settings: { autoAdvance: true, recursive: false, autoOpenCards: true, colors: [], naming: { template: '{filename}', text: '', start: 1 } }, settingsReady: false, colorFilter: '', devices: [], deviceError: '', autoOpened: new Set(), copy: { running: false, destination: null, copiedTo: null } };
-let toastTimer, metadataTimer, framePending = false, handoffUsageKey = '', handoffUsageGeneration = 0;
+let toastTimer, metadataTimer, framePending = false, gridPosition, handoffUsageKey = '', handoffUsageGeneration = 0;
 const gridNodes = new Map(), filmNodes = new Map();
 const culling = { metadata:new Map(), jobs:new Map(), scores:new Map(), bursts:[], byId:new Map(), expanded:new Set(), epoch:0, paused:false, running:false };
 let metadataIndex;
@@ -466,6 +466,7 @@ function render(reset = false) {
   $('reset-filter').hidden = !!emptyFolder && state.filter !== 'trash';
   $('review').hidden = !test && (!loaded || !items.length || !photoStage());
   $('grid').hidden = !loaded || !items.length && !hasProposals || state.mode !== 'grid';
+  if (reset || $('grid').hidden) gridPosition = null;
   $('grid-size-control').hidden = !loaded || state.mode !== 'grid';
   $('review-mode').setAttribute('aria-pressed', String(state.mode === 'review')); $('grid-mode').setAttribute('aria-pressed', String(state.mode === 'grid'));
   $('review-mode').classList.toggle('active', state.mode === 'review');
@@ -682,7 +683,14 @@ function thumbnail(item, container) {
   return image;
 }
 
+function centerFilmstrip() {
+  const strip = $('filmstrip'), card = strip.querySelector('.current');
+  if (card && photoStage()) strip.scrollLeft = card.offsetLeft - (strip.clientWidth - card.offsetWidth) / 2;
+}
+new ResizeObserver(centerFilmstrip).observe($('filmstrip'));
+
 function renderFilmstrip(items, index) {
+  const strip = $('filmstrip'), previous = strip.querySelector('.current');
   items=stackItems(items);index=items.findIndex(i=>i.id===state.selected);
   const start = Math.max(0, index - 3), nearby = items.slice(start, Math.min(items.length, index + 5));
   if (photoStage()) void api.visible(state.session.id, nearby.map(i => i.id)).catch(() => {});
@@ -701,8 +709,9 @@ function renderFilmstrip(items, index) {
   });
   // Only when the cards differ: re-inserting a card drops its hover state, so a card under the
   // pointer or a finger blinked on every analysis tick.
-  const strip = $('filmstrip');
-  if (nodes.length !== strip.children.length || nodes.some((node, i) => strip.children[i] !== node)) strip.replaceChildren(...nodes);
+  const changed = nodes.length !== strip.children.length || nodes.some((node, i) => strip.children[i] !== node);
+  if (changed) strip.replaceChildren(...nodes);
+  if (changed || previous !== filmNodes.get(state.selected)) centerFilmstrip();
   const retained = new Set(nearby.map(item => item.id)); for (const id of filmNodes.keys()) if (!retained.has(id)) filmNodes.delete(id);
 
 }
@@ -754,6 +763,16 @@ function renderGrid() {
   const viewport = $('grid'), container = $('grid-content'), items = stackItems(filtered());
   const { columns, width, rowHeight } = gridLayout();
   container.style.height = `${Math.ceil(items.length / columns) * rowHeight}px`;
+  // Reveal the row before choosing virtual cards. A scroll or background refresh leaves it alone.
+  if (!gridPosition || gridPosition.id !== state.selected || gridPosition.columns !== columns || gridPosition.rowHeight !== rowHeight) {
+    gridPosition = { id: state.selected, columns, rowHeight };
+    const index = items.findIndex(item => item.id === state.selected);
+    if (index >= 0 && !marquee?.active) {
+      const top = Math.floor(index / columns) * rowHeight;
+      if (top < viewport.scrollTop) viewport.scrollTop = top;
+      else if (top + rowHeight > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = Math.min(top, top + rowHeight - viewport.clientHeight);
+    }
+  }
   const first = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - 1) * columns;
   const last = Math.min(items.length, (Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) + 1) * columns);
   const retained = new Set();
@@ -774,6 +793,7 @@ function renderGrid() {
       node.title = item.name; node.setAttribute('aria-label', item.name); node.setAttribute('aria-description', thumbStatus(item) || 'Unreviewed'); container.append(node); gridNodes.set(item.id, node);
     }
     node.classList.toggle('selected', state.marked.has(item.id)); node.classList.toggle('current', item.id === state.selected);
+    node.setAttribute('aria-current', String(item.id === state.selected));
     node.style.left = `${(i % columns) * width}px`; node.style.top = `${Math.floor(i / columns) * rowHeight}px`;
     node.style.width = `${width - 10}px`; node.style.height = `${rowHeight - 12}px`;
   }
@@ -872,14 +892,7 @@ function select(id, event = {}) {
   // Zoom level and position carry over to the next photo, as in Lightroom.
   // Plain navigation stays on the cheap path; only selection-size changes need the full render.
   if (wasMulti || state.marked.size > 1 || deletePrompt) render(); else renderSelection();
-  if (state.mode === 'grid') {
-    const items = stackItems(filtered()), index = items.findIndex(i => i.id === id);
-    const { columns, rowHeight } = gridLayout();
-    const y = Math.floor(index / columns) * rowHeight;
-    if (y < $('grid').scrollTop) $('grid').scrollTop = y;
-    else if (y + rowHeight > $('grid').scrollTop + $('grid').clientHeight) $('grid').scrollTop = y + rowHeight - $('grid').clientHeight;
-    requestGrid();
-  }
+  if (state.mode === 'grid') requestGrid();
 }
 function navigate(delta, extend = false) {
   if(state.mode==='compare'){survey.swap(delta<0?-1:1);return;}

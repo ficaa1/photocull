@@ -99,6 +99,30 @@ async function main() {
       await page.keyboard.press('Escape');
     }
     checks.push('compact workspace and output actions are reachable at 320 and 720 px');
+    await page.setViewportSize({width: 375, height: 720});
+    await page.locator('#image-viewport').focus();
+    const firstPhoto = await page.locator('#photo-name').textContent();
+    for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowRight');
+    const inView = async (container, name) => page.waitForFunction(([selector, name]) => {
+      const host = document.querySelector(selector), current = host.querySelector('[aria-current=true]');
+      if (current?.getAttribute('aria-label') !== name) return false;
+      const frame = host.getBoundingClientRect(), card = current.getBoundingClientRect();
+      return card.width > 0 && card.left >= frame.left && card.right <= frame.right && card.top >= frame.top && card.bottom <= frame.bottom;
+    }, [container, name], { timeout: 3000 });
+    const ninth = await page.locator('#photo-name').textContent();
+    await inView('#filmstrip', ninth);
+    await page.keyboard.press('g');
+    await inView('#grid', ninth);
+    await page.keyboard.press('p');
+    const nextPhoto = await page.locator('#photo-name').textContent();
+    assert.notEqual(nextPhoto, ninth);
+    await inView('#grid', nextPhoto);
+    await page.keyboard.press('Control+z');
+    await inView('#grid', ninth);
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = 0; });
+    await page.locator('#grid').getByRole('button', {name: firstPhoto, exact: true}).waitFor();
+    await page.keyboard.press('e');
+    checks.push('navigation, switching views, auto-advance and undo reveal the current thumbnail without fighting manual scroll');
     await page.setViewportSize({width: 1280, height: 800});
     await page.evaluate(async () => syncSettings(await api.settings({writeSidecars:'never'})));
     const emptyFolder = path.join(dataRoot, 'empty');
