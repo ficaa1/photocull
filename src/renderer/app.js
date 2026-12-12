@@ -290,14 +290,12 @@ function viewedItems() {
   const items = state.session?.items ?? [], folder = tether?.viewedFolder();
   return folder ? items.filter(item => item.tetherFolder === folder) : items;
 }
-function filtered() {
-  return viewedItems().filter(item => {
-    // Trashed photos only appear in the Trash view.
-    const match = state.filter === 'trash' ? item.trashed : !item.trashed && (state.filter === 'all' || state.filter === 'unreviewed' && !reviewed(item) ||
-      state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
-    return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item);
-  });
+function matchesView(item) {
+  const match = state.filter === 'trash' ? item.trashed : !item.trashed && (state.filter === 'all' || state.filter === 'unreviewed' && !reviewed(item) ||
+    state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
+  return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item);
 }
+function filtered() { return viewedItems().filter(matchesView); }
 function imageUrl(item, kind = 'thumb', prefetch = false, original = state.showOriginal) {
   return api.imageUrl(state.session.id, item.id, kind, `&d=${item.developRevision || 0}&edit=${item.externalEdit ? 1 : 0}&v=${state.previewRevision}${original ? '&original=1' : ''}${item.contentRev ? `&cr=${item.contentRev}` : ''}${prefetch ? '&prefetch=1' : ''}`);
 }
@@ -908,12 +906,20 @@ async function decide(patch, target) {
   if (guardStageCull()) return;
   const targets = target ? [target] : state.mode==='compare' ? (photo()?[photo()]:[]) : selection();
   if (!targets.length) return;
-  const items = filtered(), ids = new Set(targets.map(i => i.id)), nextId = nextSurvivor(items, ids)?.id;
+  const moving = 'trashed' in patch;
+  const advance = patch.flag && state.settings.autoAdvance && targets.length === 1 && state.mode !== 'compare';
+  const items = moving || advance ? filtered() : null;
   const saving = saveDecision(targets, patch);
   for (const item of targets) Object.assign(item, patch, { edited: true });
-  if('trashed' in patch)regroupBursts();
-  if ('trashed' in patch || state.mode!=='compare' && targets.length === 1 && patch.flag && state.settings.autoAdvance && nextId) {
-    state.selected = nextId ?? null; resetSelection();
+  if (moving) {
+    regroupBursts();
+    state.selected = nextSurvivor(items, new Set(targets.map(item => item.id)))?.id ?? null;
+    resetSelection();
+  } else if (advance) {
+    const current = targets[0], index = items.indexOf(current);
+    const next = items[index + 1] ?? (matchesView(current) ? current : items[index - 1]);
+    state.selected = next?.id ?? null;
+    resetSelection();
   }
   render();
   await saving;
