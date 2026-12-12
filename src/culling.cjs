@@ -24,8 +24,9 @@ class CullingService {
     if (record.score!==null) return {key:record.key,score:record.score};
     const data=await this.previews.get(record.item,'preview',-20);
     const file=path.join(this.previews.cacheDir,this.previews.key(record.item,'preview')+'.jpg');
-    // A memory hit can outlive a disk-cache eviction.
-    await atomicWrite(file,data);
+    // The native decoder needs a file even if only the memory cache survived eviction.
+    const cached = await fs.stat(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (cached?.size !== data.length) await atomicWrite(file, data);
     return {key:record.key,file,focus:record.metadata.focus,score:null};
   }
   // Scores without the desktop shell (server mode). Photo ids are path hashes, so
@@ -33,8 +34,12 @@ class CullingService {
   score(session,id) {
     let job=this.scoring.get(id);
     if(!job){
-      job=(async()=>{const source=await this.source(session,id);if(source.score!==null)return source.score;return this.store(session,id,source.key,await scoreFile(source.file,source.focus));})()
-        .finally(()=>this.scoring.delete(id));
+      job = (async () => {
+        const record = await this.record(session, id);
+        if (record.score !== null) return record.score;
+        const data = await this.previews.get(record.item, 'preview', -20);
+        return this.store(session, id, record.key, await scoreFile(data, record.metadata.focus));
+      })().finally(() => this.scoring.delete(id));
       this.scoring.set(id,job);
     }
     return job;

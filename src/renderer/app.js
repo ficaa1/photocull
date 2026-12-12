@@ -2468,21 +2468,25 @@ function toggleBurst(burst=culling.byId.get(state.selected)) {
 function setPauseLabel(text) {$('analysis-pause').textContent=text;$('analysis-pause').dataset.action=text.split(' ')[0].toLowerCase();}
 function setAnalysis(text,phase) {$('analysis-status').textContent=text;$('analysis-status').dataset.phase=phase;$('analysis-status').closest('.analysis').title=text;}
 function cancelCulling() {culling.epoch++;culling.running=false;void api.cancelSharpness().catch(()=>{});}
+const analysisRefreshMs = 200;
 function indexSessionMetadata(session, items) {
   if (metadataIndex?.session === session && (!metadataIndex.done || !metadataIndex.failures)) return metadataIndex.job;
   const run = { session, total: items.length, processed: 0, failures: 0, done: false };
   metadataIndex = run;
   run.job = (async () => {
+    let refreshAt = 0;
     for (const item of items) {
       if (state.session !== session || metadataIndex !== run) break;
       try { await cullingMetadata(item.id, session.id); } catch { run.failures++; }
       if (state.session !== session || metadataIndex !== run) break;
       run.processed++;
-      if (run.processed % 8 === 0 || run.processed === 1 || run.processed === run.total) {
+      if (run.processed === run.total || performance.now() >= refreshAt) {
         regroupBursts(); render();
         if (culling.running) setAnalysis(`Metadata ${formatCount(run.processed)}/${formatCount(run.total)}`, 'running');
+        refreshAt = performance.now() + analysisRefreshMs;
+        // A run entirely in the renderer cache still needs to yield for input.
+        if (run.processed < run.total) await new Promise(resolve => setTimeout(resolve, 0));
       }
-      await new Promise(resolve => setTimeout(resolve, 35));
     }
     run.done = true;
     if (metadataIndex === run) renderIndexStatus();
@@ -2494,17 +2498,25 @@ async function analyzeCulling() {
   cancelCulling();culling.paused=false;culling.running=true;const epoch=culling.epoch,session=state.session?.id,items=[...(state.session?.items || [])];
   $('analysis-pause').hidden=!items.length || !!api.server;setPauseLabel('Pause analysis');
   const current=()=>epoch===culling.epoch && session===state.session?.id && !culling.paused;
-  const yieldUI=()=>new Promise(resolve=>setTimeout(resolve,35));
   try {
     let failures = await indexSessionMetadata(state.session, items);
     if (!current()) return;
     if(api.canAnalyze) {
-      const burstIds=new Set(culling.byId.keys()),order=[...items.filter(i=>burstIds.has(i.id)),...items.filter(i=>!burstIds.has(i.id))];
-      for(const item of order) {
-        if(!current())return;if(culling.scores.has(item.id))continue;
-        try{const score=await api.sharpness(session,item.id);if(!current())return;if(Number.isFinite(score))culling.scores.set(item.id,score);}catch{if(current())failures++;}
-        if(!current())return;
-        setAnalysis(`Focus ${culling.scores.size}/${items.length}`,'running');render();await yieldUI();
+      const remaining = items.filter(item => !culling.scores.has(item.id));
+      const order = [...remaining.filter(item => culling.byId.has(item.id)), ...remaining.filter(item => !culling.byId.has(item.id))];
+      let refreshAt = 0;
+      for (const item of order) {
+        if (!current()) return;
+        try {
+          const score = await api.sharpness(session, item.id);
+          if (current() && Number.isFinite(score)) culling.scores.set(item.id, score);
+        } catch { failures++; }
+        if (!current()) return;
+        if (item === order.at(-1) || performance.now() >= refreshAt) {
+          setAnalysis(`Focus ${culling.scores.size}/${items.length}`, 'running');
+          render();
+          refreshAt = performance.now() + analysisRefreshMs;
+        }
       }
     }
     if(current()){setAnalysis(failures?`${failures} unavailable`:api.canAnalyze?'Focus ready':'Desktop scores',failures?'warn':'done');$('analysis-pause').hidden=!failures;setPauseLabel('Retry analysis');}

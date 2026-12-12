@@ -30,6 +30,30 @@ npm run perf:audit -- local /path/to/photo-fixtures
 
 This creates generated entries and state in a temporary directory and only reads the supplied RAW/JPEG folder. Reports are written under `artifacts/performance/`. The historical before/after JSON files are local, ignored artifacts.
 
+## Navigating and searching a shoot
+
+The renderer reuses the visible photo order for navigation and adjacent previews. It runs command availability checks only for matching keys. Metadata and focus analysis still process one photo at a time. They refresh the view on the first result, at most every 200 ms during a run, and at completion.
+
+| Action in a 5,000-photo folder | Before | After |
+| --- | ---: | ---: |
+| Next in Review | 10.7 ms | 8.6 ms |
+| Next in Grid | 6.2 ms | 2.7 ms |
+| Next in a filename search | 23.6 ms | 6.0 ms |
+| Pick or reject and advance | 13.7 ms | 10.7 ms |
+
+These are medians of three alternating runs in headless Chromium on Linux. Each mode used 10 warmups followed by 70 samples for navigation or 40 for flags. Times include synchronous key handling and layout. They exclude paint, image decoding and waiting for decision saves. Indexing was held during this measurement.
+
+A separate search for `NOT tag:absent` measured folder opening through the point where all 128 generated JPEGs appeared in the results. Median time across three runs fell from 7.50 s to 2.83 s with a new app cache, and from 5.03 s to 0.52 s on reopening. Disk speed, camera metadata and other work on the machine affect these times.
+
+Focus analysis reuses the cached JPEG on desktop and scores the preview buffer directly on the server. In a separate check on nine cached previews, the desktop analysis request replaced nine JPEGs before the change and zero afterwards. If a memory hit outlives the disk copy, the desktop path restores it.
+
+Run the same script against each checkout with Node.js 24 and Chromium. It creates temporary photos and state, then removes them on exit.
+
+```sh
+node scripts/navigation-benchmark.cjs
+node scripts/navigation-benchmark.cjs --index
+```
+
 ## Remaining costs
 
 The first RAW preview still needs metadata discovery, disk reads and JPEG decoding. Render fallback remains much slower and more memory-intensive than embedded previews, so it retains its single-worker gate and persistent render cache. Warm preview reads were already fast; increasing cache complexity for marginal gains was not justified by these measurements. Real large shoots on slower cards, Mac hardware and end-to-end presentation latency need separate profiling.
