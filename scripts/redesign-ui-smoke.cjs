@@ -52,6 +52,21 @@ async function main() {
     await page.locator('#settings-cancel').click(); checks.push('copy, metadata and palette controls remain accessible');
     await page.locator('#grid-mode').click(); await page.locator('.grid-card').first().waitFor(); await screenshot('grid');
     const count = await page.locator('.grid-card').count();
+    await page.keyboard.press('Home');
+    const firstPage = await page.locator('#photo-name').textContent();
+    const firstUnseenRow = await page.locator('#grid').evaluate(grid => {
+      const bottom = grid.getBoundingClientRect().bottom;
+      const firstColumn = [...grid.querySelectorAll('.grid-card')].filter(card => !card.offsetLeft);
+      return firstColumn.sort((a, b) => a.offsetTop - b.offsetTop)
+        .find(card => card.getBoundingClientRect().bottom > bottom).getAttribute('aria-label');
+    });
+    await page.keyboard.press('PageDown');
+    assert.equal(await page.locator('#photo-name').textContent(), firstUnseenRow);
+    await page.keyboard.press('Shift+PageUp');
+    assert.equal(await page.locator('#photo-name').textContent(), firstPage);
+    assert.match(await page.locator('#view-count').textContent(), /· \d+ selected/);
+    await page.keyboard.press('Escape');
+    checks.push('Page Down moves through the grid and Shift+Page Up selects the page back to the first photo');
     await page.locator('#grid-size').fill('300'); await page.locator('#grid-size').dispatchEvent('input');
     await page.waitForFunction(previous => document.querySelectorAll('.grid-card').length < previous, count);
     checks.push('thumbnail size changes contact-sheet density while preserving virtualization');

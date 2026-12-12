@@ -749,6 +749,15 @@ function gridLayout() {
   const width = Math.floor(($('grid').clientWidth - 12) / columns), rowHeight = Math.round(width * .77) + 35;
   return { columns, width, rowHeight };
 }
+function jumpPhotos(jump, extend) {
+  if (jump === 'first' || jump === 'last') {
+    const count = state.session.items.length;
+    return navigate(jump === 'first' ? -count : count, extend);
+  }
+  const { columns, rowHeight } = gridLayout();
+  const page = columns * Math.max(1, Math.floor($('grid').clientHeight / rowHeight));
+  navigate(jump === 'page-up' ? -page : page, extend);
+}
 function renderGrid() {
   if (state.mode !== 'grid' || $('grid').hidden) return;
   const viewport = $('grid'), container = $('grid-content'), items = stackItems(filtered());
@@ -888,9 +897,13 @@ function navigate(delta, extend = false) {
   if (next) select(next.id, { shiftKey: extend });
 }
 // Grid, Review and Develop leave the Tether workspace; Compare inside it (a pinned reference) keeps it.
-function setMode(mode) {
+function setMode(mode, compareIds) {
   if(state.mode==='compare' && mode!=='compare')survey.unpin();
-  if(mode==='compare' && state.mode!=='compare' && !survey.open(state.marked.size > 1 ? [...state.marked] : selection().map(i=>i.id),filtered()))return toast('Select at least two photos to compare.');
+  if (mode === 'compare' && state.mode !== 'compare') {
+    const ids = compareIds ?? (state.marked.size > 1 ? [...state.marked] : selection().map(i => i.id));
+    if (!survey.open(ids, filtered(), { burst: !!compareIds })) return toast('Select at least two photos to compare.');
+    if (compareIds) state.marked.clear();
+  }
   if (!['review','tether'].includes(mode) && state.fullscreen) void setFullscreen(false);
   loupe.cancelHand(); state.generation++;
   const studio = mode === 'compare' ? state.studio : mode === 'tether', changed = studio !== state.studio;
@@ -1315,9 +1328,23 @@ $('previous').onclick = () => navigate(-1); $('next').onclick = () => navigate(1
 $('pick').onclick = () => decide({ flag: photo()?.flag === 'pick' ? 'none' : 'pick' });
 $('reject').onclick = () => decide({ flag: photo()?.flag === 'reject' ? 'none' : 'reject' });
 $('clear').onclick = () => decide({ flag: 'none' });
-// The burst chip on the photo offers Expand and Keep sharpest, whose toolbar buttons phones hide.
-const burstMenu={stack:menuItem('Expand burst',()=>commands.execute('burst-stack')),keep:menuItem('Keep sharpest…',()=>commands.execute('burst-keep'))};
-$('burst-menu').append(burstMenu.stack,burstMenu.keep);bindMenu($('burst-context'),$('burst-menu'));
+function visibleBurst() {
+  const burst = culling.byId.get(state.selected);
+  if (!burst) return [];
+  const visible = new Set(filtered().map(item => item.id));
+  return [state.selected, ...burst.ids.filter(id => id !== state.selected && visible.has(id))];
+}
+const burstMenu = {
+  stack: menuItem('Expand burst', () => commands.execute('burst-stack')),
+  compare: menuItem('Compare burst', () => commands.execute('burst-compare')),
+  keep: menuItem('Keep sharpest…', () => commands.execute('burst-keep'))
+};
+$('burst-menu').append(burstMenu.stack, burstMenu.compare, burstMenu.keep);
+bindMenu($('burst-context'), $('burst-menu'), () => {
+  const count = visibleBurst().length;
+  burstMenu.compare.disabled = count < 2;
+  burstMenu.compare.textContent = count === culling.byId.get(state.selected)?.ids.length ? 'Compare burst' : `Compare ${quantity(count, 'visible frame')}`;
+});
 let dockTimer, fullscreenRequest = 0, fullscreenPending = 0, fullscreenQueue = Promise.resolve();
 function dockActive() { return $('review-dock').matches(':hover, :focus-within') || $('filmstrip-hotspot').matches(':hover'); }
 function showDock() { clearTimeout(dockTimer); document.body.classList.add('filmstrip-visible'); }
@@ -1503,8 +1530,21 @@ $('export-json').onclick = async () => {
 $('grid').onscroll = requestGrid;
 new ResizeObserver(requestGrid).observe($('grid'));
 const commandActions = {
+  'find-photos': async () => {
+    if (state.fullscreen) await setFullscreen(false);
+    if (matchMedia('(max-width: 900px)').matches) document.querySelector('.pane-toggle[aria-expanded=true]')?.click();
+    closeMetadataFilters();
+    $('search').focus();
+    $('search').select();
+  },
+  ...Object.fromEntries(PhotoCullCommands.table.filter(c => c.jump).map(c => [c.id, () => jumpPhotos(c.jump, c.extend)])),
   'check-updates': () => updater.check(true),
   'focus-overlay': event => {if(!event.repeat)return toggleFocus();}, 'focus-zoom': () => zoomFocus(), 'burst-stack': event => {if(!event.repeat)toggleBurst();}, 'burst-keep': () => promptKeepSharpest(),
+  'burst-compare': () => {
+    const ids = visibleBurst();
+    if (ids.length > 1) setMode('compare', ids);
+    else toast('Show at least two frames from this burst to compare.');
+  },
   'view-compare': () => setMode(state.mode==='compare'?stageMode():'compare'), 'develop-split': () => developView.toggleSplit(),
   settings: () => openSettings(), open: () => openFolder(), export: () => imageExport.open(), 'copy-picks': () => $('export').click(), 'configure-editors': () => openSettings('editors'),
   ...Object.fromEntries(PhotoCullCommands.table.filter(c=>c.button).map(c=>[c.id,()=>$(c.button).click()])),
@@ -1545,7 +1585,8 @@ const commands = PhotoCullCommands.create({ platform: api.platform, actions: Obj
   try { return Promise.resolve(run(event)).catch(error=>toast(error.message)); } catch(error) { toast(error.message); }
 }])), context: commandContext, custom: () => state.settings.shortcuts || {},
   enabled: command => offered(command) && (command.id !== 'export-proof' || proof.available())
-    && (!command.hold || developView.canSpeedEdit()) && (!command.id.startsWith('tether-') || !!tether?.enabled(command.id)) && (!command.when || state.filter===command.when) && (!['burst-stack','burst-keep'].includes(command.id) || !!culling.byId.get(state.selected)) && (command.id!=='burst-keep' || !!bestIn(culling.byId.get(state.selected))) && (!/^(flag-|rating-|color-|navigate-|extend-|delete|restore|select-all)/.test(command.id) || !!photo()) && (command.id!=='go-photo'||state.session?.items.some(item=>!item.trashed)) && (command.id!=='copy-picks'||!$('export').disabled) && (command.id!=='treat-card'||canTreatCard()) && (!command.button||!$(command.button).matches(':disabled')) && (!['zoom-in','zoom-out','fit','zoom-toggle','pan','review-zoom'].includes(command.id) || !!photo()) && (command.id!=='wb-pick' || (state.mode==='develop' ? developView.canPickWhiteBalance() : !!tether?.canPickWhiteBalance())),
+    && (command.id !== 'find-photos' || !!state.session?.items.length)
+    && (!command.hold || developView.canSpeedEdit()) && (!command.id.startsWith('tether-') || !!tether?.enabled(command.id)) && (!command.when || state.filter===command.when) && (!['burst-stack','burst-compare','burst-keep'].includes(command.id) || !!culling.byId.get(state.selected)) && (command.id!=='burst-keep' || !!bestIn(culling.byId.get(state.selected))) && (!/^(flag-|rating-|color-|navigate-|extend-|delete|restore|select-all)/.test(command.id) || !!photo()) && (command.id!=='go-photo'||state.session?.items.some(item=>!item.trashed)) && (command.id!=='copy-picks'||!$('export').disabled) && (command.id!=='treat-card'||canTreatCard()) && (!command.button||!$(command.button).matches(':disabled')) && (!['zoom-in','zoom-out','fit','zoom-toggle','pan','review-zoom'].includes(command.id) || !!photo()) && (command.id!=='wb-pick' || (state.mode==='develop' ? developView.canPickWhiteBalance() : !!tether?.canPickWhiteBalance())),
   onRun: command => { if(command.id!=='palette' && !command.hold){ recentCommands=[command.id,...recentCommands.filter(id=>id!==command.id)].slice(0,12); try{localStorage.setItem('photocull-recent-commands',JSON.stringify(recentCommands));}catch{} } } });
 try { recentCommands=JSON.parse(localStorage.getItem('photocull-recent-commands')||'[]').filter(id=>commands.commands.some(c=>c.id===id)).slice(0,12); } catch {}
 document.addEventListener('keydown', event => {
@@ -1786,6 +1827,8 @@ window.addEventListener('blur', () => loupe.cancelHand());
 function option(value, label) { const node = document.createElement('option'); node.value = value; node.textContent = label; return node; }
 function syncSettings(value) {
   state.settings = value; state.settingsReady = true;
+  const find = commands.commands.find(command => command.id === 'find-photos');
+  $('search').title = PhotoCullCommands.shortcuts(find, value.shortcuts).length ? `Search photos (${shortcutLabel(find)})` : 'Search photos';
   loupe.setClickPercent(value.zoomPercent);regroupBursts();applyFocus();
   $('default-recipe').value = value.defaultRecipe || 'neutral';
   $('focus-preference').checked=!!value.focusOverlay;$('burst-gap').value=value.burstGap || 1;
@@ -2174,7 +2217,9 @@ function drawPalette() {
 function runPalette(index) {const row=paletteRows[index];if(!row||row.disabled)return;palette.close();Promise.resolve().then(row.run).catch(e=>toast(e.message));}
 $('command-query').oninput=()=>{paletteIndex=0;drawPalette();};
 $('command-query').onkeydown=event=>{if(['ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();paletteIndex=(paletteIndex+(event.key==='ArrowDown'?1:-1)+paletteRows.length)%Math.max(1,paletteRows.length);drawPalette();}else if(event.key==='Enter'){event.preventDefault();runPalette(paletteIndex);}else if(event.key==='Escape'){event.preventDefault();palette.close();}};
-palette.addEventListener('close',()=>{if(paletteFocus?.isConnected)paletteFocus.focus();});
+palette.addEventListener('close', () => {
+  if (document.activeElement === document.body && paletteFocus?.isConnected) paletteFocus.focus();
+});
 // Keyboard edits stay in the settings draft until Save, just like other preferences.
 const keyboardTab=workspaceButton('Keyboard',()=>setSettingsTab('keyboard'));keyboardTab.dataset.settingsTab='keyboard';$('settings-dialog').querySelector('nav').append(keyboardTab);
 const keyboardPage=workspaceNode('section',null,{'data-settings-page':'keyboard',hidden:''});
@@ -2554,6 +2599,8 @@ tether=PhotoCullTether.create({api,toast,emptyChanged:renderEmptyStage,shutterSh
   undevelop:id=>{if(loupe.undevelop(id) && photoStage() && photo()?.id===id)loupe.show(photo());},
   developedStamp:id=>loupe.developedStamp(id)});
 Object.assign(survey.host,{
+  focusZoom: () => commands.execute('focus-zoom'),
+  close: () => commands.execute('view-compare'),
   unpinned:message=>{toast(message);queueMicrotask(()=>{if(state.mode==='compare' && !survey.pinned()){state.mode=stageMode();render();}tether.render();});},
   unpin:()=>{survey.unpin();if(state.mode==='compare'){state.mode=stageMode();render();}tether.render();},
   replaceReference:()=>{const id=state.selected;if(id && id!==survey.pinned()?.reference && survey.pinReference(id)){render();tether.render();}},

@@ -8,8 +8,13 @@
     constructor(host) {
       this.host=host;this.root=document.getElementById('compare');this.state={ids:[],active:0,linked:true};this.panes=[];this.shape='';this.syncing=false;this.pin=null;
       const bar=el('div','compare-bar'),label=el('label'),check=this.link=el('input');check.type='checkbox';check.checked=true;
-      check.onchange=()=>{this.state.linked=check.checked;if(check.checked)this.changed(this.state.active);};label.append(check,document.createTextNode(' Link zoom & pan'));
+      check.onchange=()=>{this.focusLink=null;this.state.linked=check.checked;if(check.checked)this.changed(this.state.active);};label.append(check,document.createTextNode(' Link zoom & pan'));
       const fit=el('button','button quiet','Fit all');fit.onclick=()=>{for(const p of this.panes)p.view.reset();};
+      const point = this.pointButton = el('button', 'button quiet', 'Zoom to AF');
+      point.onclick = () => this.host.focusZoom();
+      const close = el('button', 'button quiet compare-close', 'Done');
+      close.setAttribute('aria-label', 'Close Compare');
+      close.onclick = () => this.host.close();
       this.hint=el('span','compare-hint','Click a pane or Tab to focus · P / X / 0–5 · ← → swap candidate · Z zoom · C close');
       this.shortlist = []; this.page = 0;
       this.pageNav = el('div','compare-pages'); this.pageNav.hidden = true;
@@ -20,12 +25,14 @@
       this.prevPage.dataset.paletteCategory = this.nextPage.dataset.paletteCategory = 'Compare';
       this.prevPage.onclick = () => this.turnPage(-1); this.nextPage.onclick = () => this.turnPage(1);
       this.pageNav.append(this.pageLabel,this.prevPage,this.nextPage);
-      bar.append(label,fit,this.pageNav,this.hint);
+      bar.append(label,fit,point,close,this.pageNav,this.hint);
       this.container=el('div','compare-panes');this.root.append(bar,this.container);
     }
-    open(selected,items) {
+    open(selected, items, { burst = false } = {}) {
       this.pin = null;
-      this.shortlist = selected.length > 4 ? selected.slice() : [];
+      this.focusLink = null;
+      this.fromBurst = burst;
+      this.shortlist = burst || selected.length > 4 ? selected.slice() : [];
       this.page = 0;
       this.state = C.compareState(selected,items);
       this.link.checked = this.state.linked;
@@ -34,6 +41,8 @@
     }
     pinReference(id) {
       const item=this.host.item(id);if(!item || item.trashed)return false;
+      this.focusLink = null;
+      this.fromBurst = false;
       const candidate=this.pin?.candidate!==id?this.pin?.candidate ?? null:null;
       this.shortlist=[];this.pageNav.hidden=true;this.pin={reference:id,candidate};this.state={ids:[id],active:1,linked:this.state.linked};return true;
     }
@@ -52,7 +61,7 @@
       this.root.hidden = !active;
       if (!active) return;
       if (this.pin) return this.syncPinned();
-      this.pageNav.hidden = !this.shortlist.length;
+      this.pageNav.hidden = this.shortlist.length <= 4;
       this.hint.hidden = !this.pageNav.hidden;
       if (this.shortlist.length) return this.syncPage();
       const items=this.host.items(), available=new Set(items.map(item=>item.id));
@@ -71,7 +80,8 @@
       const start = this.page * 4;
       this.state.ids = ids.slice(start, start + 4);
       this.state.active = Math.min(this.state.active, this.state.ids.length - 1);
-      this.pageLabel.textContent = `Photos ${start + 1}–${start + this.state.ids.length} of ${ids.length} selected`;
+      const range = `${start + 1}–${start + this.state.ids.length} of ${ids.length}`;
+      this.pageLabel.textContent = this.fromBurst ? `Frames ${range}` : `Photos ${range} selected`;
       this.prevPage.textContent = 'Previous 4';
       this.prevPage.disabled = start === 0;
       const remaining = ids.length - start - 4;
@@ -80,8 +90,9 @@
       this.layout(this.state.ids);
       this.host.activate(this.state.ids[this.state.active]);
     }
-    turnPage(delta) {
+    turnPage(delta, focusEdge = false) {
       if ((delta<0 ? this.prevPage : this.nextPage).disabled) return;
+      if (focusEdge) this.state.active = delta > 0 ? 0 : 3;
       this.page+=delta; this.sync(true);
       this.panes[this.state.active]?.pane.focus();
     }
@@ -97,7 +108,11 @@
     // rendition changes, so focus, zoom and pan survive each new capture.
     layout(ids) {
       const shape=`${this.host.session()}:${this.pin?'pin':'compare'}:${ids.length}`;
-      if(shape!==this.shape) {this.shape=shape;this.build(ids.length);}
+      if (shape !== this.shape) { this.build(ids.length); this.shape = shape; }
+      if (this.focusLink) {
+        const points = ids.map(id => this.host.focus(id));
+        this.focusLink.fallback = points[this.state.active] || points.find(Boolean) || this.focusLink.fallback;
+      }
       let changed=false;
       ids.forEach((id,index)=>{const pane=this.panes[index];if(pane.key!==this.key(id)){this.show(pane,id);changed=true;}});
       const shown=this.panes.map(p=>p.id).filter(Boolean);
@@ -106,12 +121,14 @@
     }
     key(id) {const item=id && this.host.item(id);return item ? `${id}:${item.contentRev||0}:${item.developRevision||0}:${item.externalEdit?1:0}:${this.host.revision()}` : '';}
     build(count) {
-      const previous=this.panes[this.state.active]?.view;
+      const previous = this.shape && (this.panes[this.state.active] || this.panes[0])?.view;
       const zoom=previous && {...previous.zoom},center=previous && {...previous.center};
       for(const p of this.panes)p.view.destroy();this.panes=[];this.container.replaceChildren();
       this.container.style.gridTemplateRows=count>2?'repeat(2,minmax(0,1fr))':'minmax(0,1fr)';
       this.root.classList.toggle('pinned',!!this.pin);
-      this.hint.textContent=this.pin ? 'Reference stays fixed · the right pane shows the latest capture · P / X / 0–5 apply to the active pane' : 'Click a pane or Tab to focus · P / X / 0–5 · ← → swap candidate · Z zoom · C close';
+      this.hint.textContent = this.pin ? 'Reference stays fixed · the right pane shows the latest capture · P / X / 0–5 apply to the active pane'
+        : this.fromBurst ? '← → focus frame · P / X / 0–5 · Z zoom · C close'
+        : 'Click a pane or Tab to focus · P / X / 0–5 · ← → swap candidate · Z zoom · C close';
       Array.from({length:count},(_,index)=>{
         const pane=el('article','compare-pane');pane.tabIndex=0;
         const viewport=el('div','compare-photo'),image=el('img');image.draggable=false;viewport.append(image);
@@ -150,24 +167,53 @@
     }
     activate(index) {const id=this.panes[index]?.id ?? this.state.ids[index];this.state.active=index;if(id)this.host.activate(id);this.refresh();}
     refresh() {
+      this.pointButton.hidden = !this.host.focus(this.panes[this.state.active]?.id);
       for(const [i,p] of this.panes.entries()) {
         p.pane.classList.toggle('active',i===this.state.active);
         const item=p.id && this.host.item(p.id);if(!item)continue;
+        const point = this.host.focus(p.id) || this.focusLink?.fallback;
+        if (this.focusLink && p.focusPoint !== point) this.linkView(p, p.view);
+        p.focusPoint = point;
         const decision = item.flag === 'pick' ? ' · Pick' : item.flag === 'reject' ? ' · Reject' : '';
         PhotoCullPresentation.filename(p.name, item.name, decision + (p.previewUnavailable ? ' · Preview unavailable' : ''));
         p.rating.value=item.rating;
         p.view.setFocus(this.host.focus(p.id),this.host.overlay());
       }
     }
+    linkView(pane, source) {
+      let center = source.center;
+      if (this.focusLink) {
+        const { fallback, dx, dy } = this.focusLink;
+        const focus = this.host.focus(pane.id) || fallback;
+        center = { x: focus.x + dx, y: focus.y + dy };
+      }
+      this.syncing = true;
+      try { pane.view.set(source.zoom, { center }); }
+      finally { this.syncing = false; }
+    }
     changed(index) {
       if(this.syncing)return;const pane=this.panes[index];if(!pane)return;
-      if(this.state.linked) {this.syncing=true;try{for(const p of this.panes)if(p!==pane)p.view.set({...pane.view.zoom},{center:{...pane.view.center}});}finally{this.syncing=false;}}
+      if(this.state.linked) {
+        if (!pane.view.zoomed) this.focusLink = null;
+        if (this.focusLink) {
+          const point = this.host.focus(pane.id) || this.focusLink.fallback;
+          this.focusLink.dx = pane.view.center.x - point.x;
+          this.focusLink.dy = pane.view.center.y - point.y;
+        }
+        for(const p of this.panes)if(p!==pane)this.linkView(p,pane.view);
+      }
       for(const p of this.panes) {
         if(!p.id || p.kind==='full' || Math.max(p.view.box().width,p.view.box().height)*p.view.dpr()<=2560)continue;
         p.kind='full';const request=p.request,probe=new Image(),url=this.host.url(this.host.item(p.id),'full');probe.onload=()=>{if(this.panes.includes(p) && request===p.request){p.image.src=url;p.view.setSource({width:probe.naturalWidth,height:probe.naturalHeight},true);}};probe.src=url;
       }
     }
     swap(delta) {
+      if (this.fromBurst) {
+        const next = this.panes[this.state.active + delta];
+        if (next) next.pane.focus();
+        else this.turnPage(delta, true);
+        return;
+      }
       if (this.shortlist.length) { this.turnPage(delta); return; }
       if(this.pin) {
         const items=this.host.items().filter(i=>i.id!==this.pin.reference),index=items.findIndex(i=>i.id===this.pin.candidate);
@@ -183,7 +229,12 @@
       else if(action==='toggle' || action==='space')p.view.set(p.view.zoomed?{mode:'fit',percent:100}:{mode:'ratio',percent:100});
       else {const next=V.stepPercent(p.view.percent(),action==='zoom-out'?-1:1,p.view.fitPercent());p.view.set(next===null?{mode:'fit',percent:100}:{mode:'ratio',percent:next});}
     }
-    zoomFocus(focus) {const p=this.panes[this.state.active];if(p && focus)p.view.set({mode:'ratio',percent:100},{centerOn:focus});}
+    zoomFocus(focus) {
+      const pane = this.panes[this.state.active];
+      if (!pane || !focus) return;
+      this.focusLink = this.state.linked ? { fallback: focus, dx: 0, dy: 0 } : null;
+      pane.view.set({mode:'ratio',percent:100},{centerOn:focus});
+    }
 
   }
   window.PhotoCullSurvey={create:host=>new Survey(host)};

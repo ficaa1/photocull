@@ -15,6 +15,12 @@ test('registry preserves existing application, decision, view, navigation and de
     assert.equal(f.press('Delete',{shiftKey:true}),'delete-permanent');
     assert.equal(f.press('Backspace',{shiftKey:true}),'delete-permanent');
     assert.equal(f.press('ArrowRight',{shiftKey:true}),'extend-right');
+    assert.equal(f.press('Home'), 'navigate-first');
+    assert.equal(f.press('End', { shiftKey: true }), 'extend-last');
+    assert.equal(f.press('PageDown'), mode === 'grid' ? 'navigate-page-down' : null);
+    assert.equal(f.press('PageUp', { shiftKey: true }), mode === 'grid' ? 'extend-page-up' : null);
+    assert.equal(f.press('End', {}, { typing: true }), null);
+    for (const modifier of ['ctrlKey', 'metaKey']) assert.equal(f.press('f', { [modifier]: true }), 'find-photos');
     for(const modifier of ['ctrlKey','metaKey'])for(const [key,id,shiftKey] of [['o','open',false],[',','settings',false],['z','undo',false],['z','redo',true],['a','select-all',false],['e','edit',false],['e','export',true]])assert.equal(f.press(key,{[modifier]:true,shiftKey}),id);
     assert.equal(f.press('Tab',{ctrlKey:true}),'switch-view');
     assert.equal(f.press('Tab',{metaKey:true}),null);
@@ -32,6 +38,8 @@ test('review zoom shortcuts accept Ctrl and Command and do not capture unrelated
   assert.equal(f.press('p',{}, {typing:true}),null);assert.equal(f.press('o',{ctrlKey:true},{typing:true}),'open');assert.equal(f.press(' ',{},{button:true}),null);
 });
 test('custom bindings replace defaults, isolate contexts, and detect modifier and Shift conflicts',()=>{
+  assert.deepEqual(C.migrateCustom({'view-grid':['End'], 'flag-pick':['Ctrl+F']}),
+    {'view-grid':['End'], 'flag-pick':['Ctrl+F'], 'navigate-last':[], 'find-photos':[]});
   const f=fixture('review',{'flag-pick':['Ctrl+L']});assert.equal(f.press('p'),null);assert.equal(f.press('l',{ctrlKey:true}),'flag-pick');
   assert.equal(C.conflicts(C.table,{},'flag-pick',['X'])[0].id,'flag-reject');
   assert.equal(C.conflicts(C.table,{},'flag-pick',['Shift+X'])[0].id,'flag-reject');
