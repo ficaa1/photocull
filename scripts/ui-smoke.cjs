@@ -464,6 +464,14 @@ async function main() {
     assert.ok(await undo.isVisible(), 'Undo remains available after the last visible photo leaves the view');
     await undo.click();
     await page.waitForFunction(count => document.querySelector('#count-unreviewed').textContent === count, remaining);
+    await page.keyboard.press('e');
+    const currentOnly = page.getByRole('button', { name: /Select only the current photo/ });
+    assert.ok(await currentOnly.isVisible(), 'batch undo shows how many photos the next flag will affect');
+    assert.ok((await currentOnly.textContent()).includes(remaining + ' selected'));
+    const restoredName = await page.locator('#photo-name').textContent();
+    await currentOnly.click();
+    assert.equal(await page.locator('#photo-name').textContent(), restoredName);
+    assert.equal(await page.locator('#view-count').textContent(), remaining);
     await footer.getByRole('button', { name: 'Redo', exact: true }).click();
     await page.getByText('Review complete', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Show 1 pick', exact: true }).click();

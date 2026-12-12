@@ -570,6 +570,13 @@ function renderSelection() {
   renderDecision(item);
   renderColorLabels(item);
   const locked = !!testBlocksCulling();
+  const currentOnly = $('current-only');
+  currentOnly.hidden = locked || state.marked.size < 2;
+  if (!currentOnly.hidden) {
+    const label = `${formatCount(state.marked.size)} selected`;
+    currentOnly.firstElementChild.textContent = label;
+    currentOnly.setAttribute('aria-label', `${label}. Select only the current photo`);
+  }
   for (const button of document.querySelectorAll('.decision-bar button, #color-labels button')) button.disabled = locked;
   if (locked) { $('detail-decision').textContent = testCullMessage; $('flag-overlay').hidden = true; }
   renderFilmstrip(items, index);
@@ -1110,6 +1117,7 @@ async function history(direction, expectedMove) {
     regroupBursts();
     state.selected = items[0].id; state.anchor = state.selected; state.marked = new Set(items.map(i => i.id));
     render(); setStatus('Saved');
+    if (items.length > 1) toast(`${direction === 'redo' ? 'Redid' : 'Undid'} changes to ${quantity(items.length, 'photo')}.`);
   } catch (e) { toast(e.message); }
 }
 
@@ -1385,6 +1393,7 @@ document.querySelectorAll('.filter').forEach(button => { button.onclick = () => 
 }; });
 $('undo').onclick = () => commands.execute('undo');
 $('redo').onclick = () => commands.execute('redo');
+$('current-only').onclick = () => { resetSelection(); render(); $('image-viewport').focus({ preventScroll: true }); };
 $('previous').onclick = () => navigate(-1); $('next').onclick = () => navigate(1);
 $('pick').onclick = () => decide({ flag: photo()?.flag === 'pick' ? 'none' : 'pick' });
 $('reject').onclick = () => decide({ flag: photo()?.flag === 'reject' ? 'none' : 'reject' });
