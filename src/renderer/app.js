@@ -1706,11 +1706,12 @@ function renderDeleteMode() {
     : mode === 'permanent' ? 'Files are deleted immediately and cannot be recovered.' : `You can restore them from the ${systemTrash}.`;
   $('delete-confirm').textContent = mode === 'trash' ? `Move to ${systemTrash}` : 'Delete permanently';
 }
-// The delete dialog empties either the Rejects view or PhotoCull's Trash.
-let deleteScope = 'reject';
+let deleteReview = null;
 function renderBulkActions() {
   const loaded = !!state.session?.items.length;
-  const rejects = scopeItems('reject').length, trashed = scopeItems('trash').length, locked = testBlocksCulling() || state.busy || state.copy.running || state.deleting;
+  const rejected = scopeItems('reject'), trash = scopeItems('trash');
+  if (deleteReview) checkDeleteReview(deleteReview.scope === 'trash' ? trash : rejected);
+  const rejects = rejected.length, trashed = trash.length, locked = testBlocksCulling() || state.busy || state.copy.running || state.deleting;
   $('delete-rejects').hidden = !loaded || state.filter !== 'reject' || !rejects;
   $('delete-rejects').disabled = locked;
   $('delete-rejects').querySelector('span').textContent = `Delete ${rejects} reject${rejects === 1 ? '' : 's'}`;
@@ -1729,14 +1730,37 @@ function scopeItems(scope) {
 }
 $('delete-rejects').onclick = () => openDeleteDialog('reject');
 $('empty-trash').onclick = () => openDeleteDialog('trash');
+function checkDeleteReview(items) {
+  const { session, files, trash } = deleteReview;
+  if (session === state.session && trash === trashAvailable() && files.size === items.length &&
+      items.every(item => files.has(item.id) && files.get(item.id) === item.fingerprint)) return true;
+  finishDeleteReview('The photo list changed', 'Nothing was deleted. Close this dialog and review the photos again.');
+  return false;
+}
+function finishDeleteReview(title, message) {
+  deleteReview = null;
+  $('delete-title').textContent = title;
+  $('delete-dialog').setAttribute('aria-describedby', 'delete-status');
+  $('delete-options').hidden = $('delete-confirm').hidden = $('delete-confirm').disabled = true;
+  $('delete-status').textContent = message;
+  $('delete-cancel').textContent = 'Close';
+  $('delete-cancel').focus();
+}
 function openDeleteDialog(scope) {
-  if (guardStageCull()) return;
-  const rejects = scopeItems(scope);
-  if (!rejects.length) return;
-  deleteScope = scope;
-  const bytes = rejects.reduce((total, i) => total + i.size, 0), pairs = rejects.filter(i => i.paired).length;
-  $('delete-title').textContent = scope === 'trash' ? `Empty trash · ${plural(rejects.length, 'photo')}` : `Delete ${plural(rejects.length, 'rejected photo')}`;
-  $('delete-scope').textContent = `${fileSize(bytes)}${pairs ? ` · ${plural(pairs, 'RAW + JPEG pair')}` : ''}. Companion JPEGs and XMP sidecars are deleted with them.`;
+  if (guardStageCull() || state.deleting) return;
+  const items = scopeItems(scope);
+  if (!items.length) return;
+  const files = new Map(items.map(item => [item.id, item.fingerprint]));
+  deleteReview = { scope, session: state.session, trash: trashAvailable(), files };
+  $('delete-dialog').setAttribute('aria-describedby', 'delete-scope delete-note');
+  $('delete-options').hidden = $('delete-confirm').hidden = false;
+  $('delete-cancel').textContent = 'Cancel';
+  const bytes = items.reduce((total, i) => total + i.size, 0), pairs = items.filter(i => i.paired).length;
+  $('delete-title').textContent = scope === 'trash' ? `Empty trash · ${plural(items.length, 'photo')}` : `Delete ${plural(items.length, 'rejected photo')}`;
+  const hidden = files.size - filtered().filter(item => files.has(item.id)).length;
+  const summary = fileSize(bytes) + (pairs ? ` · ${plural(pairs, 'RAW + JPEG pair')}` : '');
+  const warning = hidden ? `Includes ${quantity(hidden, 'photo')} hidden by your filters. ` : '';
+  $('delete-scope').textContent = `${summary}. ${warning}Companion JPEGs and XMP sidecars are deleted with them.`;
   $('delete-status').textContent = ''; $('delete-results').hidden = true; $('delete-confirm').disabled = false;
   deleteChoice = deleteMode(); renderDeleteMode(); $('delete-dialog').showModal(); $('delete-cancel').focus();
 }
@@ -1747,16 +1771,17 @@ for (const input of document.querySelectorAll('input[name=delete-mode]')) input.
   try { const saved = await api.settings({ deleteMode: input.value }); if (save === deleteSaves) state.settings = saved; } catch (error) { toast(error.message); }
 };
 $('delete-cancel').onclick = () => $('delete-dialog').close();
+$('delete-dialog').onclose = () => { if (!$('delete-dialog').open) deleteReview = null; };
 $('delete-confirm').onclick = async () => {
-  // Re-read the photos at confirm time; decisions may have changed since the dialog opened.
-  const ids = scopeItems(deleteScope).map(i => i.id);
-  const mode = trashAvailable() ? deleteChoice : 'permanent';
+  if (!deleteReview || !checkDeleteReview(scopeItems(deleteReview.scope))) return;
+  const ids = [...deleteReview.files.keys()], mode = deleteReview.trash ? deleteChoice : 'permanent';
+  deleteReview = null;
   $('delete-confirm').disabled = true; $('delete-status').textContent = mode === 'trash' ? `Moving to the ${systemTrash}…` : 'Deleting…';
   const result = await deletePhotos(ids, mode);
   if (result && !result.failures.length && !result.warning) { $('delete-dialog').close(); return; }
-  $('delete-status').textContent = result ? `${result.deleted.length} deleted · ${result.failures.length} failed${result.warning ? ` · ${result.warning}` : ''}` : 'Nothing was deleted.';
+  const message = result ? `${result.deleted.length} deleted · ${result.failures.length} failed${result.warning ? ` · ${result.warning}` : ''}` : 'Check the folder before trying again.';
+  finishDeleteReview('Check the deletion result', message);
   if (result?.failures.length) { $('delete-results').hidden = false; $('delete-results').textContent = result.failures.map(f => `${f.name}: ${f.reason}`).join('\n'); }
-  $('delete-confirm').disabled = false;
 };
 $('delete-dialog').addEventListener('cancel', event => { if (state.deleting) event.preventDefault(); });
 

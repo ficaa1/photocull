@@ -307,6 +307,37 @@ async function main() {
     assert.equal(await page.locator('#count-reject').textContent(), '1');
     // Deleting rejects: browser mode has no Trash, so only permanent delete is offered.
     const total = Number(await page.locator('#count-all').textContent());
+    await page.locator('[data-filter=unreviewed]').click();
+    const delayedReject = await page.locator('#photo-name').textContent();
+    let releaseReject;
+    const pendingReject = new Promise(resolve => { releaseReject = resolve; });
+    const delaySave = async route => {
+      if (route.request().postDataJSON()?.method === 'decide') await pendingReject;
+      await route.fallback();
+    };
+    await page.route('**/rpc*', delaySave);
+    try {
+      await page.keyboard.press('x');
+      await page.locator('[data-filter=reject]').click();
+      await page.locator('#delete-rejects').click();
+      assert.equal(await page.locator('#delete-title').innerText(), 'Delete 1 rejected photo');
+    } finally { releaseReject(); }
+    await page.waitForFunction(() => document.querySelector('#delete-rejects').textContent.includes('2 rejects'));
+    await page.unroute('**/rpc*', delaySave);
+    assert.match(await page.locator('#delete-status').textContent(), /Nothing was deleted/);
+    assert.equal(await page.locator('#delete-confirm').isVisible(), false);
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#count-all').textContent(), String(total), 'a late save cannot add files to a confirmed deletion');
+    await fs.access(path.join(photos, delayedReject));
+    assert.equal(await page.locator('#delete-dialog').isVisible(), false);
+    await page.locator('#search').fill(delayedReject);
+    await page.locator('#delete-rejects').click();
+    assert.match(await page.locator('#delete-scope').innerText(), /Includes 1 photo hidden by your filters/);
+    await page.locator('#delete-cancel').click();
+    await page.locator('#search').fill('');
+    await page.locator('[data-filter=reject]').click();
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1');
     await page.locator('[data-filter="reject"]').click();
     await page.locator('#delete-rejects:not([hidden])').waitFor();
     assert.match(await page.locator('#delete-rejects').textContent(), /Delete 1 reject$/);
