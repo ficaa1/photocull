@@ -419,19 +419,25 @@ api.onSidecarWarning(warning => { if (state.session?.id === warning.session) toa
 void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
 
 function renderCounts() {
-  const all = viewedItems(), items = all.filter(i => !i.trashed);
-  const count = items.filter(reviewed).length;
-  $('count-trash').textContent = formatCount(all.length - items.length);
-  $('count-all').textContent = formatCount(items.length);
-  $('count-unreviewed').textContent = formatCount(items.length - count);
-  for (const flag of ['pick', 'reject']) $(`count-${flag}`).textContent = formatCount(items.filter(i => i.flag === flag).length);
+  const counts = { all: 0, unreviewed: 0, pick: 0, reject: 0, rated: 0, external: 0, trash: 0 };
+  for (const item of viewedItems()) {
+    if (item.trashed) { counts.trash++; continue; }
+    counts.all++;
+    if (!reviewed(item)) counts.unreviewed++;
+    if (item.flag === 'pick' || item.flag === 'reject') counts[item.flag]++;
+    if (item.rating > 0) counts.rated++;
+    if (item.externalEdit) counts.external++;
+  }
   const proposed = pendingProposals().length;
-  $('count-external').textContent = `${formatCount(items.filter(i => i.externalEdit).length)}${proposed ? ` (${formatCount(proposed)})` : ''}`;
+  for (const [key, count] of Object.entries(counts)) {
+    $(`count-${key}`).textContent = formatCount(count) + (key === 'external' && proposed ? ` (${formatCount(proposed)})` : '');
+  }
   $('count-external').title = proposed ? `${proposed} proposed matches awaiting review` : '';
-  $('count-rated').textContent = formatCount(items.filter(i => i.rating > 0).length);
-  $('progress-text').textContent = `${formatCount(count)} of ${formatCount(items.length)}`;
-  $('progress-fill').style.width = `${items.length ? count / items.length * 100 : 0}%`;
+  const count = counts.all - counts.unreviewed;
+  $('progress-text').textContent = `${formatCount(count)} of ${formatCount(counts.all)}`;
+  $('progress-fill').style.width = `${counts.all ? count / counts.all * 100 : 0}%`;
   document.querySelectorAll('.filter').forEach(button => { const active = button.dataset.filter === state.filter; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
+  return counts;
 }
 
 function render(reset = false) {
@@ -440,7 +446,7 @@ function render(reset = false) {
   $('export').disabled = state.busy || state.deleting || !state.session?.items.length;
   $('export-menu-button').disabled = $('contact-sheet').disabled = state.busy || state.deleting || !state.session?.items.length;
   $('image-export').disabled = state.busy || !state.session?.items.length || state.deleting || state.copy.running;
-  renderCounts();
+  const counts = renderCounts();
   $('original-toggle').hidden = !state.session?.items.some(i=>i.externalEdit) || state.mode==='develop';
   $('original-toggle').textContent = state.showOriginal ? 'Show External edits (\\)' : 'Show originals (\\)';
   $('original-toggle').setAttribute('aria-pressed',String(state.showOriginal));
@@ -460,10 +466,7 @@ function render(reset = false) {
   $('compact-workspace').querySelector('[value=compare]').hidden = state.mode !== 'compare';
   $('compact-workspace').value = state.mode;
   const hasProposals = state.filter === 'external' && (pendingProposals(true).length || state.proposalsLoading || state.proposalWarning);
-  const folder = tether?.viewedFolder(), emptyFolder = folder && !state.session?.items.some(item => item.tetherFolder === folder && !item.trashed);
   $('no-matches').hidden = !loaded || !!items.length || !!hasProposals || test || state.mode === 'compare' && !survey.root.hidden;
-  $('no-matches-message').textContent = emptyFolder && state.filter !== 'trash' ? `No photos in ${folder}.` : 'No matches.';
-  $('reset-filter').hidden = !!emptyFolder && state.filter !== 'trash';
   $('review').hidden = !test && (!loaded || !items.length || !photoStage());
   $('grid').hidden = !loaded || !items.length && !hasProposals || state.mode !== 'grid';
   if (reset || $('grid').hidden) gridPosition = null;
@@ -476,6 +479,7 @@ function render(reset = false) {
   document.body.classList.toggle('tether-active', state.studio);
   const titles = { all: 'Photos', unreviewed: 'Unreviewed', pick: 'Picks', reject: 'Rejects', rated: 'Rated', external: 'External edits', trash: 'Trash' };
   $('view-title').textContent = loaded ? titles[state.filter] : 'Photos';
+  if (!$('no-matches').hidden) renderNoMatches(titles[state.filter], counts);
   $('view-count').textContent = loaded ? `${formatCount(items.length)}${state.marked.size > 1 ? ` · ${formatCount(state.marked.size)} selected` : ''}` : '';
   renderBulkActions();
   if (deletePrompt && (state.session?.id !== deletePrompt.session || viewKey() !== deletePrompt.view || !sameIds(deletePrompt.ids))) hideDeletePrompt();
@@ -1159,6 +1163,54 @@ $('compact-workspace').onchange = event => setMode(event.target.value);
 if (api.server) $('compact-workspace').querySelector('[value=develop]').remove();
 $('review-mode').onclick = () => setMode('review'); $('grid-mode').onclick = () => setMode('grid'); $('develop-mode').onclick = () => setMode('develop'); $('tether-mode').onclick = () => setMode('tether');
 const filterPanel = $('metadata-filters');
+let searchOrigin;
+function setQuery(query) {
+  if (!state.query) searchOrigin = state.selected;
+  if (!query && !state.selected) state.selected = searchOrigin;
+  state.query = query;
+  if ($('search').value !== query) $('search').value = query;
+  $('grid').scrollTop = 0;
+  render(true);
+}
+function renderNoMatches(title, counts) {
+  const folder = tether?.viewedFolder(), filters = state.colorFilter || Object.keys(state.metadataFilters).length;
+  const show = (filter, query = '') => { clearFilters(); state.filter = filter; setQuery(query); };
+  const showAll = ['Show all photos', () => show('all')];
+  let heading, hint = '', primary = showAll, alternate;
+  if (folder && !counts.all && !counts.trash && state.filter !== 'trash') {
+    heading = `No photos in ${folder}.`;
+    primary = null;
+  } else if (state.query || filters) {
+    heading = state.filter === 'all' ? 'No matching photos' : `No matches in ${title}`;
+    if (state.query) {
+      hint = `No photos match “${state.query}”.`;
+      primary = ['Clear search', () => setQuery('')];
+      if (state.filter !== 'all' || filters) alternate = ['Search all photos', () => show('all', state.query)];
+    } else {
+      hint = 'Try removing a filter.';
+      primary = ['Clear filters', () => show(state.filter)];
+    }
+  } else if (!counts.all && counts.trash) {
+    heading = 'All photos are in Trash';
+    primary = ['Show Trash', () => show('trash')];
+  } else if (state.filter === 'unreviewed') {
+    heading = 'Review complete';
+    hint = `${quantity(counts.all, 'photo')} reviewed · ${quantity(counts.pick, 'pick')} · ${quantity(counts.reject, 'reject')}`;
+    if (counts.pick) {
+      primary = [`Show ${quantity(counts.pick, 'pick')}`, () => show('pick')];
+      alternate = showAll;
+    }
+  } else {
+    heading = { pick: 'No picks yet', reject: 'No rejects', rated: 'No rated photos', external: 'No external edits', trash: 'Trash is empty' }[state.filter];
+  }
+  for (const [node, text] of [[$('no-matches-message'), heading], [$('no-matches-detail'), hint]]) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+  for (const [button, action] of [[$('reset-filter'), primary], [$('empty-alternate'), alternate]]) {
+    button.hidden = !action;
+    if (action) [button.textContent, button.onclick] = action;
+  }
+}
 function clearFilters() {
   state.filter = 'all'; state.query = ''; $('search').value = '';
   clearMetadataFilters();
@@ -1319,11 +1371,18 @@ iptc.addEventListener('keydown', event => {
 iptc.onsubmit = event => { event.preventDefault(); void saveIptc(Object.fromEntries([...dirtyFields].map(field => [field, iptc.elements[field].value]))); };
 $('iptc-add').onclick = () => { const word = $('iptc-keyword').value.trim(); if (word) void saveIptc({ addKeyword: word }); };
 $('iptc-keyword').onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); $('iptc-add').click(); } };
-$('search').oninput = event => { state.query = event.target.value; $('grid').scrollTop = 0; render(true); };
+$('search').oninput = event => setQuery(event.target.value);
+$('search').onkeydown = event => {
+  if (event.isComposing || event.key !== 'Escape' && event.key !== 'Enter') return;
+  event.preventDefault();
+  if (event.key === 'Escape') setQuery('');
+  if (!$('no-matches').hidden) $('reset-filter').focus();
+  else if (!$('review').hidden) $('image-viewport').focus();
+  else $('search').blur();
+};
 document.querySelectorAll('.filter').forEach(button => { button.onclick = () => {
   state.filter = button.dataset.filter; if (state.filter === 'external') setMode('grid'); $('grid').scrollTop = 0; render(true);
 }; });
-$('reset-filter').onclick = () => { clearFilters(); render(true); };
 $('previous').onclick = () => navigate(-1); $('next').onclick = () => navigate(1);
 $('pick').onclick = () => decide({ flag: photo()?.flag === 'pick' ? 'none' : 'pick' });
 $('reject').onclick = () => decide({ flag: photo()?.flag === 'reject' ? 'none' : 'reject' });
