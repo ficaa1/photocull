@@ -120,10 +120,9 @@
     const proposed=bindingVariants(command,bindings,defaults);
     return commands.filter(c=>c.id!==id&&overlaps(command,c)&&bindingVariants(c,shortcuts(c,custom),!Object.hasOwn(custom,c.id)).some(v=>proposed.includes(v)));
   }
-  function matches(command,event,custom={},platform='web') {
+  function matches(command,event,custom={},platform='web',key=eventKey(event)) {
     const changed=Object.hasOwn(custom,command.id);
     if(!changed&&command.primaryModifier&&(platform==='darwin'?!event.metaKey:platform!=='web'&&!event.ctrlKey))return false;
-    let key=eventKey(event);
     if(!changed)for(const mod of command.allowModifiers||[])key=key?.replace(mod+'+','');
     return shortcuts(command,custom).some(k=>variants(normalize(k),!changed&&command.ignoreShift).includes(key)) || !changed && command.codes?.includes(event.code) && (event.ctrlKey||event.metaKey) && !event.altKey;
   }
@@ -152,9 +151,18 @@
   function create({actions,context,custom=()=>({}),enabled=()=>true,onRun=()=>{},platform='web'}) {
     const commands=table.map(row=>({...row,enabled:()=>enabled(row),run:event=>actions[row.id]?.(event)}));
     return {commands,execute(id,event={}){const c=commands.find(c=>c.id===id);if(!c||!active(c,context())||!c.enabled())return false;const input=typeof event.preventDefault==='function'?event:{...event,preventDefault(){}};const result=c.run(input);onRun(c);return result??true;},
-      dispatch(event,{typing=false,button=false}={}){if(event.defaultPrevented)return false;const key=eventKey(event);if(!key)return false;
-        const command=commands.find(c=>active(c,context())&&(!typing||c.typing)&&(!button||event.ctrlKey||event.metaKey||!['Space','Enter'].includes(event.key===' '?'Space':event.key))&&c.enabled()&&matches(c,event,custom(),platform));
-        if(!command)return false;event.preventDefault();this.execute(command.id,event);return true;},
+      dispatch(event, { typing = false, button = false } = {}) {
+        if (event.defaultPrevented || button && !event.ctrlKey && !event.metaKey && [' ', 'Space', 'Enter'].includes(event.key)) return false;
+        const key = eventKey(event);
+        if (!key) return false;
+        const current = context(), bindings = custom();
+        const command = commands.find(c => (!typing || c.typing) && active(c, current) &&
+          matches(c, event, bindings, platform, key) && c.enabled());
+        if (!command) return false;
+        event.preventDefault();
+        this.execute(command.id, event);
+        return true;
+      },
       search(query,recent=[]){return commands.map(c=>({command:c,score:fuzzy(query,c.title+' '+c.category)+(query?0:Math.max(0,10-recent.indexOf(c.id))*(recent.includes(c.id)?1:0))})).filter(r=>r.score>0).sort((a,b)=>b.score-a.score).map(r=>r.command);}};
   }
   const api={table,create,normalize,eventKey,shortcuts,conflicts,validateCustom,migrateCustom,fuzzy,variants,matches,loupeAction,active};

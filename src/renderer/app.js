@@ -4,6 +4,7 @@ const state = { deleting: false, session: null, selected: null, marked: new Set(
   generation: 0, previewRevision: 0, showOriginal: false, proposals: [], proposalsLoading: false, proposalsBusy: false, proposalWarning: '', pendingSaves: 0, saveError: false, busy: false, settings: { autoAdvance: true, recursive: false, autoOpenCards: true, colors: [], naming: { template: '{filename}', text: '', start: 1 } }, settingsReady: false, colorFilter: '', devices: [], deviceError: '', autoOpened: new Set(), copy: { running: false, destination: null, copiedTo: null } };
 let toastTimer, metadataTimer, framePending = false, handoffUsageKey = '', handoffUsageGeneration = 0;
 const gridNodes = new Map(), filmNodes = new Map();
+let displayedItems = [];
 const culling = { metadata:new Map(), jobs:new Map(), scores:new Map(), bursts:[], byId:new Map(), expanded:new Set(), epoch:0, paused:false, running:false };
 let metadataIndex;
 let survey, burstPrompt=null, tether=null;
@@ -57,7 +58,7 @@ const loupe = PhotoCullLoupe.create({ api: Object.create(api, { previewStatus: {
     zoomPercent: $('zoom-percent'), zoomLevel: $('zoom-level'), navigator: $('navigator'), navigatorImage: $('navigator-image'), navigatorView: $('navigator-view'),
     navigatorPanel: $('navigator-panel'), navigatorDock: $('navigator-dock'), navigatorOverlay: $('navigator-overlay'), navigatorZoom: $('navigator-zoom'), inspector: $('inspector') },
   imageUrl: (item, kind, extra = '') => item.testShot ? item.url : api.imageUrl(state.session.id, item.id, kind, `&d=${item.developRevision || 0}&edit=${item.externalEdit ? 1 : 0}&v=${state.previewRevision}${state.showOriginal ? '&original=1' : ''}${item.contentRev ? `&cr=${item.contentRev}` : ''}${extra}`),
-  context: () => ({ session: state.session, items: state.session ? filtered() : [], mode: photoStage() ? 'review' : state.mode, revision: state.previewRevision, original: state.showOriginal, fullscreen: state.fullscreen }),
+  context: () => ({ session: state.session, items: displayedItems, mode: photoStage() ? 'review' : state.mode, revision: state.previewRevision, original: state.showOriginal, fullscreen: state.fullscreen }),
   settings: () => state.settings,
   onLoaded: item => { if (!item.testShot) void loadMetadata(item); },
   onClickZoomChange: async percent => { try { state.settings = await api.settings({ zoomPercent: percent }); } catch (error) { toast(error.message); } },
@@ -257,7 +258,13 @@ function initUpdater({ api, $, toast, getTether, confirmInstall, isBusy, setBusy
 }
 const updater = api.desktop && initUpdater({ api, $, toast, getTether: () => tether, confirmInstall: message => confirm(message),
   isBusy: workspaceBusy, setBusy });
-function photo() { return state.session?.items.find(i => i.id === state.selected); }
+let photoIndex = -1;
+function photo() {
+  const items = state.session?.items;
+  if (!items || !state.selected) return;
+  if (items[photoIndex]?.id !== state.selected) photoIndex = items.findIndex(item => item.id === state.selected);
+  return items[photoIndex];
+}
 function selection() { return state.marked.size > 1 ? filtered().filter(i => state.marked.has(i.id)) : photo() ? [photo()] : []; }
 function resetSelection() { state.marked = new Set(state.selected ? [state.selected] : []); state.anchor = state.selected; }
 function viewKey() { return JSON.stringify([state.filter, state.query, state.colorFilter, state.metadataFilters, tether?.viewedFolder()]); }
@@ -444,10 +451,12 @@ function render(reset = false) {
   $('original-toggle').hidden = !state.session?.items.some(i=>i.externalEdit) || state.mode==='develop';
   $('original-toggle').textContent = state.showOriginal ? 'Show External edits (\\)' : 'Show originals (\\)';
   $('original-toggle').setAttribute('aria-pressed',String(state.showOriginal));
+  // Navigation and preview preparation share the photo order until the next full render.
   const items = filtered();
+  displayedItems = items;
   $('start-slideshow').disabled = state.busy || state.deleting || !items.length;
-  if (!items.some(i => i.id === state.selected)) state.selected = items[0]?.id ?? null;
   const visible = new Set(items.map(i => i.id)), hadMarked = state.marked.size > 0;
+  if (!visible.has(state.selected)) state.selected = items[0]?.id ?? null;
   state.marked = new Set([...state.marked].filter(id => visible.has(id)));
   if (hadMarked && state.selected) state.marked.add(state.selected);
   if (reset) resetSelection();
@@ -479,7 +488,6 @@ function render(reset = false) {
   renderBulkActions();
   if (deletePrompt && (state.session?.id !== deletePrompt.session || viewKey() !== deletePrompt.view || !sameIds(deletePrompt.ids))) hideDeletePrompt();
   renderSelection();
-  renderCulling();
   renderProposals();
   if (state.mode === 'grid') requestGrid();
 }
@@ -543,19 +551,19 @@ function renderSelection() {
   developView.sync({ mode: state.mode, session: state.session, photo: item });
   syncProof();
   tether?.selectionChanged();
+  renderCulling();
   $('image-details').hidden = !item; $('inspector-empty').hidden = !!item;
   if (!item) {
     for (const button of document.querySelectorAll('.decision-bar button, #color-labels button')) button.disabled = true;
     state.generation++; if (testShot()) showTestShot(); else loupe.clear(); if (state.fullscreen) void setFullscreen(false); return;
   }
-  const items = filtered(), index = items.findIndex(i => i.id === item.id);
+  const items = displayedItems, index = items.indexOf(item);
   // Keeps the photo on screen and those prepared ahead in the direction of travel; cancels obsolete work.
   if(state.mode!=='compare')void api.focus(state.session.id, [item.id, ...loupe.select(items, index)]).catch(() => {});
   $('photo-name').textContent = item.externalEdit && !state.showOriginal ? `Edited in ${editorName(item.editedBy)} · ${item.name}` : item.name;
   $('photo-size').textContent = `${fileSize(item.size)}${item.paired ? ' · RAW + JPEG pair' : ''}`;
   $('format-badge').textContent = item.raw ? item.paired ? 'RAW + JPEG' : 'RAW' : item.name.split('.').pop().toUpperCase();
   $('image-position').textContent = `${index + 1} / ${items.length}`;
-  renderCulling();
   $('previous').disabled = index <= 0; $('next').disabled = index >= items.length - 1;
   $('detail-name').textContent = item.name;
   $('detail-result').querySelector('.sidebar-label').textContent = `Edited in ${editorName(item.editedBy)}`; $('detail-result-edit').textContent = `Edit in ${editorName(item.editedBy)} again`;
@@ -751,7 +759,7 @@ function gridLayout() {
 }
 function renderGrid() {
   if (state.mode !== 'grid' || $('grid').hidden) return;
-  const viewport = $('grid'), container = $('grid-content'), items = stackItems(filtered());
+  const viewport = $('grid'), container = $('grid-content'), items = stackItems(displayedItems);
   const { columns, width, rowHeight } = gridLayout();
   container.style.height = `${Math.ceil(items.length / columns) * rowHeight}px`;
   const first = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - 1) * columns;
@@ -883,7 +891,8 @@ function select(id, event = {}) {
 }
 function navigate(delta, extend = false) {
   if(state.mode==='compare'){survey.swap(delta<0?-1:1);return;}
-  const items = state.mode==='grid' ? stackItems(filtered()) : filtered(), index = items.findIndex(i => i.id === state.selected);
+  const items = state.mode === 'grid' ? stackItems(displayedItems) : displayedItems;
+  const index = items.indexOf(photo());
   const next = items[Math.max(0, Math.min(items.length - 1, index + delta))];
   if (next) select(next.id, { shiftKey: extend });
 }
@@ -2427,6 +2436,7 @@ function regroupBursts() {
   culling.byId.clear();for(const burst of culling.bursts)for(const id of burst.ids)culling.byId.set(id,burst);
 }
 function stackItems(items) {
+  if (!culling.byId.size) return items;
   const allowed=new Set(items.map(i=>i.id)),seen=new Set();
   return items.filter(item=>{const b=culling.byId.get(item.id);if(!b || culling.expanded.has(b.id))return true;if(seen.has(b.id))return false;
     const representative=b.ids.includes(state.selected) && allowed.has(state.selected) ? state.selected : b.ids.find(id=>allowed.has(id));

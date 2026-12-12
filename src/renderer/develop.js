@@ -692,8 +692,9 @@
     toggleBefore() { if (!this.info || this.editingFrame()) return;this.finishSpeedEdit(false);if(this.split){this.split=false;this.splitButton.setAttribute('aria-pressed','false');this.clearWipe();} if(this.saved?.edited){this.toggleResult();return;} this.queue.invalidate(); this.before=!this.before; this.beforeButton.setAttribute('aria-pressed',String(this.before)); this.render(); }
     setFocus(focus,enabled) {this.focusOverlay.set(focus,enabled);this.drawFocus();}
     drawFocus() {
+      if (!this.active || this.image.hidden) return this.focusOverlay.draw(null, false);
       const r=this.image.getBoundingClientRect(),b=this.frameBox.getBoundingClientRect();
-      this.focusOverlay.draw({left:r.left-b.left,top:r.top-b.top,width:r.width,height:r.height},!this.image.hidden && this.active);
+      this.focusOverlay.draw({left:r.left-b.left,top:r.top-b.top,width:r.width,height:r.height});
     }
     setSplit(value) {this.splitPosition=Math.min(100,Math.max(0,value));this.wipe.style.left=`${this.splitPosition}%`;this.wipe.setAttribute('aria-valuenow',String(Math.round(this.splitPosition)));this.wipeImage.style.clipPath=`inset(0 ${100-this.splitPosition}% 0 0)`;}
     toggleSplit() {
