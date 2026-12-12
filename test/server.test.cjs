@@ -79,7 +79,14 @@ test('the server trash keeps the path inside its root, never overwrites, and pur
 });
 
 test('focus scores rank sharp detail above blur and weight the focus point', () => {
-  const pattern = (w, h, at) => { const data = Buffer.alloc(w * h * 3, 128); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (at(x, y)) data.fill((x + y) % 2 ? 240 : 20, (y * w + x) * 3, (y * w + x) * 3 + 3); return data; };
+  const pattern = (w, h, at, contrast = 110) => {
+    const data = Buffer.alloc(w * h * 3, 128);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (at(x, y)) {
+      const i = (y * w + x) * 3;
+      data.fill(128 + ((x + y) % 2 ? contrast : -contrast), i, i + 3);
+    }
+    return data;
+  };
   const [w, h] = [96, 64];
   const sharp = pattern(w, h, () => true);
   const blurred = Buffer.from(sharp);
@@ -92,9 +99,24 @@ test('focus scores rank sharp detail above blur and weight the focus point', () 
   }
   assert.ok(measure(w, h, sharp, 3) > measure(w, h, blurred, 3) * 4);
   assert.equal(measure(w, h, Buffer.alloc(w * h * 3, 128), 3), 0);
-  const centre = pattern(100, 100, (x, y) => x >= 43 && x < 57 && y >= 43 && y < 57);
-  assert.ok(measure(100, 100, centre, 3, { x: 0.5, y: 0.5, width: 0.2, height: 0.2 }) > measure(100, 100, centre, 3) * 2);
+  const subject = pattern(160, 100, (x, y) => x >= 28 && x < 52 && y >= 38 && y < 62, 30);
+  const background = pattern(160, 100, x => x >= 80);
+  const left = { x: 0.25, y: 0.5, width: 0.025, height: 0.025 };
+  assert.ok(measure(160, 100, subject, 3) < measure(160, 100, background, 3));
+  assert.ok(measure(160, 100, subject, 3, left) > measure(160, 100, background, 3, left));
+  assert.ok(measure(160, 100, subject, 3, { ...left, x: 0.75 }) < measure(160, 100, background, 3, { ...left, x: 0.75 }));
   assert.throws(() => measure(1, 1, Buffer.alloc(3), 3), /too small/);
+});
+
+test('focus ranking prefers defined edges to a soft preview with grain', () => {
+  const w = 160, h = 100, sharp = Buffer.alloc(w * h * 3), soft = Buffer.alloc(sharp.length);
+  let seed = 82;
+  for (let i = 0; i < w * h; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    sharp.fill(i % 16 < 8 ? 105 : 145, i * 3, i * 3 + 3);
+    soft.fill(117 + 2 * Math.abs(i % 16 - 8) + (seed >>> 27) - 16, i * 3, i * 3 + 3);
+  }
+  assert.ok(measure(w, h, sharp, 3) > measure(w, h, soft, 3));
 });
 
 test('server sessions stay open per folder and keep their id when the folder is reopened', async t => {

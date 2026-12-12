@@ -99,6 +99,15 @@ test('focus mask marks sharp texture, ignores flat and smoothly graded areas, an
   assert.deepEqual(at(mask, 16, 16), [0, 255, 0, 128]);
   const flat = O.computeFocusMask(image(16, 16, () => [128, 128, 128]), 16, 16);
   assert.equal(flat.count, 0);
+  let seed = 82;
+  const grain = image(160, 96, x => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const level = (x < 80 ? 64 : 192) + (seed >>> 26) - 32;
+    return [level, level, level];
+  });
+  const noisy = O.computeFocusMask(grain, 160, 96);
+  assert.ok(noisy.count < 160 * 96 / 10, 'grain leaves the flat areas mostly unmarked');
+  assert.ok(marked(noisy, 80, 48), 'the edge stays visible');
   const strict = O.computeFocusMask(pixels, w, h, { threshold: 0.5 }), lenient = O.computeFocusMask(pixels, w, h, { threshold: 0.001 });
   assert.ok(strict.count <= mask.count && mask.count <= lenient.count);
   const speck = new Uint8Array(10 * 10); speck[11] = speck[12] = speck[22] = 1;

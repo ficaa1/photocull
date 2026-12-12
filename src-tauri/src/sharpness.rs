@@ -19,8 +19,7 @@ fn cancelled(epoch: u64) -> bool {
     EPOCH.load(Ordering::Relaxed) != epoch
 }
 
-// Variance of a four-neighbour Laplacian on Rec.709 luminance. The focus region
-// gets four times the weight; use at least 12% of each axis for a stable sample.
+// Match detailScore in renderer/culling.js. Three scanlines keep memory independent of height.
 fn measure(
     width: usize,
     height: usize,
@@ -31,35 +30,65 @@ fn measure(
     if width < 3 || height < 3 || pixels.len() != width * height {
         return Err("Preview is too small for focus analysis.".into());
     }
-    let luma = |i: usize| {
-        let p = pixels[i];
-        0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64
+    let bounds = |center: f64, size: f64, length: usize| {
+        let radius = size.max(0.12) / 2.0;
+        let start = (((center - radius) * length as f64).ceil() as usize).clamp(1, length - 2);
+        let end = (((center + radius) * length as f64).floor() as usize).clamp(start, length - 2);
+        start..=end
     };
-    let mut total = 0.0;
-    let mut sum = 0.0;
-    let mut squares = 0.0;
-    for y in 1..height - 1 {
+    let (xs, ys) = focus
+        .map(|(x, y, w, h)| (bounds(x, w, width), bounds(y, h, height)))
+        .unwrap_or((1..=width - 2, 1..=height - 2));
+    let samples = (xs.end() - xs.start() + 1) * (ys.end() - ys.start() + 1);
+    let mut frame = [0_u32; 4 * 255 + 1];
+    let mut region = [0_u32; 4 * 255 + 1];
+    let mut gradients = 0.0;
+    let mut peak = 0;
+    let mut rows = vec![0_i32; width * 3];
+    for (y, line) in pixels.chunks_exact(width).enumerate() {
         if y % 32 == 0 && cancelled(epoch) {
             return Err("Focus analysis cancelled.".into());
         }
+        let offset = (y % 3) * width;
+        for (out, pixel) in rows[offset..].iter_mut().zip(line) {
+            *out = 2126 * pixel[0] as i32 + 7152 * pixel[1] as i32 + 722 * pixel[2] as i32;
+        }
+        if y < 2 {
+            continue;
+        }
+        let prev = &rows[((y - 2) % 3) * width..];
+        let row = &rows[((y - 1) % 3) * width..];
+        let next = &rows[offset..];
+        let in_band = ys.contains(&(y - 1));
         for x in 1..width - 1 {
-            let i = y * width + x;
-            let value =
-                luma(i - 1) + luma(i + 1) + luma(i - width) + luma(i + width) - 4.0 * luma(i);
-            let weight = if focus.is_some_and(|(fx, fy, fw, fh)| {
-                (x as f64 / width as f64 - fx).abs() <= fw.max(0.12) / 2.0
-                    && (y as f64 / height as f64 - fy).abs() <= fh.max(0.12) / 2.0
-            }) {
-                4.0
-            } else {
-                1.0
-            };
-            total += weight;
-            sum += value * weight;
-            squares += value * value * weight;
+            let lap = row[x - 1] + row[x + 1] + prev[x] + next[x] - 4 * row[x];
+            let magnitude = ((lap.abs() + 5000) / 10000) as usize;
+            frame[magnitude] += 1;
+            peak = peak.max(magnitude);
+            if in_band && xs.contains(&x) {
+                region[magnitude] += 1;
+                let dx = (row[x + 1] - row[x - 1]) as f64 / 10000.0;
+                let dy = (next[x] - prev[x]) as f64 / 10000.0;
+                gradients += dx * dx + dy * dy;
+            }
         }
     }
-    Ok((squares / total - (sum / total).powi(2)).max(0.0))
+    let count = (width - 2) * (height - 2);
+    let mut median = 0;
+    let mut cumulative = frame[0] as usize;
+    while cumulative * 2 < count {
+        median += 1;
+        cumulative += frame[median] as usize;
+    }
+    // About two standard deviations of Gaussian noise, capped for uniformly textured areas.
+    let floor = (3.0 * median as f64).min(peak as f64 / 2.0);
+    let (mut edges, mut noise) = (0.0, 0.0);
+    for (i, &hits) in region.iter().enumerate().take(peak + 1) {
+        edges += (i as f64 - floor).max(0.0).powi(2) * hits as f64;
+        noise += (i as f64).min(floor).powi(2) * hits as f64;
+    }
+    // For independent grain the two central differences have 4/20 of the Laplacian's noise power.
+    Ok((edges + (gradients - noise / 5.0).max(0.0) / 2.0) / samples as f64)
 }
 
 #[tauri::command]
@@ -194,21 +223,49 @@ mod tests {
         );
     }
     #[test]
-    fn focus_region_increases_local_detail_weight() {
-        let (w, h) = (100, 100);
-        let mut pixels = vec![[128, 128, 128, 255]; w * h];
-        for y in 43..57 {
-            for x in 43..57 {
-                let v = if (x + y) % 2 == 0 { 240 } else { 20 };
-                pixels[y * w + x] = [v, v, v, 255];
+    fn focus_region_can_outweigh_a_busy_background() {
+        let (w, h) = (160, 100);
+        let mut subject = vec![[128, 128, 128, 255]; w * h];
+        let mut background = subject.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if (28..52).contains(&x) && (38..62).contains(&y) {
+                    let v = if (x / 4) % 2 == 0 { 98 } else { 158 };
+                    subject[y * w + x] = [v, v, v, 255];
+                } else if x >= 80 {
+                    let v = if (x / 4) % 2 == 0 { 18 } else { 238 };
+                    background[y * w + x] = [v, v, v, 255];
+                }
             }
         }
         let epoch = EPOCH.load(Ordering::Relaxed);
-        assert!(
-            measure(w, h, &pixels, Some((0.5, 0.5, 0.2, 0.2)), epoch).unwrap()
-                > measure(w, h, &pixels, None, epoch).unwrap() * 2.0
-        );
+        let score = |pixels: &[[u8; 4]], point| measure(w, h, pixels, point, epoch).unwrap();
+        let left = Some((0.25, 0.5, 0.025, 0.025));
+        let right = Some((0.75, 0.5, 0.025, 0.025));
+        assert!(score(&subject, None) < score(&background, None));
+        assert!(score(&subject, left) > score(&background, left));
+        assert!(score(&subject, right) < score(&background, right));
         assert!(measure(1, 1, &[], None, epoch).is_err());
-        assert!(measure(w, h, &pixels, None, epoch.wrapping_add(1)).is_err());
+        assert!(measure(w, h, &subject, None, epoch.wrapping_add(1)).is_err());
+    }
+
+    #[test]
+    fn defined_edges_outrank_soft_stripes_with_grain() {
+        let (w, h) = (160, 100);
+        let mut seed = 82_u32;
+        let mut sharp = Vec::new();
+        let mut soft = Vec::new();
+        for i in 0_usize..w * h {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a = if i % 16 < 8 { 105 } else { 145 };
+            let b = 117 + 2 * (i % 16).abs_diff(8) as u8 + (seed >> 27) as u8 - 16;
+            sharp.push([a, a, a, 255]);
+            soft.push([b, b, b, 255]);
+        }
+        let epoch = EPOCH.load(Ordering::Relaxed);
+        assert!(
+            measure(w, h, &sharp, None, epoch).unwrap()
+                > measure(w, h, &soft, None, epoch).unwrap()
+        );
     }
 }

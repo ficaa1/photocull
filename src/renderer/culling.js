@@ -65,6 +65,54 @@
     if (!ids.length || ids.some(id=>!Number.isFinite(scores.get(id)))) return null;
     return ids.reduce((a,b)=>scores.get(b)>scores.get(a)?b:a);
   }
+  // Match the native scorer's integer Rec. 709 luma and three scanlines.
+  function detailScore(width, height, data, channels, focus = null) {
+    if (width < 3 || height < 3 || data.length < width * height * channels) throw new Error('Preview is too small for focus analysis.');
+    const frame = new Uint32Array(4 * 255 + 1), region = new Uint32Array(frame.length);
+    const bounds = (center, size, length) => {
+      if (!focus) return [1, length - 2];
+      const radius = Math.max(size, 0.12) / 2;
+      const start = Math.min(length - 2, Math.max(1, Math.ceil((center - radius) * length)));
+      return [start, Math.max(start, Math.min(length - 2, Math.floor((center + radius) * length)))];
+    };
+    const [left, right] = bounds(focus?.x, focus?.width, width);
+    const [top, bottom] = bounds(focus?.y, focus?.height, height);
+    const rows = Array.from({ length: 3 }, () => new Int32Array(width));
+    let gradients = 0, peak = 0;
+    for (let y = 0; y < height; y++) {
+      const next = rows[y % 3];
+      for (let x = 0, p = y * width * channels; x < width; x++, p += channels) {
+        next[x] = 2126 * data[p] + 7152 * data[p + 1] + 722 * data[p + 2];
+      }
+      if (y < 2) continue;
+      const prev = rows[(y - 2) % 3], row = rows[(y - 1) % 3];
+      const inBand = y - 1 >= top && y - 1 <= bottom;
+      for (let x = 1; x < width - 1; x++) {
+        const magnitude = Math.round(Math.abs(row[x-1] + row[x+1] + prev[x] + next[x] - 4 * row[x]) / 10000);
+        frame[magnitude]++;
+        peak = Math.max(peak, magnitude);
+        if (inBand && x >= left && x <= right) {
+          region[magnitude]++;
+          const dx = (row[x+1] - row[x-1]) / 10000, dy = (next[x] - prev[x]) / 10000;
+          gradients += dx * dx + dy * dy;
+        }
+      }
+    }
+    const count = (width - 2) * (height - 2);
+    let median = 0, cumulative = frame[0];
+    while (cumulative * 2 < count) cumulative += frame[++median];
+    // Three median magnitudes approximate two standard deviations of Gaussian noise.
+    // The cap keeps uniformly textured frames measurable.
+    const floor = Math.min(3 * median, peak / 2);
+    let edges = 0, noise = 0;
+    for (let i = 1; i <= peak; i++) {
+      edges += Math.max(0, i - floor) ** 2 * region[i];
+      noise += Math.min(i, floor) ** 2 * region[i];
+    }
+    // For independent grain the two central differences have 4/20 of the Laplacian's noise power.
+    const samples = (right - left + 1) * (bottom - top + 1);
+    return (edges + Math.max(0, gradients - noise / 5) / 2) / samples;
+  }
   function compareState(selected,items) {
     const available=new Set(items.map(i=>i.id)), ids=[...new Set(selected)].filter(id=>available.has(id)).slice(0,4);
     if (ids.length===1) { const i=items.findIndex(item=>item.id===ids[0]),next=items[i+1] || items[i-1];if(next)ids.push(next.id); }
@@ -75,6 +123,6 @@
     for(let i=current+delta;i>=0 && i<ids.length;i+=delta) if(!state.ids.includes(ids[i])) { const next={...state,ids:[...state.ids]};next.ids[state.active]=ids[i];return next; }
     return state;
   }
-  const api={numbers,clamp,orientPoint,normalizeFocus,captureTime,groupBursts,sharpest,compareState,swapCandidate};
+  const api={numbers,clamp,orientPoint,normalizeFocus,captureTime,groupBursts,sharpest,detailScore,compareState,swapCandidate};
   if(typeof module!=='undefined' && module.exports)module.exports=api;else root.PhotoCullCulling=api;
 })(globalThis);

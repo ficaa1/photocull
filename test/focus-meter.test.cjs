@@ -1,7 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const F = require('../src/renderer/focus-meter.js');
-const { measure } = require('../src/sharpness.cjs');
 
 function image(w, h, fill) {
   const data = new Uint8ClampedArray(w * h * 4);
@@ -12,12 +11,11 @@ function image(w, h, fill) {
 test('relative detail is the RMS of the desktop sharpness measure and falls as the pixels soften', () => {
   const sharp = image(48, 32, (x, y) => ((x >> 2) + (y >> 2)) % 2 ? 230 : 20);
   const soft = image(48, 32, (x, y) => 125 + 105 * Math.sin(x * Math.PI / 4) * Math.sin(y * Math.PI / 4));
-  for (const data of [sharp, soft]) {
-    const expected = Math.sqrt(measure(48, 32, data, 4));
-    assert.ok(Math.abs(F.laplacianContrast(data, 48, 32) - expected) <= expected * 1e-6);
-  }
-  assert.ok(F.laplacianContrast(sharp, 48, 32) > 2 * F.laplacianContrast(soft, 48, 32));
-  assert.equal(F.laplacianContrast(image(16, 16, () => 90), 16, 16), 0);
+  // In 12 of 48 interior columns, the Laplacian and the horizontal difference are both 40.
+  const stripes = image(50, 32, x => x % 16 < 8 ? 105 : 145);
+  assert.equal(F.detailContrast(stripes, 50, 32), Math.sqrt((40 ** 2 + 40 ** 2 / 2) / 4));
+  assert.ok(F.detailContrast(sharp, 48, 32) > 2 * F.detailContrast(soft, 48, 32));
+  assert.equal(F.detailContrast(image(16, 16, () => 90), 16, 16), 0);
 });
 
 test('the loupe area is what 1:1 shows around the loupe centre, the same at fit and capped around its middle', () => {
