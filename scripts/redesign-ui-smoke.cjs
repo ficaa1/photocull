@@ -86,6 +86,35 @@ async function main() {
     assert.equal(await page.locator('#toggle-inspector').getAttribute('aria-expanded'), 'false');
     assert.equal(await page.locator('#grid-size').inputValue(), '300');
     checks.push('pane visibility and contact-sheet size persist between launches');
+    await page.setViewportSize({width: 375, height: 720});
+    await page.locator('#toggle-sidebar').click();
+    await page.locator('#toggle-inspector').click();
+    assert.equal(await page.locator('#sources').isVisible(), false, 'Details replaces Sources in a narrow window');
+    assert.equal(await page.locator('#toggle-sidebar').getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('#inspector').isVisible(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#inspector').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'toggle-inspector');
+    await page.keyboard.press('b');
+    await page.locator('[data-filter=pick]').click();
+    assert.equal(await page.locator('#sources').isVisible(), false, 'choosing a view reveals the photos');
+    assert.equal(await page.locator('#view-title').isVisible(), true);
+    assert.equal(await page.locator('#view-title').textContent(), 'Picks');
+    await page.keyboard.press('b');
+    await page.locator('[data-filter=all]').click();
+    const reject = await page.locator('#reject').boundingBox();
+    const rejected = await page.locator('#count-reject').textContent();
+    await page.keyboard.press('b');
+    await page.mouse.click(reject.x + reject.width / 2, reject.y + reject.height / 2);
+    assert.equal(await page.locator('#sources').isVisible(), false);
+    assert.equal(await page.locator('#count-reject').textContent(), rejected, 'dismissing a pane does not flag the photo underneath');
+    await page.locator('#compact-workspace').selectOption('tether');
+    await page.locator('#toggle-sidebar').click();
+    assert.equal(await page.locator('#tether-dock').isVisible(), true);
+    await page.locator('#toggle-inspector').click();
+    assert.equal(await page.locator('#tether-dock').isVisible(), false);
+    await page.locator('#compact-workspace').selectOption('review');
+    checks.push('compact panes switch, close on Escape and dismiss without changing decisions');
     for (const width of [320, 720]) {
       await page.setViewportSize({width, height: 700});
       for (const id of ['open-folder','compact-workspace','output-button','toggle-sidebar','toggle-inspector']) {
