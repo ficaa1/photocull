@@ -28,6 +28,9 @@ async function main() {
     await page.keyboard.press('a');await page.waitForFunction(()=>!document.querySelector('#image-viewport .focus-overlay').hidden);
     const checkBox=async()=>page.evaluate(()=>{const b=document.querySelector('#review-image').getBoundingClientRect(),p=document.querySelector('#image-viewport .focus-box').getBoundingClientRect();return {x:(p.x+p.width/2-b.x)/b.width,y:(p.y+p.height/2-b.y)/b.height};});
     let point=await checkBox();assert.ok(Math.abs(point.x-.68)<.001 && Math.abs(point.y-.42)<.001);checks.push('AF mark matches normalized camera coordinates at Fit');
+    await page.keyboard.press('3');
+    await page.waitForFunction(()=>state.session.items[0].rating===3 && !state.pendingSaves);
+    assert.ok(await page.locator('#burst-keep').isEnabled(), 'Keep sharpest is available after saving a rating');
     await page.keyboard.press('Shift+A');await page.waitForFunction(()=>loupe.view.zoom.mode==='ratio' && !loupe.view.animation);assert.equal(await page.evaluate(()=>loupe.view.zoom.percent),100);assert.ok(Math.abs(await page.evaluate(()=>loupe.view.center.x)-.68)<.001);point=await checkBox();assert.ok(Math.abs(point.x-.68)<.001);
     const viewport=await page.locator('#image-viewport').boundingBox();await page.mouse.move(viewport.x+viewport.width/2,viewport.y+viewport.height/2);await page.mouse.down();await page.mouse.move(viewport.x+viewport.width/2+75,viewport.y+viewport.height/2+30,{steps:5});await page.mouse.up();point=await checkBox();assert.ok(Math.abs(point.x-.68)<.001);checks.push('100% zoom centers AF point and overlay follows pan');
     await page.screenshot({path:path.join(reports,'bonus-focus-loupe-linux.png')});

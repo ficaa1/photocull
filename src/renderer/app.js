@@ -1046,7 +1046,10 @@ async function saveDecision(targets, patch, retryId) {
       if (retryId) render(); else renderBulkActions();
       if ($('export-dialog').open) renderCopyOptions();
     }
-    if (!state.pendingSaves && state.session) setStatus('Saved');
+    if (!state.pendingSaves && state.session) {
+      setStatus('Saved');
+      renderKeepSharpest();
+    }
   }
 }
 
@@ -1278,7 +1281,7 @@ function renderIptc() {
 async function saveIptc(patch) {
   if (savingIptc || !Object.keys(patch).length || guardStageCull()) return;
   const session = state.session, key = editorSelection, focus = document.activeElement;
-  savingIptc = true; state.pendingSaves++; setStatus('Saving…'); renderIptc();
+  savingIptc = true; state.pendingSaves++; setStatus('Saving…'); renderIptc(); renderKeepSharpest();
   try {
     const result = await api.editMetadata(session.id, selection().map(item => item.id), patch);
     if (state.session !== session) return;
@@ -1293,7 +1296,10 @@ async function saveIptc(patch) {
   finally {
     savingIptc = false; state.pendingSaves--; renderIptc();
     if (focus === $('iptc-keyword') && editorSelection === key && document.activeElement === document.body) focus.focus();
-    if (!state.pendingSaves) setStatus(state.saveError ? 'Save failed' : 'Saved', state.saveError);
+    if (!state.pendingSaves) {
+      setStatus(state.saveError ? 'Save failed' : 'Saved', state.saveError);
+      renderKeepSharpest();
+    }
   }
 }
 $('iptc-editor').ontoggle = () => renderIptc();
@@ -2472,13 +2478,17 @@ function addBurstBadges(node,item) {
   if(bestIn(b)===item.id){const star=document.createElement('span');star.className='sharpest-badge';star.append('◆',Object.assign(document.createElement('span'),{className:'badge-label',textContent:' Sharpest'}));star.title='Highest preview sharpness in this burst';badgeRow(node,'top').append(star);}
   badgeRow(node,'top').append(badge);
 }
+function renderKeepSharpest(burst = culling.byId.get(state.selected)) {
+  const disabled = testBlocksCulling() || state.busy || state.deleting || !!state.pendingSaves || !bestIn(burst);
+  $('burst-keep').disabled = burstMenu.keep.disabled = disabled;
+}
 function renderCulling() {
   const burst=culling.byId.get(state.selected),available=!!burst;
   $('burst-context').hidden=!available;$('burst-context').textContent=available?`${burst.ids.indexOf(state.selected)+1}/${burst.ids.length} in burst${bestIn(burst)===state.selected?' · sharpest':''}`:'';
   $('burst-stack').hidden=$('burst-keep').hidden=!available;
   $('burst-stack').textContent=available && culling.expanded.has(burst.id)?'Collapse burst':'Expand burst';
-  $('burst-keep').disabled=testBlocksCulling() || !bestIn(burst) || state.busy || state.deleting || !!state.pendingSaves;
-  burstMenu.stack.textContent=$('burst-stack').textContent;burstMenu.keep.disabled=$('burst-keep').disabled;
+  renderKeepSharpest(burst);
+  burstMenu.stack.textContent=$('burst-stack').textContent;
   applyFocus();
 }
 function toggleBurst(burst=culling.byId.get(state.selected)) {

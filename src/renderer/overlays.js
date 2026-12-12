@@ -89,8 +89,8 @@
     let median = 0, cumulative = histogram[0];
     while (cumulative * 2 < lap.length) cumulative += histogram[++median];
     const noise = Math.min(1.5 * median, peak / 2) / 255;
-    const limit = Math.hypot(clamp(threshold, 0.005, 0.20), noise);
-    const rows = new Float32Array(w * h), mask = new Uint8Array(w * h);
+    threshold = Math.hypot(threshold, noise);
+    const rows = new Float32Array(w * h), mask = new Uint8Array(w * h), limit = clamp(threshold, 0.005, 0.20);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0; for (let d = -2; d <= 2; d++) s += lap[y * w + at(x + d, w - 1)]; rows[y * w + x] = s; }
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0; for (let d = -2; d <= 2; d++) s += rows[at(y + d, h - 1) * w + x]; if (s / 25 >= limit) mask[y * w + x] = 1; }
     suppressSpeckles(mask, w, h, 8);
