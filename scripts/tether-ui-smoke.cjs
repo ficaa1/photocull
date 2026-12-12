@@ -436,8 +436,21 @@ async function main() {
 
     await press('m');
     await page.waitForFunction(() => document.querySelector('#overlay-status').textContent === 'Focus mask on');
-    await waitOverlay('green', n => n > 50);
+    const marked = await waitOverlay('green', n => n > 50);
     assert.equal(await pressed('#tether-stage-mask'), 'true');
+    await page.locator('#tether-aids-popover-btn').click();
+    const threshold = page.locator('#tether-mask-threshold');
+    await threshold.press('End');
+    await waitOverlay('green', n => n === 0);
+    await threshold.press('Home');
+    await waitOverlay('green', n => n > marked);
+    await page.locator('#tether-aids-close').click();
+    await press('ArrowRight');
+    await page.waitForFunction(() => document.querySelector('#tether-histogram-source').textContent === 'DSC_0002.jpg'
+      && tether.layer.analysis && !tether.layer.pending && !tether.layer.dirty);
+    assert.equal(await overlay('green'), 0, 'a uniform photo never inherits the previous photo’s masked edges');
+    await press('ArrowLeft');
+    await waitOverlay('green', n => n > marked);
     await page.locator('#tether-stage-mask').click(); await until(s => !s.composition.mask.shown, '!s.composition.mask.shown');
 
     await press('j');

@@ -54,6 +54,21 @@ node scripts/navigation-benchmark.cjs
 node scripts/navigation-benchmark.cjs --index
 ```
 
+## Focus Mask and Live View
+
+Review sends a photo to a worker once and reuses its detail map while the threshold, color or opacity changes. Switching photos replaces the map. Moving a guide leaves the pixel analysis alone. If the webview cannot run a worker, the renderer still calculates the mask locally.
+
+| Work on one synthetic JPEG | Before | After |
+| --- | ---: | ---: |
+| Change the Focus Mask threshold | 109.6 ms | 51.1 ms |
+| Longest frame interval during a change | 104.2 ms | 17.6 ms |
+| Compute a 1,600 × 1,067 mask from pixels | 86.7 ms | 57.2 ms |
+| Compute peaking for a 960 × 640 frame | 14.6 ms | 8.1 ms |
+
+Run `node scripts/focus-benchmark.cjs` on both checkouts. It generates an image in a temporary directory, then measures the pixel functions in Node.js and the threshold control in headless Chromium. The table shows the median of three paired runs on Linux. Each run used six warmups for the pixel functions and seven for the slider, then 21 samples each.
+
+The slider timing starts at the input event and ends on the first animation frame after the updated mask is drawn. All 63 changes previously had an interval over 50 ms, compared with zero after the change. The pixel timings exclude decoding and display. Both versions marked 17,006 mask pixels and 3,022 peaking pixels on this image. These timings depend on scene detail, CPU load and worker availability.
+
 ## Remaining costs
 
 The first RAW preview still needs metadata discovery, disk reads and JPEG decoding. Render fallback remains much slower and more memory-intensive than embedded previews, so it retains its single-worker gate and persistent render cache. Warm preview reads were already fast; increasing cache complexity for marginal gains was not justified by these measurements. Real large shoots on slower cards, Mac hardware and end-to-end presentation latency need separate profiling.
