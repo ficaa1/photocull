@@ -102,11 +102,12 @@ async function main() {
     assert.equal(await page.locator('#search').inputValue(), 'DSC_0003');
     assert.equal(await page.locator('#view-title').textContent(), 'Unreviewed');
     await page.locator('#close-metadata-filters').click();
-    await page.locator('[data-filter=all]').click(); await page.locator('#search').fill('');
+    await page.locator('[data-filter=all]').click(); await page.locator('#search').fill('DSC_0003 OR DSC_0004');
     await page.locator('#view-title').click();
     await page.keyboard.press('5');
     await page.keyboard.press('p');
     await page.waitForFunction(() => document.querySelector('#count-pick').textContent === '1');
+    assert.equal(await page.locator('#photo-name').textContent(), 'DSC_0004.jpg');
     assert.equal(await page.locator('#count-rated').textContent(), '1');
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => document.querySelector('#count-pick').textContent === '0');
@@ -115,6 +116,9 @@ async function main() {
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('x');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1');
+    assert.equal(await page.locator('#photo-name').textContent(), 'DSC_0004.jpg', 'flagging the last match stays on it');
+    await page.locator('#search').fill('');
+    await page.locator('#view-title').click();
     await page.keyboard.press('Space');
     await page.waitForFunction(() => document.querySelector('#image-viewport').classList.contains('zoomed'));
     await page.keyboard.press('Space');
