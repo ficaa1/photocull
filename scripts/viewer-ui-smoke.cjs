@@ -75,6 +75,19 @@ async function main(){
  await page.keyboard.press('ArrowLeft');await complete();g=await geometry();c=center(g);assert.ok(Math.abs(c.x-kept.x)<.01&&Math.abs(c.y-kept.y)<.01);await page.keyboard.press('Escape');await fit();
  await page.keyboard.press('ArrowRight');await complete();assert.equal(await zoomed(),false);await page.keyboard.press('ArrowLeft');await complete();checks.push('next photo keeps zoom level and relative position; at fit it opens at fit');
 
+ await page.keyboard.press('ArrowRight');await complete();
+ await page.keyboard.press('c');
+ const candidate = page.locator('.compare-pane.active img');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img')?.naturalWidth>0);
+ await page.keyboard.press('z');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img').naturalHeight===3600);
+ await page.keyboard.press('ArrowLeft');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img').alt==='01_landscape.jpg');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img').naturalWidth===3600, null, {timeout:10000});
+ assert.equal((await candidate.boundingBox()).width,3600);
+ checks.push('a new Compare candidate at 100% loads the full image without needing another zoom');
+ await page.keyboard.press('c');await complete();
+
  await page.locator('#fullscreen').click();await page.waitForFunction(()=>document.body.classList.contains('fullscreen-review'));await page.waitForFunction(()=>!document.body.classList.contains('filmstrip-visible'),null,{timeout:6000});assert.ok(await page.evaluate(()=>!!document.fullscreenElement));
  let bounds=await page.locator('#image-stage').boundingBox();const size=page.viewportSize()||await page.evaluate(()=>({width:innerWidth,height:innerHeight}));assert.ok(Math.abs(bounds.width-size.width)<3);assert.ok(Math.abs(bounds.height-size.height)<3);
  await page.mouse.move(size.width/2,size.height-4);await page.waitForFunction(()=>document.body.classList.contains('filmstrip-visible'));await page.waitForTimeout(700);assert.equal(await page.locator('#filmstrip').isVisible(),true);checks.push('native fullscreen fills the display and reveals carousel at bottom edge');
