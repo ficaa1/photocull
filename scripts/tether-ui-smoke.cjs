@@ -843,6 +843,12 @@ async function main() {
     assert.ok(panelArea.x >= canvasArea.x + canvasArea.width || panelArea.y >= canvasArea.y + canvasArea.height || panelArea.x + panelArea.width <= canvasArea.x || panelArea.y + panelArea.height <= canvasArea.y);
     await page.setViewportSize(meterViewport);
     await page.locator('#tether-live-viewport #tether-meter').waitFor({state:'visible'});
+    const nextMeasurement = async () => {
+      await page.evaluate(() => { window.__measured = tether.meter.lastBitmap; });
+      await page.waitForFunction(() => tether.meter.lastBitmap !== window.__measured);
+    };
+    // Samples from the compact viewport cover a different region until the first frame after resize.
+    await nextMeasurement();
     const samples = id => page.evaluate(id => tether.meter.traces.get(id)?.series.values.length ?? 0, id);
     const traces = () => page.evaluate(() => Object.fromEntries([...tether.meter.traces].map(([id, t]) => [id, t.series.values.slice()])));
     const legend = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#tether-meter-legend .tether-meter-trace')].map(li => [li.dataset.trace, { value: li.querySelector('.tether-meter-value').textContent, peak: li.classList.contains('at-peak') }])));
@@ -860,8 +866,7 @@ async function main() {
     const fitSamples = await samples('Loupe');
     // Read at the first measurement after switching to 1:1: a cleared trace would hold one sample.
     await page.locator('#tether-live-loupe').click();
-    await page.evaluate(() => { window.__measured = tether.meter.lastBitmap; });
-    await page.waitForFunction(() => tether.meter.lastBitmap !== window.__measured);
+    await nextMeasurement();
     const oneToOne = await liveBox('#tether-meter-region');
     near(oneToOne, { x: oneToOne.w / 2 - seen.width / oneToOne.dpr / 2, y: oneToOne.h / 2 - seen.height / oneToOne.dpr / 2, width: seen.width / oneToOne.dpr, height: seen.height / oneToOne.dpr }, 'loupe outline at 1:1');
     assert.ok(await samples('Loupe') > fitSamples, 'fit and 1:1 measure the same pixels, so the trace carries on');
