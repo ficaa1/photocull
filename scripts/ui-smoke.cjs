@@ -455,8 +455,16 @@ async function main() {
     await page.waitForFunction(() => !!state.session?.items.length);
     await page.locator('[data-filter=unreviewed]').click();
     await page.keyboard.press('p');
+    const remaining = await page.locator('#count-unreviewed').textContent();
     await page.keyboard.press('Control+a');
     await page.keyboard.press('x');
+    await page.getByText('Review complete', { exact: true }).waitFor();
+    const footer = page.locator('.statusbar');
+    const undo = footer.getByRole('button', { name: 'Undo', exact: true });
+    assert.ok(await undo.isVisible(), 'Undo remains available after the last visible photo leaves the view');
+    await undo.click();
+    await page.waitForFunction(count => document.querySelector('#count-unreviewed').textContent === count, remaining);
+    await footer.getByRole('button', { name: 'Redo', exact: true }).click();
     await page.getByText('Review complete', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Show 1 pick', exact: true }).click();
     assert.equal(await page.locator('#view-title').textContent(), 'Picks');

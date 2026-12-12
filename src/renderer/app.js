@@ -1383,6 +1383,8 @@ $('search').onkeydown = event => {
 document.querySelectorAll('.filter').forEach(button => { button.onclick = () => {
   state.filter = button.dataset.filter; if (state.filter === 'external') setMode('grid'); $('grid').scrollTop = 0; render(true);
 }; });
+$('undo').onclick = () => commands.execute('undo');
+$('redo').onclick = () => commands.execute('redo');
 $('previous').onclick = () => navigate(-1); $('next').onclick = () => navigate(1);
 $('pick').onclick = () => decide({ flag: photo()?.flag === 'pick' ? 'none' : 'pick' });
 $('reject').onclick = () => decide({ flag: photo()?.flag === 'reject' ? 'none' : 'reject' });
@@ -1789,6 +1791,8 @@ function renderBulkActions() {
   $('trash-restore').hidden = !loaded || state.filter !== 'trash' || !trashed;
   $('empty-trash').hidden = !loaded || state.filter !== 'trash' || !trashed;
   $('trash-restore').disabled = $('empty-trash').disabled = locked;
+  $('history-actions').hidden = !loaded || testBlocksCulling();
+  $('undo').disabled = $('redo').disabled = locked || outstandingDecisions.size > 0;
 }
 
 function scopeItems(scope) {

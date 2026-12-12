@@ -281,7 +281,7 @@
         <div class="decision-bar">
           <div class="photo-name"><strong id="photo-name"></strong><span id="photo-size" class="subtle small"></span></div>
           <div id="rating" class="rating" aria-label="Star rating"></div>
-          <div class="flag-buttons"><button id="pick" class="button decision"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4m0 0c4-4 9 4 14 0v10c-5 4-10-4-14 0"/></svg><span>Pick</span><kbd>P</kbd></button><button id="reject" class="button decision"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg><span>Reject</span><kbd>X</kbd></button><button id="clear" class="clear-button" title="Clear flag (U)" aria-label="Clear flag"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 8M4 4v6h6"/></svg></button></div>
+          <div class="flag-buttons"><button id="pick" class="button decision"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4m0 0c4-4 9 4 14 0v10c-5 4-10-4-14 0"/></svg><span>Pick</span><kbd>P</kbd></button><button id="reject" class="button decision"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg><span>Reject</span><kbd>X</kbd></button><button id="clear" class="clear-button" title="Clear flag (U)" aria-label="Clear flag">Clear</button></div>
         </div>
         <div id="filmstrip" class="filmstrip" aria-label="Nearby photos"></div>
         </div>
@@ -326,7 +326,15 @@
       <button id="tether-arrival-pill" class="tether-arrival-pill" type="button" hidden></button>
       <section id="grid" class="grid-viewport" hidden aria-label="Photo grid"><div id="grid-content" class="grid-content"></div><section id="external-proposals" class="external-proposals" hidden aria-label="Proposed external edits"><div class="proposal-heading"><h2>Proposed matches <span id="proposal-count"></span></h2><div class="proposal-actions"><button id="proposal-accept-all" class="button" type="button">Accept all</button><button id="proposal-reject-all" class="button quiet" type="button">Reject all</button></div></div><p id="proposal-status" class="subtle small" role="status"></p><div id="proposal-list" class="proposal-list"></div></section></section>
       <div id="unsaved-decisions" aria-live="polite" hidden></div>
-      <footer class="statusbar"><span id="save-status"><span class="status-dot"></span> Ready</span><span id="preview-status"></span><label id="grid-size-control" class="grid-size-control" title="Thumbnail size" hidden><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-5 4 4 4-5 5 6"/></svg><input id="grid-size" type="range" min="160" max="320" step="5" value="205" aria-label="Thumbnail size"></label></footer>
+      <footer class="statusbar">
+        <span id="save-status"><span class="status-dot"></span> Ready</span>
+        <span id="preview-status"></span>
+        <label id="grid-size-control" class="grid-size-control" title="Thumbnail size" hidden><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-5 4 4 4-5 5 6"/></svg><input id="grid-size" type="range" min="160" max="320" step="5" value="205" aria-label="Thumbnail size"></label>
+        <div id="history-actions" role="group" aria-label="Edit history" hidden>
+          <button id="undo" class="button quiet" type="button">Undo</button>
+          <button id="redo" class="button quiet" type="button">Redo</button>
+        </div>
+      </footer>
     </main>
     <aside id="inspector" class="inspector">
       <div id="meter-inspector-slot"></div>
