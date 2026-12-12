@@ -787,7 +787,10 @@ dialog details > summary:hover { color: var(--text); }
 .focus-overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 3; }
 .focus-box { position: absolute; border: 1.5px solid #9fe3b4; box-shadow: 0 0 0 1px #000a, inset 0 0 0 1px #000a; border-radius: 2px; }
 #burst-dialog { max-width: 480px; }
-#burst-summary { color: var(--text-2); margin-top: 0; overflow-wrap: anywhere; }
+#burst-dialog[open] { display: flex; flex-direction: column; max-height: calc(100dvh - 24px); }
+#burst-summary { color: var(--text-2); margin: 0; overflow-wrap: anywhere; }
+.burst-warning { display: block; margin-top: var(--s1); color: var(--warn); font-weight: 500; }
+.burst-note { margin: 0; }
 #burst-changes { list-style: none; max-height: 42vh; overflow: auto; overscroll-behavior: contain; margin: var(--s3) 0; padding: 0; }
 #burst-changes li { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 2px var(--s3); padding: var(--s2) 0; }
 #burst-changes li + li { border-top: 1px solid var(--line); }
@@ -801,8 +804,16 @@ dialog details > summary:hover { color: var(--text); }
 .burst-area { font-size: var(--fs-s); }
 @media (max-width: 480px) {
   #burst-dialog { width: calc(100vw - 24px); padding: var(--s4); font-size: var(--fs-l); }
-  #burst-dialog .button { min-height: 44px; flex: 1; }
   #burst-changes li { grid-template-columns: 62px minmax(0, 1fr) auto; column-gap: var(--s2); }
+}
+@media (max-width: 480px), (pointer: coarse) {
+  #burst-dialog .button { min-height: 44px; flex: 1; }
+}
+@media (max-height: 480px) {
+  #burst-dialog { max-width: 560px; padding: var(--s3); }
+  #burst-dialog .dialog-header { margin-bottom: var(--s1); }
+  #burst-changes { margin-block: var(--s1); }
+  #burst-dialog .dialog-actions { margin-top: var(--s2); padding-top: var(--s2); }
 }
 .compare { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--s2); padding: 0 0 var(--s2); }
 .compare-bar { display: flex; align-items: center; gap: var(--s3); font-size: var(--fs-s); color: var(--text-2); }

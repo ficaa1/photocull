@@ -2543,6 +2543,18 @@ function promptKeepSharpest() {
   const proposed = id => id === best ? 'pick' : 'reject';
   const changes = burst.ids.filter(id => byId.get(id).flag !== proposed(id));
   $('burst-summary').textContent = `Pick ${byId.get(best).name} and reject the other ${quantity(burst.ids.length - 1, 'frame')}. ${quantity(changes.length, 'flag')} will change.`;
+  const picks = changes.filter(id => byId.get(id).flag === 'pick').length;
+  const visible = new Set(filtered().map(item => item.id));
+  const hidden = changes.filter(id => !visible.has(id)).length;
+  if (picks || hidden) {
+    const warning = document.createElement('span');
+    warning.className = 'burst-warning';
+    const notes = [];
+    if (picks) notes.push(`${quantity(picks, 'existing pick')} will be rejected.`);
+    if (hidden) notes.push(`${quantity(hidden, 'change')} outside this view.`);
+    warning.textContent = notes.join(' ');
+    $('burst-summary').append(warning);
+  }
   const labels = { none: 'Unflagged', pick: 'Pick', reject: 'Reject' };
   const ranked = [...burst.ids].sort((a, b) => culling.scores.get(b) - culling.scores.get(a));
   $('burst-changes').replaceChildren(...ranked.map(id => {
