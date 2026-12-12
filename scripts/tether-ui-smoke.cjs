@@ -457,6 +457,7 @@ async function main() {
     await page.evaluate(id => select(id), originalSelection);
     await page.locator('#tether-warning-low').fill('200'); await page.locator('#tether-warning-low').dispatchEvent('change');
     assert.notEqual(await page.locator('#tether-composition-status').textContent(), '', 'low ≥ high is rejected with a message');
+    await page.evaluate(() => tether.flush());
     const warning = (await settings()).composition.warning;
     assert.deepEqual([warning.shown, warning.high, warning.low], [true, 180, 5]);
     await page.locator('#tether-aids-close').click(); await page.locator('#tether-aids-drawer').waitFor({ state: 'hidden' });
