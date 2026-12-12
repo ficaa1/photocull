@@ -117,11 +117,13 @@
 
   function computeHistogram(rgba, w, h) {
     const r = new Uint32Array(256), g = new Uint32Array(256), b = new Uint32Array(256), luma = new Uint32Array(256), total = w * h;
+    const maxChannel = new Uint32Array(256);
     for (let i = 0, p = 0; i < total; i++, p += 4) {
       r[rgba[p]]++; g[rgba[p + 1]]++; b[rgba[p + 2]]++;
+      maxChannel[Math.max(rgba[p], rgba[p + 1], rgba[p + 2])]++;
       luma[Math.round(0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2])]++;
     }
-    return { r, g, b, luma, total };
+    return { r, g, b, luma, maxChannel, total };
   }
 
   // The reference image fits its anchor (the crop when following it), then scales and offsets by anchor fractions.

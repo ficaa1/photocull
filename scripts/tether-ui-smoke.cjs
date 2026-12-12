@@ -446,6 +446,15 @@ async function main() {
     await page.locator('#tether-aids-popover-btn').click();
     await page.locator('#tether-warning-high').fill('180'); await page.locator('#tether-warning-high').dispatchEvent('change');
     await waitOverlay('red', n => n > 50);
+    // The warm JPEG has a red channel near 155 and luma near 134.
+    await page.locator('#tether-warning-high').fill('145'); await page.locator('#tether-warning-high').dispatchEvent('change');
+    await page.evaluate(() => select(state.session.items.find(i => i.name === 'DSC_0002.jpg').id));
+    await page.waitForFunction(() => document.querySelector('#tether-histogram-source').textContent === 'DSC_0002.jpg');
+    const clipping = page.locator('#tether-histogram-clip');
+    assert.equal(await clipping.textContent(), 'Highlights 100.0% · Shadows 0%');
+    await page.locator('#tether-warning-high').fill('180'); await page.locator('#tether-warning-high').dispatchEvent('change');
+    assert.equal(await clipping.textContent(), 'Highlights 0% · Shadows 0%');
+    await page.evaluate(id => select(id), originalSelection);
     await page.locator('#tether-warning-low').fill('200'); await page.locator('#tether-warning-low').dispatchEvent('change');
     assert.notEqual(await page.locator('#tether-composition-status').textContent(), '', 'low ≥ high is rejected with a message');
     const warning = (await settings()).composition.warning;
