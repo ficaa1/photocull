@@ -1316,6 +1316,7 @@
       if (!this.layer) return;
       const c = this.composition();
       this.layer.setConfig(c); this.liveLayer.setConfig(c);
+      this.renderClipping();
       this.syncReviewCrop();
       this.renderComposition();
     }
@@ -1820,10 +1821,18 @@
     paintInspectorHistogram(hist, source) {
       const canvas = $('tether-inspector-histogram');
       $('tether-histogram-source').textContent = source; $('tether-histogram-source').title = source;
+      this.inspectorHistogram = hist;
       if (!hist?.total) { canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height); $('tether-histogram-clip').textContent = ''; return; }
       this.drawHistogram(canvas, hist);
+      this.renderClipping();
+    }
+    renderClipping() {
+      const hist = this.inspectorHistogram;
+      if (!hist?.total) return;
       const w = this.composition().warning || {}, high = w.high ?? 250, low = w.low ?? 5;
-      let over = 0, under = 0; for (let i = 0; i < 256; i++) { if (i >= high) over += hist.luma[i]; if (i <= low) under += hist.luma[i]; }
+      let over = 0, under = 0;
+      for (let i = high; i < 256; i++) over += hist.maxChannel[i];
+      for (let i = 0; i <= low; i++) under += hist.maxChannel[i];
       const pct = n => !n ? '0%' : n / hist.total < 0.001 ? '<0.1%' : `${(n / hist.total * 100).toFixed(1)}%`;
       $('tether-histogram-clip').textContent = `Highlights ${pct(over)} · Shadows ${pct(under)}`;
     }

@@ -26,7 +26,7 @@ class RawRenderCache {
       const files = this.paths(item, precision);
       try {
         const [info, stat] = await Promise.all([fs.readFile(files.info, 'utf8').then(JSON.parse), fs.stat(files.file)]);
-        if (stat.size === 0) continue;
+        if (stat.size === 0 || info.bytes && stat.size !== info.bytes) continue;
         // Mark as used so least-recently-used pruning keeps renders in use.
         const now = new Date();
         for (const file of [files.file, files.info]) void fs.utimes(file, now, now).catch(() => {});
@@ -43,7 +43,7 @@ class RawRenderCache {
     } catch (e) { if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e; return null; }
   }
 
-  async get(item, full = false, priority = 100) {
+  async get(item, full = false, priority = 100, { orientation, reference } = {}) {
     if (this.closed) throw new Error('Preview service is closing.');
     const cached = await this.cached(item, full);
     if (cached) { this.stats.renderCacheHits++; return cached; }
@@ -71,12 +71,14 @@ class RawRenderCache {
           throw Object.assign(new Error('This RAW changed. Reopen its folder before rendering.'), { code: 'SOURCE_CHANGED' });
         }
         this.stats.renders++;
-        const result = await this.render(item.path, temp, { halfSize: !full, timeoutMs: this.timeoutMs, signal: controller.signal });
+        const result = await this.render(item.path, temp, { halfSize: !full, orientation, reference, timeoutMs: this.timeoutMs, signal: controller.signal });
         const after = await fs.stat(item.path);
         if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw Object.assign(new Error('This RAW changed while rendering. Reopen its folder.'), { code: 'SOURCE_CHANGED' });
-        const info = { source: full ? 'Rendered RAW · full size' : 'Rendered RAW · half size',
-          type: 'rendered', width: result.width, height: result.height, orientation: result.orientation || 1,
-          decoder: DECODER_ID, precision: full ? 'full' : 'half', created: new Date().toISOString() };
+        const precision = full ? 'full' : 'half';
+        const label = result.matched ? 'RAW · camera match' : 'Rendered RAW';
+        const info = { source: `${label} · ${precision} size`,
+          type: 'rendered', format: result.format, bytes: result.bytes, width: result.width, height: result.height, orientation: result.orientation || 1,
+          decoder: DECODER_ID, precision, created: new Date().toISOString() };
         await fs.rename(temp, files.file);
         await atomicWrite(files.info, JSON.stringify(info));
         await fs.rm(this.failurePath(item), { force: true });

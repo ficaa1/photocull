@@ -541,7 +541,7 @@
       <label class="toggle-row desktop-only"><input type="checkbox" id="auto-open-cards"> Open camera cards automatically</label>
       <label class="toggle-row" title="Off (Lightroom's default): the clicked point stays under the pointer"><input type="checkbox" id="zoom-click-center"> Zoom clicked point to center</label>
       <div class="field-row"><label for="write-sidecars">Write XMP sidecars</label><select id="write-sidecars"><option value="except-cards">Except camera cards</option><option value="never">Never</option></select></div>
-      <div class="field-row desktop-only"><label for="raw-rendering">RAW rendering</label><select id="raw-rendering"><option value="missing">Missing previews</option><option value="small">Missing or small previews</option><option value="off">Off</option></select></div>
+      <div class="field-row desktop-only"><label for="raw-rendering">RAW rendering</label><select id="raw-rendering"><option value="missing">Missing previews or zoom detail</option><option value="small">Missing or small previews</option><option value="off">Off</option></select></div>
       <div class="field-row desktop-only"><label for="preview-cache-limit">Preview cache</label><select id="preview-cache-limit"><option value="1">Up to 1 GB</option><option value="2">Up to 2 GB</option><option value="5">Up to 5 GB</option><option value="10">Up to 10 GB</option></select></div>
       <div class="field-row cache-row desktop-only"><span id="preview-cache-usage" class="subtle">Checking…</span><button id="preview-cache-clear" class="button" type="button">Clear preview cache</button></div>
       <label class="toggle-row desktop-only"><input type="checkbox" id="default-jpeg"> Copy companion JPEGs</label>
@@ -571,17 +571,19 @@
     <p id="settings-status" class="subtle small" role="status"></p>
     <div class="settings-footer"><button id="settings-folder" class="text-button desktop-only">Open settings folder</button><button id="settings-cancel" class="button">Cancel</button><button id="settings-save" class="button primary">Save</button></div>
   </dialog>
-  <dialog id="delete-dialog" class="delete-dialog">
+  <dialog id="delete-dialog" class="delete-dialog" aria-labelledby="delete-title">
     <div class="dialog-header"><h2 id="delete-title">Delete rejected photos</h2><button class="close-dialog" aria-label="Close">×</button></div>
-    <p id="delete-scope" class="subtle"></p>
-    <div class="delete-mode" role="radiogroup" aria-label="Delete mode">
-      <label><input type="radio" name="delete-mode" value="trash" id="delete-mode-trash"><span>Move to Trash</span></label>
-      <label><input type="radio" name="delete-mode" value="permanent" id="delete-mode-permanent"><span>Delete permanently</span></label>
+    <div id="delete-options">
+      <p id="delete-scope" class="subtle"></p>
+      <div class="delete-mode" role="radiogroup" aria-label="Delete mode">
+        <label><input type="radio" name="delete-mode" value="trash" id="delete-mode-trash"><span>Move to Trash</span></label>
+        <label><input type="radio" name="delete-mode" value="permanent" id="delete-mode-permanent"><span>Delete permanently</span></label>
+      </div>
+      <p id="delete-note" class="subtle small"></p>
     </div>
-    <p id="delete-note" class="subtle small"></p>
-    <div class="copy-actions dialog-actions"><button id="delete-cancel" class="button">Cancel</button><button id="delete-confirm" class="button danger">Delete</button></div>
-    <p id="delete-status" class="subtle small" role="status" aria-live="polite"></p>
+    <p id="delete-status" role="status"></p>
     <pre id="delete-results" hidden></pre>
+    <div class="copy-actions dialog-actions"><button id="delete-cancel" class="button">Cancel</button><button id="delete-confirm" class="button danger">Delete</button></div>
   </dialog>
   <div id="delete-prompt" class="delete-prompt" role="alertdialog" aria-live="assertive" hidden><span id="delete-prompt-text"></span><span class="delete-prompt-keys"><kbd>Enter</kbd> delete · any other key cancels</span><span class="delete-prompt-buttons"><button id="delete-prompt-cancel" class="button" type="button">Cancel</button><button id="delete-prompt-confirm" class="button danger" type="button">Delete</button></span></div>
   <dialog id="tether-start-dialog" aria-labelledby="tether-start-title">

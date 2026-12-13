@@ -125,6 +125,14 @@ async function main() {
     checks.push('navigation, switching views, auto-advance and undo reveal the current thumbnail without fighting manual scroll');
     await page.setViewportSize({width: 1280, height: 800});
     await page.evaluate(async () => syncSettings(await api.settings({writeSidecars:'never'})));
+    let rejectOnce = false;
+    await page.route('**/rpc*', async route => {
+      if (rejectOnce && route.request().postDataJSON()?.method === 'decide') {
+        rejectOnce = false;
+        return route.fulfill({json:{ok:false,error:'Disk full'}});
+      }
+      return route.continue();
+    });
     const emptyFolder = path.join(dataRoot, 'empty');
     await fs.mkdir(path.join(emptyFolder, 'child'), { recursive: true });
     await fs.copyFile(path.join(photos, '001_photo.JPG'), path.join(emptyFolder, 'child', 'nested.jpg'));
@@ -136,14 +144,7 @@ async function main() {
     await page.locator('.film-card').nth(2).click();
     await page.locator('#image-viewport').focus();
     const firstName = await page.locator('#photo-name').textContent();
-    let rejectOnce = true;
-    await page.route('**/rpc*', async route => {
-      if (rejectOnce && route.request().postDataJSON()?.method === 'decide') {
-        rejectOnce = false;
-        return route.fulfill({json:{ok:false,error:'Disk full'}});
-      }
-      return route.continue();
-    });
+    rejectOnce = true;
     await page.keyboard.press('p');
     const failure = page.locator('#unsaved-decisions');
     await failure.waitFor();

@@ -10,7 +10,9 @@ Run `npm ci`, `npm test`, `npm run test:ui`, `node scripts/develop-ui-smoke.cjs`
 
 ## RAW fallback
 
-`node scripts/prepare-raw-cases.cjs PHOTO_FIXTURE_FOLDER` makes preview-stripped copies after checking that JPEG ranges do not overlap sensor data. Set `PHOTOCULL_RAW_CASES` to the resulting `photocull-cases` folder for Node tests, or pass it to `raw-ui-smoke.cjs`. This helper is specific to the documented Sony fixture, not a general RAW editor.
+`node scripts/prepare-raw-cases.cjs PHOTO_FIXTURE_FOLDER` makes preview-stripped copies after checking that JPEG ranges do not overlap sensor data. It accepts a Sony preview and thumbnail with or without a separate `JpgFromRaw`. Set `PHOTOCULL_RAW_CASES` to the resulting `photocull-cases` folder for Node tests, or pass it to `raw-ui-smoke.cjs`. Set `PHOTOCULL_RAW_FIXTURE` to the intact disposable ARW to check embedded preview extraction.
+
+Run `node scripts/viewer-ui-smoke.cjs - REPORT_FOLDER SONY_FIXTURE_FOLDER` with a disposable `sample-01.ARW`. For a full-frame a7 III capture, it checks that the camera preview gives way to 24 MP of matched RAW detail at 100%. The smoke copies only the ARW, so a companion JPEG cannot mask the result.
 
 ## Tether Hot Folder
 

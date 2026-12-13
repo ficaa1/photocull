@@ -30,6 +30,9 @@ async function main(){
  let g=await geometry(),v=await viewport();const clicked=at(v,.65,.5),under=photoPoint(g,clicked);
  await clickImage();await complete();assert.equal(await zoomed(),true);assert.equal(await page.locator('#zoom-percent').inputValue(),'100');g=await geometry();assert.equal(g.width,3600);assert.equal(g.height,2400);checks.push('click-to-zoom uses full image pixel dimensions');
  samePoint(g,photoPoint(g,clicked),under,'clicked point under cursor');assert.equal(await level(),'100%');checks.push('click zoom keeps the clicked photo point under the cursor (Lightroom default)');
+ const dpr=await page.evaluate(()=>devicePixelRatio);
+ for (const offset of [g.left,g.top]) assert.ok(Math.abs(offset*dpr-Math.round(offset*dpr))<.01,'100% must align the image with device pixels');
+ checks.push('off-center 100% zoom lands on whole device pixels');
  const before=g;await page.mouse.move(v.x+v.width*.5,v.y+v.height*.5);await page.mouse.down();await page.mouse.move(v.x+v.width*.5+110,v.y+v.height*.5+65,{steps:8});await page.mouse.up();g=await geometry();assert.ok(Math.abs(g.left-before.left-110)<2);assert.ok(Math.abs(g.top-before.top-65)<2);assert.equal(await zoomed(),true);assert.equal(await page.locator('#zoom-percent').inputValue(),'100');checks.push('drag pans without toggling fit');
  await page.mouse.move(v.x+v.width*.5,v.y+v.height*.5);await page.mouse.down();await page.mouse.move(v.x+v.width*.5+3,v.y+v.height*.5+2,{steps:3});await page.mouse.up();await settled();assert.equal(await zoomed(),false);await clickImage();await complete();assert.equal(await zoomed(),true);checks.push('a press moving under 4 px is still a click');
  await page.mouse.move(v.x+5,v.y+5);await page.mouse.down();await page.mouse.move(v.x+5+5000,v.y+5+5000,{steps:6});await page.mouse.up();g=await geometry();assert.ok(Math.abs(g.left)<1&&Math.abs(g.top)<1,'pan is clamped at the top-left edge');checks.push('panning is clamped so the photo never leaves the view');
@@ -75,6 +78,19 @@ async function main(){
  await page.keyboard.press('ArrowLeft');await complete();g=await geometry();c=center(g);assert.ok(Math.abs(c.x-kept.x)<.01&&Math.abs(c.y-kept.y)<.01);await page.keyboard.press('Escape');await fit();
  await page.keyboard.press('ArrowRight');await complete();assert.equal(await zoomed(),false);await page.keyboard.press('ArrowLeft');await complete();checks.push('next photo keeps zoom level and relative position; at fit it opens at fit');
 
+ await page.keyboard.press('ArrowRight');await complete();
+ await page.keyboard.press('c');
+ const candidate = page.locator('.compare-pane.active img');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img')?.naturalWidth>0);
+ await page.keyboard.press('z');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img').naturalHeight===3600);
+ await page.keyboard.press('ArrowLeft');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img').alt==='01_landscape.jpg');
+ await page.waitForFunction(()=>document.querySelector('.compare-pane.active img').naturalWidth===3600, null, {timeout:10000});
+ assert.equal((await candidate.boundingBox()).width,3600);
+ checks.push('a new Compare candidate at 100% loads the full image without needing another zoom');
+ await page.keyboard.press('c');await complete();
+
  await page.locator('#fullscreen').click();await page.waitForFunction(()=>document.body.classList.contains('fullscreen-review'));await page.waitForFunction(()=>!document.body.classList.contains('filmstrip-visible'),null,{timeout:6000});assert.ok(await page.evaluate(()=>!!document.fullscreenElement));
  let bounds=await page.locator('#image-stage').boundingBox();const size=page.viewportSize()||await page.evaluate(()=>({width:innerWidth,height:innerHeight}));assert.ok(Math.abs(bounds.width-size.width)<3);assert.ok(Math.abs(bounds.height-size.height)<3);
  await page.mouse.move(size.width/2,size.height-4);await page.waitForFunction(()=>document.body.classList.contains('filmstrip-visible'));await page.waitForTimeout(700);assert.equal(await page.locator('#filmstrip').isVisible(),true);checks.push('native fullscreen fills the display and reveals carousel at bottom edge');
@@ -91,7 +107,27 @@ async function main(){
  await page.evaluate(()=>Promise.all([setFullscreen(true),setFullscreen(false),setFullscreen(true),setFullscreen(false)]));
  assert.equal(await page.evaluate(()=>state.fullscreen),false);assert.equal(await page.evaluate(()=>!!document.fullscreenElement),false);
  const sidebar=await page.locator('#settings-open').boundingBox(),vp=await viewport();assert.ok(vp.x>sidebar.x+sidebar.width,'normal review stays beside the sidebar after rapid fullscreen toggles');checks.push('rapid fullscreen requests finish at the last target with native state and layout in sync');
- if(process.argv[4]){await page.keyboard.press('ArrowRight');await complete();await page.locator('#zoom-percent').selectOption('100');await complete();g=await geometry();assert.ok(g.natural>6000);assert.equal(await page.locator('#camera-preview').isVisible(),true);assert.match(await page.locator('#camera-preview').getAttribute('title'),/embedded/);checks.push('real Sony RAW zoom selects a full-size representation labelled "Camera preview"');await page.keyboard.press('Escape');await fit();}
+ if(process.argv[4]){
+  const {exiftool}=req('exiftool-vendored');
+  const tags=await exiftool.readRaw(path.join(photos,'04_camera.ARW'),{readArgs:['-fast','-Model','-ExifImageWidth','-ExifImageHeight']}).finally(()=>exiftool.end());
+  await page.keyboard.press('Escape');await fit();
+  await page.keyboard.press('ArrowRight');await complete();
+  await page.locator('#camera-preview').waitFor();
+  await page.locator('#zoom-percent').selectOption('100');await complete();await settled();
+  const size=await page.locator('#review-image').evaluate(img=>[img.naturalWidth,img.naturalHeight].sort((a,b)=>a-b));
+  if(tags.Model==='ILCE-7M3'&&Number(tags.ExifImageWidth)===6000&&Number(tags.ExifImageHeight)===4000){
+   assert.deepEqual(size,[4000,6000]);
+   await page.waitForFunction(()=>document.querySelector('#preview-source').textContent.includes('camera match'));
+   assert.equal(await page.locator('#camera-preview').isVisible(),false);
+   checks.push('Sony a7 III zoom switches from the embedded JPEG to matched sensor detail');
+  }else{
+   assert.ok(size[1]>6000);
+   assert.equal(await page.locator('#camera-preview').isVisible(),true);
+   assert.match(await page.locator('#camera-preview').getAttribute('title'),/embedded/);
+   checks.push('real Sony RAW zoom selects a full-size representation labelled "Camera preview"');
+  }
+  await page.keyboard.press('Escape');await fit();
+ }
 
  // Settings → General → Zoom clicked point to center.
  await page.locator('#settings-open').click();await page.locator('#zoom-click-center').check();await page.locator('#settings-save').click();await page.waitForFunction(()=>!document.querySelector('#settings-dialog').open);

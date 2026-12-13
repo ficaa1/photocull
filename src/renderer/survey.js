@@ -142,10 +142,25 @@
       record.rating.disabled=!item;record.rating.setAttribute('aria-label',item ? `Rating for ${item.name}` : 'Rating');
       if(!item) {record.image.removeAttribute('src');record.image.alt='';record.view.setVisible(false);PhotoCullPresentation.filename(record.name, 'Incoming');return;}
       record.image.alt=item.name;
-      record.image.onload=()=>{if(request!==record.request)return;record.view.setSource({width:record.image.naturalWidth,height:record.image.naturalHeight});record.view.setVisible(true);};
-      record.image.onerror=()=>{if(request===record.request){record.previewUnavailable=true;this.refresh();}};record.image.src=this.host.url(item,'preview');
+      const current = () => request === record.request && this.panes.includes(record);
+      record.view.setVisible(false);
+      record.view.setSource(null);
+      record.image.onload = () => {
+        if (!current()) return;
+        if (!record.view.exact) record.view.setSource({width: record.image.naturalWidth, height: record.image.naturalHeight});
+        record.view.setVisible(true);
+        this.ensureResolution(record);
+      };
+      record.image.onerror = () => {
+        if (current()) { record.previewUnavailable = true; this.refresh(); }
+      };
+      record.image.src = this.host.url(item, 'preview');
       const session=this.host.session();
-      void this.host.api.previewStatus(session,id,'preview').then(status=>{if(request===record.request && this.panes.includes(record) && status.size)record.view.setSource(status.size,true);}).catch(()=>{});
+      void this.host.api.previewStatus(session, id, 'preview').then(status => {
+        if (!current() || !status.size || record.view.exact) return;
+        record.view.setSource(status.size, true);
+        this.ensureResolution(record);
+      }).catch(()=>{});
       void this.host.metadata(id).then(()=>{if(this.panes.includes(record))this.refresh();}).catch(()=>{});
     }
     activate(index) {const id=this.panes[index]?.id ?? this.state.ids[index];this.state.active=index;if(id)this.host.activate(id);this.refresh();}
@@ -163,9 +178,25 @@
       if(this.syncing)return;const pane=this.panes[index];if(!pane)return;
       if(this.state.linked) {this.syncing=true;try{for(const p of this.panes)if(p!==pane)p.view.set({...pane.view.zoom},{center:{...pane.view.center}});}finally{this.syncing=false;}}
       for(const p of this.panes) {
-        if(!p.id || p.kind==='full' || Math.max(p.view.box().width,p.view.box().height)*p.view.dpr()<=2560)continue;
-        p.kind='full';const request=p.request,probe=new Image(),url=this.host.url(this.host.item(p.id),'full');probe.onload=()=>{if(this.panes.includes(p) && request===p.request){p.image.src=url;p.view.setSource({width:probe.naturalWidth,height:probe.naturalHeight},true);}};probe.src=url;
+        this.ensureResolution(p);
       }
+    }
+    ensureResolution(pane) {
+      if (!pane.id || pane.kind === 'full' || !pane.view.source) return;
+      const box = pane.view.box(), item = this.host.item(pane.id);
+      const kind = PhotoCullLoupe.neededKind(Math.max(box.width, box.height) * pane.view.dpr(), item, pane.view.zoom.mode);
+      if (kind === 'preview' || kind === pane.kind) return;
+      pane.kind = kind;
+      const request = pane.request, probe = new Image(), url = this.host.url(item, kind);
+      probe.onload = () => {
+        if (!this.panes.includes(pane) || request !== pane.request || pane.kind !== kind) return;
+        const source = pane.view.source;
+        if (!pane.view.exact || Math.max(probe.naturalWidth, probe.naturalHeight) > Math.max(source.width, source.height)) {
+          pane.view.setSource({width: probe.naturalWidth, height: probe.naturalHeight}, kind === 'full' || pane.view.exact);
+        }
+        pane.image.src = url;
+      };
+      probe.src = url;
     }
     swap(delta) {
       if (this.shortlist.length) { this.turnPage(delta); return; }

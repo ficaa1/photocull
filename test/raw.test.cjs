@@ -51,7 +51,7 @@ test('gallery pruning preserves shared slideshow RAW renders and queued contact 
   }
   const image = await picture(32, 32), active = Promise.withResolvers(), release = Promise.withResolvers();
   const queued = new Set(), waiting = Promise.withResolvers();
-  const previews = service(t, cache, { exif: extractor(), render: async (file, output) => {
+  const previews = service(t, cache, { rendering: 'small', exif: extractor({ PreviewImage: await picture(1616, 1080) }), render: async (file, output) => {
     if (file === item.path) { active.resolve(); await release.promise; }
     await fs.writeFile(output, image); return { width: 32, height: 32 };
   }, onState: e => {
@@ -72,6 +72,7 @@ test('gallery pruning preserves shared slideshow RAW renders and queued contact 
   previews.focus([]); previews.visible([]);
   release.resolve();
   const [, , bytes, , result] = await Promise.all([first, shared, slide, obsolete, sheet]);
+  assert.equal(await previews.peek(items[2], 'full'), null, 'navigation must not cache a canceled zoom as a failed upgrade');
   assert.equal((await sharp(bytes).metadata()).format, 'jpeg');
   assert.deepEqual(result.warnings, []);
 });
@@ -87,11 +88,59 @@ test('multiple embedded JPEG/TIFF representations choose adequate sizes without 
   assert.equal(exif.calls.filter(tag => tag === 'ThumbnailTIFF').length, 1);
 });
 
-test('render gate, small-preview upgrade, full-size rendering, and cached renders across restart', async t => {
+test('a7 III zoom keeps the embedded color and resolves sensor bars in the corrected portrait frame', async t => {
+  const { dir, cache } = await setup(t), file = path.join(dir, 'ramp.ARW');
+  // The lens moves this strip to rows 1000–1080 in the rotated camera JPEG.
+  await fs.writeFile(file, require('./fixtures/bayer-chart.cjs')(6024, 4024, x =>
+    900 + 2 * x + (x >= 1037 && x < 1116 ? (x % 6 < 3 ? -2100 : 2100) : 0)));
+  const item = { id: 'ramp', raw: true, path: file, fingerprint: 'ramp' };
+  const row = Buffer.alloc(1616 * 3);
+  for (let x = 0; x < 1616; x++) {
+    const level = Math.round(x * 120 / 1615);
+    row.set([25 + level, 50 + level, 70 + level], x * 3);
+  }
+  const preview = await sharp(Buffer.alloc(row.length * 1080, row), { raw: { width: 1616, height: 1080, channels: 3 } }).jpeg({ quality: 95 }).toBuffer();
+  const exif = extractor({ PreviewImage: preview });
+  exif.readRaw = async () => ({ Model: 'ILCE-7M3', ImageWidth: 6000, ImageHeight: 4000, Orientation: 6, PreviewImage: '(Binary data)',
+    DistortionCorrection: 1, DistortionCorrParams: '16 0 32 64 96 128 160 192 224 256 288 320 352 384 416 448 480' });
+  const previews = service(t, cache, { exif });
+  await previews.get(item, 'preview');
+  assert.equal(previews.info(item).type, 'embedded');
+  const zoom = await previews.get(item, 'full');
+  const { width, height } = await sharp(zoom).metadata();
+  assert.deepEqual([width, height], [4000, 6000]);
+  const strip = async top => sharp(zoom).extract({ left: 1984, top, width: 32, height: 16 }).raw().toBuffer();
+  const flat = await strip(1500);
+  assert.ok(flat.every((v, i) => Math.abs(v - [55, 80, 100][i % 3]) < 6), 'the quarter tone should retain the camera color');
+  const detail = await strip(1004);
+  const green = detail.filter((v, i) => i % 3 === 1);
+  assert.ok(Math.max(...green) - Math.min(...green) > 24, 'resolve the narrow bars absent from the preview');
+  assert.match(previews.info(item, 'full').source, /camera match/);
+});
+
+test('default RAW review keeps the fast camera preview and develops missing detail at full size', async t => {
+  const { cache, item } = await setup(t), count = { count: 0 }, preview = await picture(1616, 1080);
+  const p = service(t, cache, { exif: extractor({ PreviewImage: preview }), render: fakeRender(count) });
+  const fit = await sharp(await p.get(item, 'preview')).metadata();
+  assert.deepEqual([fit.width, fit.height], [1616, 1080]); assert.ok(p.info(item).limited);
+  assert.ok((await p.getForPresentation(item, 'full')).equals(preview), 'slideshows keep the camera JPEG');
+  assert.equal(count.count, 0, 'browsing and slideshows use the camera preview');
+  assert.equal(await p.peek(item, 'full'), null, 'a cached small JPEG cannot satisfy a zoom');
+  const zoom = await sharp(await p.get(item, 'full')).metadata();
+  assert.deepEqual([zoom.width, zoom.height], [6000, 4000]);
+  assert.equal(p.info(item, 'full').precision, 'full'); assert.equal(count.count, 1);
+  const fresh = service(t, cache, { exif: extractor(), render: fakeRender(count) });
+  const cached = await fresh.peek(item, 'full');
+  assert.equal((await sharp(cached).metadata()).width, 6000);
+  assert.ok((await fresh.get(item, 'full')).equals(cached));
+  assert.equal(count.count, 1, 'reopening reuses the full-size result');
+  fresh.setPolicy('off');
+  assert.ok((await fresh.get(item, 'full')).equals(preview));
+});
+
+test('small-preview upgrade, full-size rendering, and cached renders across restart', async t => {
   const { cache, item } = await setup(t), count = { count: 0 }, small = await picture(640, 480);
-  const p = service(t, cache, { exif: extractor({ ThumbnailImage: small }), render: fakeRender(count) });
-  await p.get(item, 'preview'); assert.equal(count.count, 0); assert.ok(p.info(item).limited);
-  p.setPolicy('small');
+  const p = service(t, cache, { rendering: 'small', exif: extractor({ ThumbnailImage: small }), render: fakeRender(count) });
   await p.get(item, 'thumb'); assert.equal(count.count, 0, 'thumbnail remains a fast stand-in');
   await p.get(item, 'preview'); assert.equal(count.count, 1); assert.equal(p.info(item).type, 'rendered');
   await p.get(item, 'full'); assert.equal(count.count, 2); assert.equal(p.info(item, 'full').precision, 'full');
@@ -163,6 +212,28 @@ test('close aborts active heavy work and cancels pending renders without blackli
   const active = assert.rejects(p.get(item), /canceled/); await ready;
   const pending = assert.rejects(p.get({ ...item, id: 'other', fingerprint: 'other' }), /closing|superseded/);
   await p.close(); await Promise.all([active, pending]); assert.equal(await p.failure(item), null);
+});
+
+test('full-size Bayer detail keeps fine neutral stripes distinct in one tagged JPEG', async t => {
+  const { dir, cache } = await setup(t), file = path.join(dir, 'bars.DNG');
+  await fs.writeFile(file, require('./fixtures/bayer-chart.cjs')());
+  const item = { id: 'bars', path: file, raw: true, fingerprint: 'chart' };
+  const previews = service(t, cache, {});
+  const jpeg = await previews.get(item, 'full');
+  const metadata = await sharp(jpeg).metadata();
+  assert.deepEqual([metadata.width, metadata.height, metadata.hasProfile], [180, 300, true]);
+  const pixels = await sharp(jpeg).extract({ left: 30, top: 30, width: 120, height: 240 }).raw().toBuffer();
+  let cast = 0, contrast = 0;
+  for (let i = 0; i < pixels.length; i += 3) {
+    const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+    cast += Math.max(r, g, b) - Math.min(r, g, b);
+    const row = Math.floor(i / (120 * 3));
+    contrast += row % 6 < 3 ? -g : g;
+  }
+  assert.ok(cast / (pixels.length / 3) < 5, 'black and white stripes should stay neutral');
+  assert.ok(contrast / (pixels.length / 6) > 200, 'adjacent stripes must remain distinct');
+  const rendered = await previews.renders.cached(item, true);
+  assert.ok(jpeg.equals(await fs.readFile(rendered.file)), 'serve the upright render without another lossy encode');
 });
 
 test('LibRaw worker enforces cancellation and timeout', async t => {

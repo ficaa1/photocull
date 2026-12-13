@@ -38,6 +38,13 @@ test('representations are scaled down, never up, and the best one stands in', ()
   assert.equal(L.chooseRepresentation([{ ...tiny, kind: 'thumb' }, tiny], 1000, 7008).show, tiny);
   assert.equal(L.chooseRepresentation([{ ...tiny, kind: 'thumb' }, tiny], 1000, 7008).adequate, true);
   assert.equal(L.chooseRepresentation([tiny], 7008, 7008, tiny, 'full').adequate, false, 'zooming still asks for the full-size image');
+  const camera = { kind: 'large', width: 1616, height: 1080 };
+  const raw = { raw: true };
+  const fit = L.neededKind(3200, raw, 'fit'), zoom = L.neededKind(6000, raw, 'ratio');
+  assert.equal(fit, 'large'); assert.equal(zoom, 'full');
+  assert.deepEqual(L.chooseRepresentation([camera], 3200, 6000, camera, fit), { show: camera, adequate: true });
+  assert.deepEqual(L.chooseRepresentation([camera], 6000, 6000, camera, zoom), { show: camera, adequate: false });
+  assert.equal(L.chooseRepresentation([camera, full], 6000, 6000, camera, zoom).show, full);
 });
 
 test('"Camera preview" applies to embedded and companion JPEG pixels of RAWs only', () => {

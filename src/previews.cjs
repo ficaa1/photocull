@@ -1,6 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const sharp = require('sharp');
+const { sonyReference } = require('./sony-preview.cjs');
 const { fromExif } = require('./renderer/metadata-filter.js');
 const { ExifTool } = require('exiftool-vendored');
 const { PriorityQueue } = require('./queue.cjs');
@@ -13,7 +14,8 @@ const { orient } = displayPreview;
 
 sharp.concurrency(1);
 sharp.cache({ memory: 48, files: 24, items: 64 });
-const SIZES = { thumb: 400, preview: 2560, full: null };
+// Both unscaled sizes can use a camera JPEG. Only explicit zoom upgrades a small one by default.
+const SIZES = { thumb: 400, preview: 2560, large: null, full: null };
 const POLICIES = ['missing', 'small', 'off'];
 const TAGS = ['JpgFromRaw', 'PreviewImage', 'OtherImage', 'ThumbnailTIFF', 'ThumbnailImage'];
 const RANGES = { JpgFromRaw: ['JpgFromRawStart','JpgFromRawLength'], PreviewImage: ['PreviewImageStart','PreviewImageLength'], ThumbnailImage: ['ThumbnailOffset','ThumbnailLength'] };
@@ -65,7 +67,12 @@ class PreviewService {
   }
   resumeHandoffs(items) { for (const item of items) { this.suspendedHandoffs.delete(item.id); this.invalidatePhoto(item); } }
   baseKey(item) { return hash(`sources-v3:${item.fileId || ''}:${item.path}:${item.fingerprint}`); }
-  key(item, kind) { return hash(`representation-v4-srgb:${this.baseKey(item)}:${kind}:${this.policy}:${this.itemRevisions.get(item.id) || 0}`); }
+  policyFor(item, kind) { return item.raw && kind === 'full' && this.policy === 'missing' ? 'small' : this.policy; }
+  key(item, kind, policy = this.policyFor(item, kind)) {
+    const size = kind === 'large' ? 'full' : kind;
+    const source = item.raw && size !== 'thumb' && policy === 'small' ? this.renders.identity(item) : this.baseKey(item);
+    return hash(`representation-v4-srgb:${source}:${size}:${policy}:${this.itemRevisions.get(item.id) || 0}`);
+  }
   emit(item, status) { this.states.set(item.id, status); this.onState({ id: item.id, ...status }); }
   setInfo(item, kind, info) {
     this.infoByKind.set(`${item.id}:${kind}`, info);
@@ -83,7 +90,7 @@ class PreviewService {
   focus(items) {
     this.focusIds = new Set(items.map(i => i.id));
     const keep = new Set([...this.presenting.keys(), ...this.focusIds]);
-    this.queue.cancelWhere(job => /^(preview|full):/.test(job.key) && !keep.has(job.key.split(':')[1]));
+    this.queue.cancelWhere(job => !job.key.startsWith('thumb:') && !keep.has(job.key.split(':')[1]));
     this.renders.cancelObsolete(new Set([...keep, ...this.visibleIds]));
   }
   visible(items) {
@@ -191,14 +198,14 @@ class PreviewService {
     this.extracting.set(key, job);
     try { return await job; } finally { this.extracting.delete(key); }
   }
-  async rawSource(item, kind = 'preview', priority = 100, rejected = new Set(), policy = this.policy) {
+  async rawSource(item, kind = 'preview', priority = 100, rejected = new Set(), policy = this.policyFor(item, kind)) {
     const inventory = await this.inventory(item);
     const nativeEdge = Math.max(inventory.record.width, inventory.record.height);
-    const edge = kind === 'full' ? nativeEdge ? nativeEdge * .9 : 2560 : SIZES[kind];
-    const full = kind === 'full';
-    if (policy !== 'off' && !rejected.has('rendered') && kind !== 'thumb') {
+    const full = SIZES[kind] === null;
+    const edge = full ? nativeEdge ? nativeEdge * .9 : SIZES.preview : SIZES[kind];
+    if (policy === 'small' && !rejected.has('rendered') && kind !== 'thumb') {
       const cached = await this.renders.cached(item, full);
-      if (cached) { this.renders.stats.renderCacheHits++; return { ...cached, info: { ...cached.info, orientation: inventory.record.orientation || cached.info.orientation } }; }
+      if (cached) { this.renders.stats.renderCacheHits++; return cached; }
     }
     const order = kind === 'thumb' ? ['ThumbnailImage', 'ThumbnailTIFF', 'PreviewImage', 'JpgFromRaw', 'OtherImage'] : TAGS;
     let candidate = chooseCandidate(Object.values(inventory.record.candidates).filter(c => c.status === 'ready' && !rejected.has(c.tag)), edge);
@@ -225,11 +232,12 @@ class PreviewService {
       (!candidate || kind !== 'thumb' && policy === 'small' && Math.max(candidate.width, candidate.height) < edge);
     if (shouldRender) {
       try {
-        const rendered = await this.renders.get(item, full, priority);
-        return { ...rendered, info: { ...rendered.info, orientation: inventory.record.orientation || rendered.info.orientation } };
+        const reference = candidate && await sonyReference(this.exif, item.path, inventory.record, candidate,
+          path.join(this.cacheDir, candidate.name));
+        return await this.renders.get(item, full, priority, { orientation: inventory.record.orientation, reference });
       }
       catch (error) {
-        if (!candidate) throw error;
+        if (!candidate || error.code === 'CANCELED') throw error;
         return { file: path.join(this.cacheDir, candidate.name), info: { ...candidate, limited: true, renderError: error.message } };
       }
     }
@@ -291,7 +299,7 @@ class PreviewService {
   async getForPresentation(item, kind) {
     const ids = new Set([item.schedulingId || item.id, item.id]);
     for (const id of ids) this.presenting.set(id, (this.presenting.get(id) || 0) + 1);
-    try { return await this.get(item, kind, 100); }
+    try { return await this.get(item, item.raw && kind === 'full' ? 'large' : kind, 100); }
     finally {
       for (const id of ids) {
         const remaining = this.presenting.get(id) - 1;
@@ -303,7 +311,8 @@ class PreviewService {
     item = await this.displayItem(item);
     if (this.closed) throw new Error('Preview service is closing.');
     if (!(kind in SIZES)) throw new Error('Unknown preview size.');
-    const key = this.key(item, kind), policy = this.policy, revision = this.revision, itemRevision = this.itemRevisions.get(item.id) || 0;
+    const policy = this.policyFor(item, kind), key = this.key(item, kind, policy);
+    const revision = this.revision, itemRevision = this.itemRevisions.get(item.id) || 0;
     const current = () => revision === this.revision && itemRevision === (this.itemRevisions.get(item.id) || 0);
     const cached = this.memory.get(key);
     if (cached) {

@@ -58,12 +58,16 @@ test('sidecar shutdown drains Move to Selects and commits the Library and shoot 
       ({ itemId } = await call('tether-ingest', [shootId, memberId, claimId, { finalRelPath, bytes }]));
       names.push(finalRelPath);
     }
+    // Establish the unrated sidecar independently of the autosave timer.
+    assert.deepEqual(await call('export-xmp', [session.id]), { written: 1, failures: [] });
     await call('decide', [session.id, itemId, { rating: 4 }]);
     const moved = await call('tether-move', [shootId, session.id, [itemId], 'Capture'], true);
     assert.deepEqual(await exited, [0, null]);
     assert.equal(moved.upserts[0].tetherFolder, 'Selects');
     const xmp = path.parse(names[0]).name + '.xmp';
-    assert.deepEqual(await fs.readdir(capture), []);
+    const backup = xmp + '.photocull-backup';
+    assert.deepEqual(await fs.readdir(capture), [backup]);
+    assert.equal(readXmp(await fs.readFile(path.join(capture, backup), 'utf8')).rating, 0);
     assert.deepEqual((await fs.readdir(selects)).sort(), [...names, xmp].sort());
     assert.deepEqual(await Promise.all(names.map(name => fs.readFile(path.join(selects, name), 'utf8'))), ['raw', 'jpeg']);
     assert.equal(readXmp(await fs.readFile(path.join(selects, xmp), 'utf8')).rating, 4);

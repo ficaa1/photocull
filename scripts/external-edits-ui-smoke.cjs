@@ -17,9 +17,10 @@ async function scenario(bulkAccept) {
     await page.waitForFunction(() => document.querySelector('#count-external').textContent === '1 (10)');
     await page.locator('[data-filter="external"]').click();
     await page.locator('.proposal-card').first().waitFor();
+    await page.locator('.grid-card').waitFor();
     assert.equal(await page.locator('.grid-card').count(), 1);
     assert.equal(await page.locator('.proposal-card').count(), 10);
-    const linked = await page.locator('.grid-card').first().boundingBox(), proposed = await page.locator('#external-proposals').boundingBox();
+    const linked = await page.locator('.grid-card').boundingBox(), proposed = await page.locator('#external-proposals').boundingBox();
     assert.ok(proposed.y >= linked.y + linked.height, 'proposals appear below existing edits');
     await page.evaluate(async () => {
       for (const image of document.querySelectorAll('.proposal-images img')) image.loading = 'eager';

@@ -6,18 +6,10 @@
   const POINTS = [{ id: 'A', color: '#64b9be', dash: [] }, { id: 'B', color: '#dc9959', dash: [5, 3] }, { id: 'C', color: '#b48ce0', dash: [1.5, 2.5] }];
   const LOUPE = { id: 'Loupe', color: '#e6e3da', dash: [] };
 
-  // RMS of a four-neighbour Laplacian on Rec. 709 luma: the square root of src/sharpness.cjs's
-  // measure without its focus weighting, so it tracks the desktop sharpness score.
-  function laplacianContrast(rgba, w, h) {
+  const { detailScore } = typeof module === 'object' && module.exports ? require('./culling.js') : root.PhotoCullCulling;
+  function detailContrast(rgba, w, h) {
     if (w < 3 || h < 3) return 0;
-    const L = new Float32Array(w * h);
-    for (let i = 0, p = 0; i < L.length; i++, p += 4) L[i] = 0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2];
-    let n = 0, sum = 0, squares = 0;
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x, v = L[i - 1] + L[i + 1] + L[i - w] + L[i + w] - 4 * L[i];
-      n++; sum += v; squares += v * v;
-    }
-    return Math.sqrt(Math.max(0, squares / n - (sum / n) ** 2));
+    return Math.sqrt(detailScore(w, h, rgba, 4));
   }
 
   // Whole-pixel box centred on (cx, cy) in frame pixels, kept inside the frame.
@@ -78,7 +70,7 @@
     ratio() { return this.peak > 0 && this.latest !== null ? this.latest / this.peak : null; }
   }
 
-  const api = { POINTS, LOUPE, CAPACITY, laplacianContrast, pointRegion, loupeRegion, regionToView, viewToFrame, nudge, freeSpot, FocusSeries };
+  const api = { POINTS, LOUPE, CAPACITY, detailContrast, pointRegion, loupeRegion, regionToView, viewToFrame, nudge, freeSpot, FocusSeries };
 
   if (typeof document === 'object' && typeof window === 'object') {
     const $ = id => document.getElementById(id), SVG = 'http://www.w3.org/2000/svg';
@@ -152,7 +144,7 @@
         for (const trace of this.sync(v)) {
           const r = trace.region;
           this.ctx.drawImage(v.bitmap, r.x, r.y, r.width, r.height, 0, 0, r.width, r.height);
-          trace.series.push(laplacianContrast(this.ctx.getImageData(0, 0, r.width, r.height).data, r.width, r.height));
+          trace.series.push(detailContrast(this.ctx.getImageData(0, 0, r.width, r.height).data, r.width, r.height));
         }
         this.lastBitmap = v.bitmap;
         const now = performance.now(); this.nextAt = now + Math.max(INTERVAL, (now - started) * 4);

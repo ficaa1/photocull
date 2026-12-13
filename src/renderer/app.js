@@ -290,14 +290,12 @@ function viewedItems() {
   const items = state.session?.items ?? [], folder = tether?.viewedFolder();
   return folder ? items.filter(item => item.tetherFolder === folder) : items;
 }
-function filtered() {
-  return viewedItems().filter(item => {
-    // Trashed photos only appear in the Trash view.
-    const match = state.filter === 'trash' ? item.trashed : !item.trashed && (state.filter === 'all' || state.filter === 'unreviewed' && !reviewed(item) ||
-      state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
-    return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item);
-  });
+function matchesView(item) {
+  const match = state.filter === 'trash' ? item.trashed : !item.trashed && (state.filter === 'all' || state.filter === 'unreviewed' && !reviewed(item) ||
+    state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
+  return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item);
 }
+function filtered() { return viewedItems().filter(matchesView); }
 function imageUrl(item, kind = 'thumb', prefetch = false, original = state.showOriginal) {
   return api.imageUrl(state.session.id, item.id, kind, `&d=${item.developRevision || 0}&edit=${item.externalEdit ? 1 : 0}&v=${state.previewRevision}${original ? '&original=1' : ''}${item.contentRev ? `&cr=${item.contentRev}` : ''}${prefetch ? '&prefetch=1' : ''}`);
 }
@@ -932,12 +930,20 @@ async function decide(patch, target) {
   if (guardStageCull()) return;
   const targets = target ? [target] : state.mode==='compare' ? (photo()?[photo()]:[]) : selection();
   if (!targets.length) return;
-  const items = filtered(), ids = new Set(targets.map(i => i.id)), nextId = nextSurvivor(items, ids)?.id;
+  const moving = 'trashed' in patch;
+  const advance = patch.flag && state.settings.autoAdvance && targets.length === 1 && state.mode !== 'compare';
+  const items = moving || advance ? filtered() : null;
   const saving = saveDecision(targets, patch);
   for (const item of targets) Object.assign(item, patch, { edited: true });
-  if('trashed' in patch)regroupBursts();
-  if ('trashed' in patch || state.mode!=='compare' && targets.length === 1 && patch.flag && state.settings.autoAdvance && nextId) {
-    state.selected = nextId ?? null; resetSelection();
+  if (moving) {
+    regroupBursts();
+    state.selected = nextSurvivor(items, new Set(targets.map(item => item.id)))?.id ?? null;
+    resetSelection();
+  } else if (advance) {
+    const current = targets[0], index = items.indexOf(current);
+    const next = items[index + 1] ?? (matchesView(current) ? current : items[index - 1]);
+    state.selected = next?.id ?? null;
+    resetSelection();
   }
   render();
   await saving;
@@ -1064,7 +1070,10 @@ async function saveDecision(targets, patch, retryId) {
       if (retryId) render(); else renderBulkActions();
       if ($('export-dialog').open) renderCopyOptions();
     }
-    if (!state.pendingSaves && state.session) setStatus('Saved');
+    if (!state.pendingSaves && state.session) {
+      setStatus('Saved');
+      renderKeepSharpest();
+    }
   }
 }
 
@@ -1345,7 +1354,7 @@ function renderIptc() {
 async function saveIptc(patch) {
   if (savingIptc || !Object.keys(patch).length || guardStageCull()) return;
   const session = state.session, key = editorSelection, focus = document.activeElement;
-  savingIptc = true; state.pendingSaves++; setStatus('Saving…'); renderIptc();
+  savingIptc = true; state.pendingSaves++; setStatus('Saving…'); renderIptc(); renderKeepSharpest();
   try {
     const result = await api.editMetadata(session.id, selection().map(item => item.id), patch);
     if (state.session !== session) return;
@@ -1360,7 +1369,10 @@ async function saveIptc(patch) {
   finally {
     savingIptc = false; state.pendingSaves--; renderIptc();
     if (focus === $('iptc-keyword') && editorSelection === key && document.activeElement === document.body) focus.focus();
-    if (!state.pendingSaves) setStatus(state.saveError ? 'Save failed' : 'Saved', state.saveError);
+    if (!state.pendingSaves) {
+      setStatus(state.saveError ? 'Save failed' : 'Saved', state.saveError);
+      renderKeepSharpest();
+    }
   }
 }
 $('iptc-editor').ontoggle = () => renderIptc();
@@ -1789,11 +1801,12 @@ function renderDeleteMode() {
     : mode === 'permanent' ? 'Files are deleted immediately and cannot be recovered.' : `You can restore them from the ${systemTrash}.`;
   $('delete-confirm').textContent = mode === 'trash' ? `Move to ${systemTrash}` : 'Delete permanently';
 }
-// The delete dialog empties either the Rejects view or PhotoCull's Trash.
-let deleteScope = 'reject';
+let deleteReview = null;
 function renderBulkActions() {
   const loaded = !!state.session?.items.length;
-  const rejects = scopeItems('reject').length, trashed = scopeItems('trash').length, locked = testBlocksCulling() || state.busy || state.copy.running || state.deleting;
+  const rejected = scopeItems('reject'), trash = scopeItems('trash');
+  if (deleteReview) checkDeleteReview(deleteReview.scope === 'trash' ? trash : rejected);
+  const rejects = rejected.length, trashed = trash.length, locked = testBlocksCulling() || state.busy || state.copy.running || state.deleting;
   $('delete-rejects').hidden = !loaded || state.filter !== 'reject' || !rejects;
   $('delete-rejects').disabled = locked;
   $('delete-rejects').querySelector('span').textContent = `Delete ${rejects} reject${rejects === 1 ? '' : 's'}`;
@@ -1814,14 +1827,37 @@ function scopeItems(scope) {
 }
 $('delete-rejects').onclick = () => openDeleteDialog('reject');
 $('empty-trash').onclick = () => openDeleteDialog('trash');
+function checkDeleteReview(items) {
+  const { session, files, trash } = deleteReview;
+  if (session === state.session && trash === trashAvailable() && files.size === items.length &&
+      items.every(item => files.has(item.id) && files.get(item.id) === item.fingerprint)) return true;
+  finishDeleteReview('The photo list changed', 'Nothing was deleted. Close this dialog and review the photos again.');
+  return false;
+}
+function finishDeleteReview(title, message) {
+  deleteReview = null;
+  $('delete-title').textContent = title;
+  $('delete-dialog').setAttribute('aria-describedby', 'delete-status');
+  $('delete-options').hidden = $('delete-confirm').hidden = $('delete-confirm').disabled = true;
+  $('delete-status').textContent = message;
+  $('delete-cancel').textContent = 'Close';
+  $('delete-cancel').focus();
+}
 function openDeleteDialog(scope) {
-  if (guardStageCull()) return;
-  const rejects = scopeItems(scope);
-  if (!rejects.length) return;
-  deleteScope = scope;
-  const bytes = rejects.reduce((total, i) => total + i.size, 0), pairs = rejects.filter(i => i.paired).length;
-  $('delete-title').textContent = scope === 'trash' ? `Empty trash · ${plural(rejects.length, 'photo')}` : `Delete ${plural(rejects.length, 'rejected photo')}`;
-  $('delete-scope').textContent = `${fileSize(bytes)}${pairs ? ` · ${plural(pairs, 'RAW + JPEG pair')}` : ''}. Companion JPEGs and XMP sidecars are deleted with them.`;
+  if (guardStageCull() || state.deleting) return;
+  const items = scopeItems(scope);
+  if (!items.length) return;
+  const files = new Map(items.map(item => [item.id, item.fingerprint]));
+  deleteReview = { scope, session: state.session, trash: trashAvailable(), files };
+  $('delete-dialog').setAttribute('aria-describedby', 'delete-scope delete-note');
+  $('delete-options').hidden = $('delete-confirm').hidden = false;
+  $('delete-cancel').textContent = 'Cancel';
+  const bytes = items.reduce((total, i) => total + i.size, 0), pairs = items.filter(i => i.paired).length;
+  $('delete-title').textContent = scope === 'trash' ? `Empty trash · ${plural(items.length, 'photo')}` : `Delete ${plural(items.length, 'rejected photo')}`;
+  const hidden = files.size - filtered().filter(item => files.has(item.id)).length;
+  const summary = fileSize(bytes) + (pairs ? ` · ${plural(pairs, 'RAW + JPEG pair')}` : '');
+  const warning = hidden ? `Includes ${quantity(hidden, 'photo')} hidden by your filters. ` : '';
+  $('delete-scope').textContent = `${summary}. ${warning}Companion JPEGs and XMP sidecars are deleted with them.`;
   $('delete-status').textContent = ''; $('delete-results').hidden = true; $('delete-confirm').disabled = false;
   deleteChoice = deleteMode(); renderDeleteMode(); $('delete-dialog').showModal(); $('delete-cancel').focus();
 }
@@ -1832,16 +1868,17 @@ for (const input of document.querySelectorAll('input[name=delete-mode]')) input.
   try { const saved = await api.settings({ deleteMode: input.value }); if (save === deleteSaves) state.settings = saved; } catch (error) { toast(error.message); }
 };
 $('delete-cancel').onclick = () => $('delete-dialog').close();
+$('delete-dialog').onclose = () => { if (!$('delete-dialog').open) deleteReview = null; };
 $('delete-confirm').onclick = async () => {
-  // Re-read the photos at confirm time; decisions may have changed since the dialog opened.
-  const ids = scopeItems(deleteScope).map(i => i.id);
-  const mode = trashAvailable() ? deleteChoice : 'permanent';
+  if (!deleteReview || !checkDeleteReview(scopeItems(deleteReview.scope))) return;
+  const ids = [...deleteReview.files.keys()], mode = deleteReview.trash ? deleteChoice : 'permanent';
+  deleteReview = null;
   $('delete-confirm').disabled = true; $('delete-status').textContent = mode === 'trash' ? `Moving to the ${systemTrash}…` : 'Deleting…';
   const result = await deletePhotos(ids, mode);
   if (result && !result.failures.length && !result.warning) { $('delete-dialog').close(); return; }
-  $('delete-status').textContent = result ? `${result.deleted.length} deleted · ${result.failures.length} failed${result.warning ? ` · ${result.warning}` : ''}` : 'Nothing was deleted.';
+  const message = result ? `${result.deleted.length} deleted · ${result.failures.length} failed${result.warning ? ` · ${result.warning}` : ''}` : 'Check the folder before trying again.';
+  finishDeleteReview('Check the deletion result', message);
   if (result?.failures.length) { $('delete-results').hidden = false; $('delete-results').textContent = result.failures.map(f => `${f.name}: ${f.reason}`).join('\n'); }
-  $('delete-confirm').disabled = false;
 };
 $('delete-dialog').addEventListener('cancel', event => { if (state.deleting) event.preventDefault(); });
 
@@ -2526,13 +2563,17 @@ function addBurstBadges(node,item) {
   if(bestIn(b)===item.id){const star=document.createElement('span');star.className='sharpest-badge';star.append('◆',Object.assign(document.createElement('span'),{className:'badge-label',textContent:' Sharpest'}));star.title='Highest preview sharpness in this burst';badgeRow(node,'top').append(star);}
   badgeRow(node,'top').append(badge);
 }
+function renderKeepSharpest(burst = culling.byId.get(state.selected)) {
+  const disabled = testBlocksCulling() || state.busy || state.deleting || !!state.pendingSaves || !bestIn(burst);
+  $('burst-keep').disabled = burstMenu.keep.disabled = disabled;
+}
 function renderCulling() {
   const burst=culling.byId.get(state.selected),available=!!burst;
   $('burst-context').hidden=!available;$('burst-context').textContent=available?`${burst.ids.indexOf(state.selected)+1}/${burst.ids.length} in burst${bestIn(burst)===state.selected?' · sharpest':''}`:'';
   $('burst-stack').hidden=$('burst-keep').hidden=!available;
   $('burst-stack').textContent=available && culling.expanded.has(burst.id)?'Collapse burst':'Expand burst';
-  $('burst-keep').disabled=testBlocksCulling() || !bestIn(burst) || state.busy || state.deleting || !!state.pendingSaves;
-  burstMenu.stack.textContent=$('burst-stack').textContent;burstMenu.keep.disabled=$('burst-keep').disabled;
+  renderKeepSharpest(burst);
+  burstMenu.stack.textContent=$('burst-stack').textContent;
   applyFocus();
 }
 function toggleBurst(burst=culling.byId.get(state.selected)) {
