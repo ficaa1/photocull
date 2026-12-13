@@ -76,6 +76,9 @@ test('focus analysis reads the oriented sRGB cache and restores evicted preview 
   assert.ok(source.focus);assert.equal(source.score,null);
   const bytes=await fs.readFile(source.file),metadata=await sharp(bytes).metadata();
   assert.equal(metadata.width,120);assert.equal(metadata.height,180);assert.ok(metadata.hasProfile);
+  const cached = await fs.stat(source.file);
+  await service.source(session.id, item.id);
+  assert.equal((await fs.stat(source.file)).ino, cached.ino, 'analysis reuses the cached JPEG in place');
   await fs.rm(source.file);assert.equal((await service.source(session.id,item.id)).file,source.file);
   assert.deepEqual(await fs.readFile(source.file),bytes);assert.equal(previews.stats.generated,1);
   await service.store(session.id,item.id,source.key,42);assert.equal((await service.source(session.id,item.id)).score,42);

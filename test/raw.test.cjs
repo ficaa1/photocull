@@ -35,7 +35,8 @@ function extractor(images = {}) {
 function fakeRender(counter) {
   return async (_file, output, { halfSize }) => {
     counter.count++; const width = halfSize ? 3000 : 6000, height = halfSize ? 2000 : 4000;
-    await fs.writeFile(output, await picture(width, height)); return { width, height, orientation: 1 };
+    const data = await picture(width, height);
+    await fs.writeFile(output, data); return { width, height, orientation: 1, format: 'jpeg', bytes: data.length };
   };
 }
 function service(t, cache, options) { const p = new PreviewService(cache, options); t.after(() => p.close()); return p; }
@@ -83,7 +84,11 @@ test('multiple embedded JPEG/TIFF representations choose adequate sizes without 
   const p = service(t, cache, { exif, render: fakeRender(count) });
   await p.get(item, 'thumb'); assert.equal(p.info(item, 'thumb').tag, 'ThumbnailTIFF');
   await p.get(item, 'preview'); assert.equal(p.info(item).tag, 'JpgFromRaw');
-  await p.get(item, 'full'); assert.equal(p.info(item, 'full').width, 6000);
+  const before = await p.diskUsage(), jpeg = await p.get(item, 'full');
+  assert.equal(p.info(item, 'full').width, 6000);
+  assert.ok((await p.diskUsage()).bytes - before.bytes < jpeg.length, 'zoom reuses the extracted camera JPEG');
+  const reopened = service(t, cache, { exif, render: fakeRender(count) });
+  assert.ok(jpeg.equals(await reopened.peek(item, 'full')));
   assert.equal(count.count, 0);
   assert.equal(exif.calls.filter(tag => tag === 'ThumbnailTIFF').length, 1);
 });
@@ -190,6 +195,12 @@ test('broken rendered cache regenerates once; broken larger embedded image falls
   const p = service(t, cache, { exif: extractor(), render: fakeRender(count) });
   const result = await p.renders.get(item); await fs.writeFile(result.file, 'broken');
   await p.get(item, 'preview'); assert.equal(count.count, 2); assert.equal(p.info(item).type, 'rendered');
+  const full = await p.get(item, 'full');
+  const render = await p.renders.cached(item, true);
+  await fs.truncate(render.file, Math.floor(full.length / 2));
+  const reopened = service(t, cache, { exif: extractor(), render: fakeRender(count) });
+  assert.ok(await reopened.peek(item, 'full') === null, 'never serve an incomplete cached JPEG');
+  assert.ok(full.equals(await reopened.get(item, 'full'))); assert.equal(count.count, 4);
   const other = service(t, path.join(cache, 'other'), { rendering: 'off', exif: extractor({ JpgFromRaw: Buffer.from('broken'), ThumbnailTIFF: await picture(800, 600, 'tiff') }) });
   await other.get(item, 'preview'); assert.equal(other.info(item).tag, 'ThumbnailTIFF');
 });
@@ -234,6 +245,9 @@ test('full-size Bayer detail keeps fine neutral stripes distinct in one tagged J
   assert.ok(contrast / (pixels.length / 6) > 200, 'adjacent stripes must remain distinct');
   const rendered = await previews.renders.cached(item, true);
   assert.ok(jpeg.equals(await fs.readFile(rendered.file)), 'serve the upright render without another lossy encode');
+  assert.ok((await previews.diskUsage()).bytes < 2 * jpeg.length, 'cache only one copy of the full-size JPEG');
+  const reopened = service(t, cache, {});
+  assert.ok(jpeg.equals(await reopened.peek(item, 'full')), 'cached-only navigation reuses the render after restart');
 });
 
 test('LibRaw worker enforces cancellation and timeout', async t => {

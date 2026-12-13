@@ -44,28 +44,29 @@
   // Sobel gradient of luma; |∇|/4 is 1 for a full black-to-white step.
   function computeFocusPeaking(rgba, w, h, { color = '#ffff00', sensitivity = 0.5 } = {}) {
     const L = lumaPlane(rgba, w, h), mask = new Uint8Array(w * h), threshold = 0.40 + (0.05 - 0.40) * clamp(sensitivity, 0, 1);
+    const minSquared = (4 * threshold) ** 2;
     for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
       const i = y * w + x, a = L[i - w - 1], b = L[i - w], c = L[i - w + 1], d = L[i - 1], f = L[i + 1], g = L[i + w - 1], k = L[i + w], m = L[i + w + 1];
       const gx = c + 2 * f + m - a - 2 * d - g, gy = g + 2 * k + m - a - 2 * b - c;
-      if (Math.hypot(gx, gy) / 4 >= threshold) mask[i] = 1;
+      if (gx * gx + gy * gy >= minSquared) mask[i] = 1;
     }
     return paint(mask, w, h, color, 1);
   }
 
   // Removes 8-connected marked regions smaller than `min` pixels, in place.
   function suppressSpeckles(mask, w, h, min = 8) {
-    const seen = new Uint8Array(w * h), stack = new Int32Array(w * h), region = [];
+    const seen = new Uint8Array(w * h), region = new Int32Array(w * h);
     for (let start = 0; start < mask.length; start++) {
       if (!mask[start] || seen[start]) continue;
-      let top = 0; stack[top++] = start; seen[start] = 1; region.length = 0;
-      while (top) {
-        const i = stack[--top], x = i % w, y = (i - x) / w; region.push(i);
+      let size = 1; region[0] = start; seen[start] = 1;
+      for (let cursor = 0; cursor < size; cursor++) {
+        const i = region[cursor], x = i % w, y = (i - x) / w;
         for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
           const nx = x + dx, ny = y + dy; if ((!dx && !dy) || nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-          const n = ny * w + nx; if (mask[n] && !seen[n]) { seen[n] = 1; stack[top++] = n; }
+          const n = ny * w + nx; if (mask[n] && !seen[n]) { seen[n] = 1; region[size++] = n; }
         }
       }
-      if (region.length < min) for (const i of region) mask[i] = 0;
+      if (size < min) for (let i = 0; i < size; i++) mask[region[i]] = 0;
     }
     return mask;
   }
@@ -84,19 +85,38 @@
   }
 
   // Smoothed luma → |Laplacian| → 5×5 local mean: in-focus texture stands out, noise and soft edges do not.
-  function computeFocusMask(rgba, w, h, { color = '#00ff00', opacity = 0.55, threshold = 0.03 } = {}) {
-    const L = lumaPlane(rgba, w, h), at = (x, max) => x < 0 ? 0 : x > max ? max : x;
-    const horizontal = new Float32Array(w * h), blurred = new Float32Array(w * h), lap = new Float32Array(w * h);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) horizontal[y * w + x] = (L[y * w + at(x - 1, w - 1)] + 2 * L[y * w + x] + L[y * w + at(x + 1, w - 1)]) / 4;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) blurred[y * w + x] = (horizontal[at(y - 1, h - 1) * w + x] + 2 * horizontal[y * w + x] + horizontal[at(y + 1, h - 1) * w + x]) / 4;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      lap[i] = Math.abs(4 * blurred[i] - blurred[at(y - 1, h - 1) * w + x] - blurred[at(y + 1, h - 1) * w + x] - blurred[y * w + at(x - 1, w - 1)] - blurred[y * w + at(x + 1, w - 1)]);
+  function computeFocusMask(rgba, w, h, { color = '#00ff00', opacity = 0.55, threshold = 0.03 } = {}, cache) {
+    const at = (x, max) => x < 0 ? 0 : x > max ? max : x;
+    let lap = cache?.lap;
+    if (!lap) {
+      const L = lumaPlane(rgba, w, h);
+      const horizontal = new Float32Array(w * h), blurred = new Float32Array(w * h);
+      lap = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) horizontal[y * w + x] = (L[y * w + at(x - 1, w - 1)] + 2 * L[y * w + x] + L[y * w + at(x + 1, w - 1)]) / 4;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) blurred[y * w + x] = (horizontal[at(y - 1, h - 1) * w + x] + 2 * horizontal[y * w + x] + horizontal[at(y + 1, h - 1) * w + x]) / 4;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        lap[i] = Math.abs(4 * blurred[i] - blurred[at(y - 1, h - 1) * w + x] - blurred[at(y + 1, h - 1) * w + x] - blurred[y * w + at(x - 1, w - 1)] - blurred[y * w + at(x + 1, w - 1)]);
+      }
+      if (cache) cache.lap = lap;
     }
     threshold = Math.hypot(threshold, focusNoise(lap));
     const rows = new Float32Array(w * h), mask = new Uint8Array(w * h), limit = clamp(threshold, 0.005, 0.20);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0; for (let d = -2; d <= 2; d++) s += lap[y * w + at(x + d, w - 1)]; rows[y * w + x] = s; }
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0; for (let d = -2; d <= 2; d++) s += rows[at(y + d, h - 1) * w + x]; if (s / 25 >= limit) mask[y * w + x] = 1; }
+    for (let y = 0; y < h; y++) {
+      const start = y * w;
+      let sum = 3 * lap[start] + lap[start + at(1, w - 1)] + lap[start + at(2, w - 1)];
+      for (let x = 0; x < w; x++) {
+        rows[start + x] = sum;
+        sum += lap[start + at(x + 3, w - 1)] - lap[start + at(x - 2, w - 1)];
+      }
+    }
+    for (let y = 0; y < h; y++) {
+      const a = at(y - 2, h - 1) * w, b = at(y - 1, h - 1) * w, c = y * w;
+      const d = at(y + 1, h - 1) * w, e = at(y + 2, h - 1) * w;
+      for (let x = 0; x < w; x++) {
+        if ((rows[a + x] + rows[b + x] + rows[c + x] + rows[d + x] + rows[e + x]) / 25 >= limit) mask[c + x] = 1;
+      }
+    }
     suppressSpeckles(mask, w, h, 8);
     return paint(mask, w, h, color, opacity);
   }
@@ -255,7 +275,12 @@
         const c = this.config;
         return this.enabled && !!(c.grid?.shown || c.aspect?.shown || c.overlay?.shown && this.asset || c.mask?.shown && !this.live || c.peaking?.shown && this.live || c.warning?.shown);
       }
-      setConfig(config) { this.config = config || {}; this.analysisKey = ''; this.generation++; this.invalidate(); }
+      setConfig(config) {
+        const previous = this.analysisSettings();
+        this.config = config || {};
+        if (previous !== this.analysisSettings()) { this.analysisKey = ''; this.generation++; }
+        this.invalidate();
+      }
       setEnabled(value) { this.enabled = !!value; this.invalidate(); }
       setAsset(asset) { this.asset = asset; this.invalidate(); }
       setFrame(frame) { this.frame = frame; this.analysisKey = ''; this.invalidate(); }
@@ -294,24 +319,55 @@
         }
         if (!this.pixels || this.pending || this.analysisKey) return;
         const generation = this.generation;
-        const job = this.pending = this.pixels(1600).then(frame => {
+        const job = this.pending = this.pixels(1600).then(async frame => {
           if (generation !== this.generation) return;
-          this.analysisKey = settings; this.analysis = frame ? this.analyze(frame) : null;
+          const mask = frame && this.config.mask?.shown ? await this.reviewMask(frame, this.config.mask) : null;
+          if (generation !== this.generation) return;
+          this.analysisKey = settings; this.analysis = frame ? this.analyze(frame, mask) : null;
           this.onStatus(frame ? '' : 'Pixel analysis is unavailable for this photo.');
         }).catch(error => { if (generation === this.generation) { this.analysis = null; this.analysisKey = settings; this.onStatus('Pixel analysis unavailable: ' + error.message); } })
           .finally(() => { if (this.pending === job) this.pending = null; this.invalidate(); });
       }
-      analyze(frame) {
+      async reviewMask({ data, width, height, key }, options) {
+        if (this.maskWorker !== null) {
+          try {
+            const worker = this.maskWorker ??= new Worker('focus-mask-worker.js');
+            // Only one job is in flight. The histogram still needs the cached source pixels.
+            const result = await new Promise((resolve, reject) => {
+              worker.onmessage = event => resolve(event.data);
+              worker.onmessageerror = reject;
+              worker.onerror = event => { event.preventDefault(); reject(event.error); };
+              const pixels = key && this.maskFrame === key ? null : data;
+              worker.postMessage({ pixels, width, height, options });
+            });
+            this.maskFrame = key;
+            return result;
+          } catch {
+            this.maskWorker?.terminate();
+            this.maskWorker = null;
+          }
+        }
+        return computeFocusMask(data, width, height, options);
+      }
+      analyze(frame, mask) {
         const c = this.config, layers = [];
         try {
-          if (!this.live && c.mask?.shown) layers.push(computeFocusMask(frame.data, frame.width, frame.height, c.mask));
+          if (mask) layers.push(mask);
           if (this.live && c.peaking?.shown) layers.push(computeFocusPeaking(frame.data, frame.width, frame.height, c.peaking));
           if (c.warning?.shown) layers.push(computeExposureWarning(frame.data, frame.width, frame.height, { ...c.warning, zebra: this.live }));
         } catch (error) { this.onStatus(error.message); return null; }
-        this.scratch.width = frame.width; this.scratch.height = frame.height;
-        const ctx = this.scratch.getContext('2d'); ctx.clearRect(0, 0, frame.width, frame.height);
-        const tmp = document.createElement('canvas'); tmp.width = frame.width; tmp.height = frame.height;
-        for (const layer of layers) { tmp.getContext('2d').putImageData(new ImageData(layer.data, layer.width, layer.height), 0, 0); ctx.drawImage(tmp, 0, 0); }
+        // putImageData replaces transparent pixels too. Only a second layer needs compositing.
+        const paintLayer = (canvas, layer) => {
+          if (canvas.width !== frame.width) canvas.width = frame.width;
+          if (canvas.height !== frame.height) canvas.height = frame.height;
+          canvas.getContext('2d').putImageData(new ImageData(layer.data, layer.width, layer.height), 0, 0);
+        };
+        paintLayer(this.scratch, layers[0]);
+        if (layers.length > 1) {
+          const overlay = this.overlayCanvas ||= document.createElement('canvas');
+          paintLayer(overlay, layers[1]);
+          this.scratch.getContext('2d').drawImage(overlay, 0, 0);
+        }
         return { canvas: this.scratch, mask: layers[0]?.count ?? 0 };
       }
       draw(g, dpr, w, h) {

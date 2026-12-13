@@ -8,6 +8,7 @@ const { PriorityQueue } = require('./queue.cjs');
 const { hash } = require('./library.cjs');
 const { atomicWrite } = require('./xmp.cjs');
 const { RawRenderCache } = require('./raw-cache.cjs');
+const { DECODER_ID } = require('./raw-decoder.cjs');
 const { normalizeFocus, captureTime } = require('./renderer/culling.js');
 const displayPreview = require('./display-preview.cjs');
 const { orient } = displayPreview;
@@ -20,6 +21,7 @@ const POLICIES = ['missing', 'small', 'off'];
 const TAGS = ['JpgFromRaw', 'PreviewImage', 'OtherImage', 'ThumbnailTIFF', 'ThumbnailImage'];
 const RANGES = { JpgFromRaw: ['JpgFromRawStart','JpgFromRawLength'], PreviewImage: ['PreviewImageStart','PreviewImageLength'], ThumbnailImage: ['ThumbnailOffset','ThumbnailLength'] };
 const TRANSIENT = new Set(['EIO', 'EACCES', 'EPERM', 'ENOENT', 'ENOSPC']);
+const embeddedName = (key, tag) => `${key}.${tag}.embedded`;
 function touch(...files) {
   const now = new Date();
   for (const file of files) void fs.utimes(file, now, now).catch(() => {});
@@ -179,7 +181,7 @@ class PreviewService {
         if (bytes.length > 64 * 1024 ** 2) throw new Error('Embedded preview exceeds the 64 MB limit.');
         const metadata = await sharp(bytes, { limitInputPixels: 160_000_000 }).metadata();
         if (!['jpeg', 'tiff'].includes(metadata.format) || !metadata.width || !metadata.height) throw new Error('No valid JPEG or TIFF preview.');
-        const name = `${inventory.key}.${tag}.embedded`;
+        const name = embeddedName(inventory.key, tag);
         const info = { status: 'ready', name, tag, format: metadata.format,
           source: tag === 'Companion' ? 'Companion JPEG' : `Embedded ${tag}`,
           type: tag === 'Companion' ? 'companion' : 'embedded', width: metadata.width, height: metadata.height,
@@ -266,6 +268,25 @@ class PreviewService {
     }
     return this.sizes.get(key).catch(() => null);
   }
+  async readCached(item, kind, file) {
+    const details = fs.readFile(file + '.json', 'utf8').then(JSON.parse);
+    const source = item.raw && SIZES[kind] === null ? await details : null;
+    if (source?.type === 'rendered' && source.decoder !== DECODER_ID) throw new Error('Outdated RAW preview.');
+    let shared;
+    if (source?.sharedBytes) {
+      if (source.type === 'rendered') shared = this.renders.paths(item, true);
+      else if (source.tag === 'Companion' || TAGS.includes(source.tag)) {
+        const key = this.baseKey(item);
+        shared = { file: path.join(this.cacheDir, embeddedName(key, source.tag)), info: path.join(this.cacheDir, key + '.inventory.json') };
+      }
+    }
+    const [data, info] = await Promise.all([fs.readFile(shared?.file || file), details]);
+    if (!data.length || shared && data.length !== info.sharedBytes) throw new Error('Incomplete cached preview.');
+    // Keep the pixels and their descriptors together during least-recently-used pruning.
+    touch(shared?.file || file, file + '.json');
+    if (shared) touch(shared.info);
+    return { data, info };
+  }
   // Returns an already generated representation from memory or disk without
   // doing any work, or null. Lets the loupe show cached previews at once while
   // arrow keys are held.
@@ -277,11 +298,10 @@ class PreviewService {
       this.stats.memoryHits++; this.memory.delete(key); this.memory.set(key, cached);
       this.setInfo(item, kind, cached.info); return cached.data;
     }
-    const file = path.join(this.cacheDir, key + '.jpg'), infoFile = file + '.json';
+    const file = path.join(this.cacheDir, key + '.jpg');
     try {
-      const [data, info] = await Promise.all([fs.readFile(file), fs.readFile(infoFile, 'utf8').then(JSON.parse)]);
-      if (!data.length) return null;
-      touch(file, infoFile); this.remember(key, data, info);
+      const { data, info } = await this.readCached(item, kind, file);
+      this.remember(key, data, info);
       if (revision === this.revision) this.setInfo(item, kind, info);
       this.stats.diskHits++; return data;
     } catch { return null; }
@@ -322,19 +342,18 @@ class PreviewService {
     return this.queue.add(`${kind}:${item.schedulingId || item.id}:${key}`, priority, async () => {
       const file = path.join(this.cacheDir, key + '.jpg'), infoFile = file + '.json';
       try {
-        const [data, info] = await Promise.all([fs.readFile(file), fs.readFile(infoFile, 'utf8').then(JSON.parse)]);
+        const { data, info } = await this.readCached(item, kind, file);
         await sharp(data).metadata();
-        // Pruning removes the oldest mtimes first; touching on use makes it least-recently-used.
-        touch(file, infoFile);
         this.remember(key, data, info); if (current()) this.setInfo(item, kind, info); this.stats.diskHits++; return data;
       } catch (e) { if (TRANSIENT.has(e.code) && e.code !== 'ENOENT') throw e; }
       const rejected = new Set(); let regeneratedRender = false;
       for (let attempt = 0; attempt < TAGS.length + 3; attempt++) {
         const selected = item.raw ? await this.rawSource(item, kind, priority, rejected, policy) : { file: item.path,
           info: { source: item.externalSource ? `Edited in ${this.editorName?.(item.externalSource) || (item.externalSource === 'dehancer' ? 'Dehancer' : 'external editor')} · ${path.basename(item.path)}` : 'Original image', type: item.externalSource ? 'external' : 'original' } };
-        let data;
+        let data, shared;
         try {
           data = await this.passThrough(kind, selected);
+          shared = item.raw && !!data;
           if (!data) data = await displayPreview.encodeDisplayPreview(selected.file, { edge: SIZES[kind], quality: kind === 'thumb' ? 76 : 91, orientation: selected.info.orientation });
         }
         catch (error) {
@@ -354,7 +373,10 @@ class PreviewService {
         const info = selected.info;
         await fs.mkdir(this.cacheDir, { recursive: true });
         if (current()) {
-          await atomicWrite(file, data); await atomicWrite(infoFile, JSON.stringify(info)); this.remember(key, data, info);
+          if (shared) touch(selected.file);
+          else await atomicWrite(file, data);
+          await atomicWrite(infoFile, JSON.stringify(shared ? { ...info, sharedBytes: data.length } : info));
+          this.remember(key, data, info);
         }
         if (current()) this.setInfo(item, kind, info); this.stats.generated++;
         void this.prune().catch(() => {}); return data;
