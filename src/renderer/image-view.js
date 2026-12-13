@@ -235,7 +235,8 @@
       style.visibility = 'visible'; style.transformOrigin = '0 0';
       style.width = `${box.width}px`; style.height = `${box.height}px`;
       const scale = frame === box ? '' : ` scale(${frame.width / box.width}, ${frame.height / box.height})`;
-      if (this.proof && !scale && this.zoom.mode === 'ratio' && this.zoom.percent === 100) {
+      // Fractional translations blend neighboring pixels even at 1:1.
+      if (!scale && this.zoom.mode === 'ratio' && this.zoom.percent === 100) {
         const dpr = this.dpr();
         frame = { ...frame, left: Math.round(frame.left * dpr) / dpr, top: Math.round(frame.top * dpr) / dpr };
       }

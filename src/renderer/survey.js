@@ -183,13 +183,17 @@
     }
     ensureResolution(pane) {
       if (!pane.id || pane.kind === 'full' || !pane.view.source) return;
-      const box = pane.view.box();
-      if (Math.max(box.width, box.height) * pane.view.dpr() <= 2560) return;
-      pane.kind = 'full';
-      const request = pane.request, probe = new Image(), url = this.host.url(this.host.item(pane.id), 'full');
+      const box = pane.view.box(), item = this.host.item(pane.id);
+      const kind = PhotoCullLoupe.neededKind(Math.max(box.width, box.height) * pane.view.dpr(), item, pane.view.zoom.mode);
+      if (kind === 'preview' || kind === pane.kind) return;
+      pane.kind = kind;
+      const request = pane.request, probe = new Image(), url = this.host.url(item, kind);
       probe.onload = () => {
-        if (!this.panes.includes(pane) || request !== pane.request) return;
-        pane.view.setSource({width: probe.naturalWidth, height: probe.naturalHeight}, true);
+        if (!this.panes.includes(pane) || request !== pane.request || pane.kind !== kind) return;
+        const source = pane.view.source;
+        if (!pane.view.exact || Math.max(probe.naturalWidth, probe.naturalHeight) > Math.max(source.width, source.height)) {
+          pane.view.setSource({width: probe.naturalWidth, height: probe.naturalHeight}, kind === 'full' || pane.view.exact);
+        }
         pane.image.src = url;
       };
       probe.src = url;

@@ -30,6 +30,9 @@ async function main(){
  let g=await geometry(),v=await viewport();const clicked=at(v,.65,.5),under=photoPoint(g,clicked);
  await clickImage();await complete();assert.equal(await zoomed(),true);assert.equal(await page.locator('#zoom-percent').inputValue(),'100');g=await geometry();assert.equal(g.width,3600);assert.equal(g.height,2400);checks.push('click-to-zoom uses full image pixel dimensions');
  samePoint(g,photoPoint(g,clicked),under,'clicked point under cursor');assert.equal(await level(),'100%');checks.push('click zoom keeps the clicked photo point under the cursor (Lightroom default)');
+ const dpr=await page.evaluate(()=>devicePixelRatio);
+ for (const offset of [g.left,g.top]) assert.ok(Math.abs(offset*dpr-Math.round(offset*dpr))<.01,'100% must align the image with device pixels');
+ checks.push('off-center 100% zoom lands on whole device pixels');
  const before=g;await page.mouse.move(v.x+v.width*.5,v.y+v.height*.5);await page.mouse.down();await page.mouse.move(v.x+v.width*.5+110,v.y+v.height*.5+65,{steps:8});await page.mouse.up();g=await geometry();assert.ok(Math.abs(g.left-before.left-110)<2);assert.ok(Math.abs(g.top-before.top-65)<2);assert.equal(await zoomed(),true);assert.equal(await page.locator('#zoom-percent').inputValue(),'100');checks.push('drag pans without toggling fit');
  await page.mouse.move(v.x+v.width*.5,v.y+v.height*.5);await page.mouse.down();await page.mouse.move(v.x+v.width*.5+3,v.y+v.height*.5+2,{steps:3});await page.mouse.up();await settled();assert.equal(await zoomed(),false);await clickImage();await complete();assert.equal(await zoomed(),true);checks.push('a press moving under 4 px is still a click');
  await page.mouse.move(v.x+5,v.y+5);await page.mouse.down();await page.mouse.move(v.x+5+5000,v.y+5+5000,{steps:6});await page.mouse.up();g=await geometry();assert.ok(Math.abs(g.left)<1&&Math.abs(g.top)<1,'pan is clamped at the top-left edge');checks.push('panning is clamped so the photo never leaves the view');

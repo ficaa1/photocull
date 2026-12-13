@@ -211,19 +211,19 @@ test('loupe support: real oriented sizes, cached-only peeks and untouched full-s
 test('a RAW full-size request passes the upright embedded JPEG through and reports the RAW size', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-loupe-raw-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const bytes = await sharp({ create: { width: 1600, height: 1000, channels: 3, background: '#628c70' } }).jpeg().toBuffer();
+  const bytes = await sharp({ create: { width: 6000, height: 4000, channels: 3, background: '#628c70' } }).jpeg().toBuffer();
   const file = path.join(root, 'a.ARW'); await fs.writeFile(file, Buffer.concat([Buffer.alloc(64), bytes]));
   const tags = orientation => ({ JpgFromRaw: 'binary', JpgFromRawStart: 64, JpgFromRawLength: bytes.length, ExifImageWidth: 6000, ExifImageHeight: 4000, Orientation: orientation });
   const service = orientation => new PreviewService(path.join(root, `cache-${orientation}`), { exif: { async readRaw() { return tags(orientation); }, async extractBinaryTagToBuffer() { return bytes; }, async end() {} } });
   const upright = service(1); t.after(() => upright.close());
   const item = { id: 'raw', path: file, fingerprint: 'one', raw: true };
   assert.deepEqual(await upright.dimensions(item), { width: 6000, height: 4000 });
-  assert.deepEqual(await upright.get(item, 'full'), bytes, 'served without re-encoding');
+  assert.ok((await upright.get(item, 'full')).equals(bytes), 'served without re-encoding');
   assert.equal(upright.info(item, 'full').type, 'embedded');
   const portrait = service(6); t.after(() => portrait.close());
   assert.deepEqual(await portrait.dimensions(item), { width: 4000, height: 6000 });
   const turned = await sharp(await portrait.get(item, 'full')).metadata();
-  assert.deepEqual([turned.width, turned.height], [1000, 1600], 'RAW orientation is still applied');
+  assert.deepEqual([turned.width, turned.height], [4000, 6000], 'RAW orientation is still applied');
 });
 
 test('Dehancer TIFF pixels serve all cached sizes and zoom; originals stay available and saves invalidate', async t => {

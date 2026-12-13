@@ -18,7 +18,7 @@
 // briefly.
 (function (root) {
   const View = typeof module !== 'undefined' && module.exports ? require('./image-view.js') : root.PhotoCullView;
-  const KIND_RANK = { thumb: 0, preview: 1, full: 2 };
+  const KIND_RANK = { thumb: 0, preview: 1, large: 2, full: 3 };
   const PREVIEW_EDGE = 2560;
   const AHEAD = 5, BEHIND = 1;
   const RAPID_MS = 250, SETTLE_MS = 120;
@@ -41,7 +41,11 @@
   // Leaving the previous photo within RAPID_MS means keys are being held or
   // tapped quickly.
   const isRapid = (now, lastChange, rapidMs = RAPID_MS) => now - lastChange < rapidMs;
-  const neededKind = edge => edge > PREVIEW_EDGE ? 'full' : 'preview';
+  // Large displays and look-ahead can use the best camera JPEG without developing a RAW for zoom.
+  function neededKind(edge, item, mode) {
+    if (edge <= PREVIEW_EDGE) return 'preview';
+    return item?.raw && mode !== 'ratio' ? 'large' : 'full';
+  }
   // Picks what to draw for `needed` device pixels on the long edge, where
   // `want` is the kind that would be requested for that size. A
   // representation is adequate if it is at least as large as the drawn size,
@@ -132,7 +136,7 @@
     }
     get zoomed() { return this.view.zoomed; }
     // The representation kind the inspector should describe.
-    kind() { return this.shown?.kind === 'full' || this.want() === 'full' ? 'full' : 'preview'; }
+    kind() { return this.shown && this.shown.kind !== 'thumb' ? this.shown.kind : this.want(); }
 
     // Called whenever the current photo is (re)selected, in any view. Tracks
     // the direction of travel and whether keys are being held; returns the ids
@@ -299,7 +303,7 @@
       this.el.loading.hidden = true; this.el.previewStatus.textContent = '';
       clearTimeout(this.timer);
       this.onLoaded(item);
-      void this.status(item, this.shown?.kind === 'full' ? 'full' : this.want());
+      void this.status(item, this.kind());
       this.prepare(this.context(), item);
     }
     failed(item) {
@@ -357,7 +361,7 @@
     }
     sourceFor(item) {
       const known = this.dims.get(item.id), reps = this.repList(item.id);
-      const full = reps.find(rep => rep.kind === 'full');
+      const full = reps.find(rep => rep.kind === 'full') || reps.find(rep => rep.kind === 'large');
       if (full && (!known || longEdge(full) > longEdge(known))) return { size: full, exact: true };
       if (known) return { size: known, exact: true };
       if (this.item?.id === item.id && this.speedFrame?.source) return this.speedFrame.source;
@@ -367,18 +371,17 @@
     sourceEdge(item) { const source = this.sourceFor(item); return source?.exact ? longEdge(source.size) : 0; }
     updateSource() { const source = this.item && this.sourceFor(this.item); this.view.setSource(source?.size ?? null, source?.exact ?? false); }
     neededEdge() { return longEdge(this.view.box()) * this.view.dpr(); }
-    want() { return !this.view.source && this.view.zoomed ? 'full' : neededKind(this.neededEdge()); }
+    want() { return !this.view.source && this.view.zoomed ? 'full' : neededKind(this.neededEdge(), this.item, this.view.zoom.mode); }
 
     // Prepares fit-size previews ahead in the direction of travel, at low priority.
     prepare(ctx, item) {
       const items = ctx.items || [], index = items.findIndex(i => i.id === item.id);
       if (index < 0 || ctx.mode !== 'review') { this.prefetcher.set([]); return; }
       const order = prepareAhead(items.length, index, this.direction).map(i => items[i]);
-      // Full-size images are large (and may need RAW development), so only the
-      // next one is prepared, and only when this view needs full size (zoomed,
-      // or Fit on a very large display). The fit previews then stand in.
       const jobs = [];
-      if (this.want() === 'full' && this.el.image.dataset.complete && order[0]) jobs.push({ item: order[0], kind: 'full' });
+      if (this.want() !== 'preview' && this.el.image.dataset.complete && order[0]) {
+        jobs.push({ item: order[0], kind: order[0].raw ? 'large' : 'full' });
+      }
       for (const neighbor of order) jobs.push({ item: neighbor, kind: 'preview' });
       this.prefetcher.set(jobs.filter(job => !this.hasAtLeast(job.item.id, job.kind))
         .map((job, rank) => ({ ...job, key: `${job.item.id}:${job.kind}`, url: this.imageUrl(job.item, job.kind, `&prefetch=${rank + 1}`) })));
