@@ -16,7 +16,10 @@ async function main() {
     page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message));
     await page.locator('#settings-open').waitFor();
   }
-  async function policy(value) { await page.locator('#settings-open').click(); await page.locator('#raw-rendering').selectOption(value); await page.locator('#settings-save').click(); }
+  async function policy(value) {
+    await page.locator('#settings-open').click(); await page.locator('#raw-rendering').selectOption(value);
+    await page.locator('#settings-save').click(); await page.locator('#settings-dialog').waitFor({ state: 'hidden' });
+  }
   async function open(name) { await page.evaluate(folder => window.loadTestFolder(folder), path.join(cases, name)); }
   async function complete() { await page.waitForFunction(() => document.querySelector('#review-image').dataset.complete === 'yes', null, { timeout: 90000 }); }
   async function source(pattern) { await page.waitForFunction(text => document.querySelector('#preview-source').textContent.includes(text), pattern, { timeout: 90000 }); }
