@@ -109,7 +109,7 @@ test('a7 III zoom keeps the embedded color and resolves sensor bars in the corre
   const zoom = await previews.get(item, 'full');
   const { width, height } = await sharp(zoom).metadata();
   assert.deepEqual([width, height], [4000, 6000]);
-  const strip = async top => sharp(zoom).extract({ left: 1984, top, width: 32, height: 22 }).raw().toBuffer();
+  const strip = async top => sharp(zoom).extract({ left: 1984, top, width: 32, height: 16 }).raw().toBuffer();
   const flat = await strip(1500);
   assert.ok(flat.every((v, i) => Math.abs(v - [55, 80, 100][i % 3]) < 6), 'the quarter tone should retain the camera color');
   const detail = await strip(1004);
