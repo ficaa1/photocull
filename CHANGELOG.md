@@ -4,6 +4,32 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-13
+
+### Review and Grid
+
+- Review and Grid keep the current thumbnail in view as you move through a shoot. Clearing a search keeps your filters, and finishing the unreviewed photos shows a summary with shortcuts to the results.
+- See how many photos you’re rating beside the stars. Tap the count to return to the current photo. **Clear** removes a flag, with separate controls for **Undo** and **Redo**.
+- Press **Ctrl/Cmd+F** to search, **Home** or **End** to jump to the first or last visible photo, or **Page Up** and **Page Down** to move a page at a time. Hold **Shift** with the navigation keys to extend your selection.
+- Compact layouts keep the review panel and Compare controls within reach on smaller windows.
+
+### RAW zoom and speed
+
+- At 100% zoom, PhotoCull keeps the preview on screen while it loads full detail. With the default settings, it uses a full-size camera JPEG when available and renders sensor detail when the preview is too small.
+- For full-frame 3:2 Sony a7 III ARWs, PhotoCull uses the embedded JPEG as a reference to match its color and contrast when it can align the images. The match is approximate and leaves Develop and finished-image exports unchanged.
+- Moving through large folders and search results takes less work. Focus analysis reuses cached previews, and adjusting the Focus Mask reuses the detail map for the current photo.
+
+### Bursts and focus
+
+- Open **Compare burst** to see the visible frames together. Use **Zoom to AF** (**Shift+A**) to inspect each linked photo at its own recorded focus point.
+- **Keep sharpest** shows ranked crops and warns before changing previous picks or flags on filtered-out frames. Sharpness scoring favors detail at the recorded focus point and gives less weight to noise.
+- The Live View focus meter accounts for changes in the sampled area. Highlight and shadow percentages now match the exposure warnings.
+
+### Fixed
+
+- **Delete rejects** and **Empty trash** stop if the photos change after you open the confirmation. Review the updated selection before deleting.
+- Auto-advance stays on the last photo when it still matches the current filter.
+
 ## [0.9.9] - 2026-12-02
 
 ### Tether
@@ -143,7 +169,8 @@ Select photos in the grid and open **Copy picks** to see their thumbnails and fi
 
 0.7.0 is reconstructed from the versioned Tauri migration commits; it has no release tag. 0.6.0 and 0.8.0 correspond to the repository tags and 0.8.0 release notes.
 
-[Unreleased]: https://github.com/ficaa1/photocull/compare/v0.9.9...HEAD
+[Unreleased]: https://github.com/ficaa1/photocull/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/ficaa1/photocull/compare/v0.9.9...v0.10.0
 [0.9.9]: https://github.com/ficaa1/photocull/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/ficaa1/photocull/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/ficaa1/photocull/compare/v0.9.6...v0.9.7
