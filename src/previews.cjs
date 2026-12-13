@@ -331,6 +331,8 @@ class PreviewService {
     item = await this.displayItem(item);
     if (this.closed) throw new Error('Preview service is closing.');
     if (!(kind in SIZES)) throw new Error('Unknown preview size.');
+    // Slideshow and zoom must share a queue job when they write the same cache entry.
+    if (kind === 'large' && this.policyFor(item, 'full') === this.policy) kind = 'full';
     const policy = this.policyFor(item, kind), key = this.key(item, kind, policy);
     const revision = this.revision, itemRevision = this.itemRevisions.get(item.id) || 0;
     const current = () => revision === this.revision && itemRevision === (this.itemRevisions.get(item.id) || 0);

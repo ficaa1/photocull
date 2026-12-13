@@ -76,6 +76,7 @@ test('gallery pruning preserves shared slideshow RAW renders and queued contact 
   assert.equal(await previews.peek(items[2], 'full'), null, 'navigation must not cache a canceled zoom as a failed upgrade');
   assert.equal((await sharp(bytes).metadata()).format, 'jpeg');
   assert.deepEqual(result.warnings, []);
+  assert.equal(previews.stats.generated, 3, 'zoom and slideshow share one preview alongside the first photo and the contact sheet photo');
 });
 
 test('multiple embedded JPEG/TIFF representations choose adequate sizes without rendering', async t => {
