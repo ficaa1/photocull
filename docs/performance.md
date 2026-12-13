@@ -1,6 +1,6 @@
 # Performance audit
 
-The changes target measured backend costs: preview extraction, repeated natural sorting, and repeated whole-session saves. They do not change RAW rendering quality or culling decisions.
+The first audit measured preview extraction, repeated natural sorting and whole-session saves. Later sections cover navigation, focus tools and full-size RAW rendering.
 
 ![Before and after backend timings](performance-results.svg)
 
@@ -66,6 +66,20 @@ Review sends a photo to a worker once and reuses its detail map while the thresh
 | Compute peaking for a 960 × 640 frame | 14.6 ms | 8.1 ms |
 
 Run `node scripts/focus-benchmark.cjs` on both checkouts. It generates an image in a temporary directory, then measures the pixel functions in Node.js and the threshold control in headless Chromium. The table shows the median of three paired runs on Linux. Each run used six warmups for the pixel functions and seven for the slider, then 21 samples each.
+
+## Full-size RAW zoom
+
+The worker uses LibRaw's PPG interpolation for full-size Bayer images. It rotates the pixels and tags them as sRGB before the first JPEG encode. The viewer can then reuse that JPEG directly. Half-size development retains the fast interpolation setting. An upright camera JPEG also shares its extracted copy with the zoom cache and keeps its original colors.
+
+| Per 6000 × 4000 RAW | Before | After |
+| --- | ---: | ---: |
+| First full-size request | 2.85 s | 2.08 s |
+| Preview cache on disk | 18.1 MB | 10.0 MB |
+| Read after restarting the service | 3.9 ms | 5.4 ms |
+
+These are medians of nine paired Linux runs. Three synthetic 16-bit Bayer DNGs with different noise levels each ran three times in alternating order. Each run used a fresh cache, read dimensions first, then requested full size with **Missing or small previews** so both versions developed the sensor data. The times exclude display decoding and painting. Each new service reopened the cached result without another sensor decode. The single JPEG was larger than the previous re-encoded display copy, which increased the median read time by about 1.4 ms.
+
+Fine lettering and wires showed less false color in the test crops. Some woven patterns showed more color error. Camera white balance and sRGB output do not reproduce the camera's picture style. These measurements cover synthetic images on one machine.
 
 The slider timing starts at the input event and ends on the first animation frame after the updated mask is drawn. All 63 changes previously had an interval over 50 ms, compared with zero after the change. The pixel timings exclude decoding and display. Both versions marked 17,006 mask pixels and 3,022 peaking pixels on this image. These timings depend on scene detail, CPU load and worker availability.
 

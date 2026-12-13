@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const sharp = require('sharp');
+const { orient } = require('./display-preview.cjs');
 
 (async () => {
   let raw, phase = 'runtime';
@@ -24,21 +25,23 @@ const sharp = require('sharp');
     if (stat.size > 256 * 1024 ** 2) throw Object.assign(new Error('RAW exceeds the 256 MB rendering limit.'), { code: 'RAW_LIMIT' });
     raw.open(new Uint8Array(await fs.readFile(workerData.file)), {
       halfSize: workerData.halfSize, useCameraWb: true, outputBps: 8,
-      outputColor: 1, userQual: 0, userFlip: 0,
+      // PPG reduces false color along fine Bayer edges at full resolution.
+      outputColor: 1, userQual: workerData.halfSize ? 0 : 2, userFlip: 0,
     });
     const meta = raw.metadata(false);
     if (meta.width * meta.height > 160_000_000) throw Object.assign(new Error('RAW exceeds the 160 megapixel rendering limit.'), { code: 'RAW_LIMIT' });
     const image = raw.imageData();
     if (!image.width || !image.height || image.bits !== 8 || ![1, 3, 4].includes(image.colors) ||
       image.data.length !== image.width * image.height * image.colors) throw new Error('Decoder returned an unsupported pixel layout.');
-    // LibRaw's flip values describe sensor transforms; leave pixels unrotated
-    // above and carry EXIF orientation into the ordinary representation pipeline.
-    const orientation = { 0: 1, 1: 2, 2: 4, 3: 3, 4: 5, 5: 8, 6: 6, 7: 7 }[meta.flip] || 1;
+    const orientation = workerData.orientation || { 0: 1, 1: 2, 2: 4, 3: 3, 4: 5, 5: 8, 6: 6, 7: 7 }[meta.flip] || 1;
     phase = 'encode';
-    await sharp(Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength), {
+    const output = sharp(Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength), {
       raw: { width: image.width, height: image.height, channels: image.colors },
-    }).jpeg({ quality: 93 }).toFile(workerData.output);
-    parentPort.postMessage({ ok: true, width: image.width, height: image.height, orientation,
+    });
+    // Full-size JPEGs go directly to the viewer. Smaller previews rotate during resize.
+    if (!workerData.halfSize) orient(output, orientation).withIccProfile('srgb');
+    const { format, size, width, height } = await output.jpeg({ quality: 93 }).toFile(workerData.output);
+    parentPort.postMessage({ ok: true, format, bytes: size, width, height, orientation: workerData.halfSize ? orientation : 1,
       cameraWidth: meta.width, cameraHeight: meta.height });
   } catch (error) {
     const message = typeof error?.message === 'string' ? error.message : 'LibRaw could not decode this RAW file.';
