@@ -1,11 +1,11 @@
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 
-const DECODER_ID = 'libraw-0.22.1-wasm-1.6.0-nothread.1-rgb8-camera-wb-full-ppg-v2';
-function renderRaw(file, output, { halfSize = true, orientation, timeoutMs = 45000, signal } = {}) {
+const DECODER_ID = 'libraw-0.22.1-wasm-1.6.0-nothread.1-rgb8-camera-wb-full-ppg-sony-v3';
+function renderRaw(file, output, { halfSize = true, orientation, reference, timeoutMs = 45000, signal } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(Object.assign(new Error('RAW rendering canceled.'), { code: 'CANCELED' }));
-    const worker = new Worker(path.join(__dirname, 'raw-worker.cjs'), { workerData: { file, output, halfSize, orientation } });
+    const worker = new Worker(path.join(__dirname, 'raw-worker.cjs'), { workerData: { file, output, halfSize, orientation, reference } });
     let finished = false;
     const finish = async (error, result) => {
       if (finished) return;

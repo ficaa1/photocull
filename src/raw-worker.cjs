@@ -5,6 +5,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const sharp = require('sharp');
 const { orient } = require('./display-preview.cjs');
+const { matchSony } = require('./sony-preview.cjs');
 
 (async () => {
   let raw, phase = 'runtime';
@@ -35,13 +36,15 @@ const { orient } = require('./display-preview.cjs');
       image.data.length !== image.width * image.height * image.colors) throw new Error('Decoder returned an unsupported pixel layout.');
     const orientation = workerData.orientation || { 0: 1, 1: 2, 2: 4, 3: 3, 4: 5, 5: 8, 6: 6, 7: 7 }[meta.flip] || 1;
     phase = 'encode';
-    const output = sharp(Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength), {
-      raw: { width: image.width, height: image.height, channels: image.colors },
+    const matched = workerData.reference && await matchSony(image, workerData.reference, workerData.halfSize);
+    const frame = matched || image;
+    const output = sharp(Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength), {
+      raw: { width: frame.width, height: frame.height, channels: frame.colors },
     });
     // Full-size JPEGs go directly to the viewer. Smaller previews rotate during resize.
     if (!workerData.halfSize) orient(output, orientation).withIccProfile('srgb');
     const { format, size, width, height } = await output.jpeg({ quality: 93 }).toFile(workerData.output);
-    parentPort.postMessage({ ok: true, format, bytes: size, width, height, orientation: workerData.halfSize ? orientation : 1,
+    parentPort.postMessage({ ok: true, format, bytes: size, width, height, matched: !!matched, orientation: workerData.halfSize ? orientation : 1,
       cameraWidth: meta.width, cameraHeight: meta.height });
   } catch (error) {
     const message = typeof error?.message === 'string' ? error.message : 'LibRaw could not decode this RAW file.';

@@ -88,6 +88,36 @@ test('multiple embedded JPEG/TIFF representations choose adequate sizes without 
   assert.equal(exif.calls.filter(tag => tag === 'ThumbnailTIFF').length, 1);
 });
 
+test('a7 III zoom keeps the embedded color and resolves sensor bars in the corrected portrait frame', async t => {
+  const { dir, cache } = await setup(t), file = path.join(dir, 'ramp.ARW');
+  // The lens moves this strip to rows 1000–1080 in the rotated camera JPEG.
+  await fs.writeFile(file, require('./fixtures/bayer-chart.cjs')(6024, 4024, x =>
+    900 + 2 * x + (x >= 1037 && x < 1116 ? (x % 6 < 3 ? -2100 : 2100) : 0)));
+  const item = { id: 'ramp', raw: true, path: file, fingerprint: 'ramp' };
+  const row = Buffer.alloc(1616 * 3);
+  for (let x = 0; x < 1616; x++) {
+    const level = Math.round(x * 120 / 1615);
+    row.set([25 + level, 50 + level, 70 + level], x * 3);
+  }
+  const preview = await sharp(Buffer.alloc(row.length * 1080, row), { raw: { width: 1616, height: 1080, channels: 3 } }).jpeg({ quality: 95 }).toBuffer();
+  const exif = extractor({ PreviewImage: preview });
+  exif.readRaw = async () => ({ Model: 'ILCE-7M3', ImageWidth: 6000, ImageHeight: 4000, Orientation: 6, PreviewImage: '(Binary data)',
+    DistortionCorrection: 1, DistortionCorrParams: '16 0 32 64 96 128 160 192 224 256 288 320 352 384 416 448 480' });
+  const previews = service(t, cache, { exif });
+  await previews.get(item, 'preview');
+  assert.equal(previews.info(item).type, 'embedded');
+  const zoom = await previews.get(item, 'full');
+  const { width, height } = await sharp(zoom).metadata();
+  assert.deepEqual([width, height], [4000, 6000]);
+  const strip = async top => sharp(zoom).extract({ left: 1984, top, width: 32, height: 22 }).raw().toBuffer();
+  const flat = await strip(1500);
+  assert.ok(flat.every((v, i) => Math.abs(v - [55, 80, 100][i % 3]) < 6), 'the quarter tone should retain the camera color');
+  const detail = await strip(1004);
+  const green = detail.filter((v, i) => i % 3 === 1);
+  assert.ok(Math.max(...green) - Math.min(...green) > 24, 'resolve the narrow bars absent from the preview');
+  assert.match(previews.info(item, 'full').source, /camera match/);
+});
+
 test('default RAW review keeps the fast camera preview and develops missing detail at full size', async t => {
   const { cache, item } = await setup(t), count = { count: 0 }, preview = await picture(1616, 1080);
   const p = service(t, cache, { exif: extractor({ PreviewImage: preview }), render: fakeRender(count) });

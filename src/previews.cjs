@@ -1,6 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const sharp = require('sharp');
+const { sonyReference } = require('./sony-preview.cjs');
 const { fromExif } = require('./renderer/metadata-filter.js');
 const { ExifTool } = require('exiftool-vendored');
 const { PriorityQueue } = require('./queue.cjs');
@@ -69,7 +70,7 @@ class PreviewService {
   policyFor(item, kind) { return item.raw && kind === 'full' && this.policy === 'missing' ? 'small' : this.policy; }
   key(item, kind, policy = this.policyFor(item, kind)) {
     const size = kind === 'large' ? 'full' : kind;
-    const source = item.raw && size === 'full' && policy === 'small' ? this.renders.identity(item) : this.baseKey(item);
+    const source = item.raw && size !== 'thumb' && policy === 'small' ? this.renders.identity(item) : this.baseKey(item);
     return hash(`representation-v4-srgb:${source}:${size}:${policy}:${this.itemRevisions.get(item.id) || 0}`);
   }
   emit(item, status) { this.states.set(item.id, status); this.onState({ id: item.id, ...status }); }
@@ -202,7 +203,7 @@ class PreviewService {
     const nativeEdge = Math.max(inventory.record.width, inventory.record.height);
     const full = SIZES[kind] === null;
     const edge = full ? nativeEdge ? nativeEdge * .9 : SIZES.preview : SIZES[kind];
-    if (policy !== 'off' && !rejected.has('rendered') && kind !== 'thumb') {
+    if (policy === 'small' && !rejected.has('rendered') && kind !== 'thumb') {
       const cached = await this.renders.cached(item, full);
       if (cached) { this.renders.stats.renderCacheHits++; return cached; }
     }
@@ -231,7 +232,9 @@ class PreviewService {
       (!candidate || kind !== 'thumb' && policy === 'small' && Math.max(candidate.width, candidate.height) < edge);
     if (shouldRender) {
       try {
-        return await this.renders.get(item, full, priority, inventory.record.orientation);
+        const reference = candidate && await sonyReference(this.exif, item.path, inventory.record, candidate,
+          path.join(this.cacheDir, candidate.name));
+        return await this.renders.get(item, full, priority, { orientation: inventory.record.orientation, reference });
       }
       catch (error) {
         if (!candidate || error.code === 'CANCELED') throw error;

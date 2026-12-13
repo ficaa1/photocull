@@ -1,6 +1,6 @@
-// Portrait 16-bit RGGB DNG. The neutral bars are three sensor pixels wide.
-module.exports = function bayerChart() {
-  const width = 300, height = 180, start = 512;
+// Portrait 16-bit RGGB DNG with a repeated sensor row.
+module.exports = function bayerChart(width = 300, height = 180, sample = x => x % 6 < 3 ? 250 : 14500) {
+  const start = 512;
   const bytes = Buffer.alloc(start + width * height * 2);
   const u16 = (offset, value) => bytes.writeUInt16LE(value, offset);
   const u32 = (offset, value) => bytes.writeUInt32LE(value, offset);
@@ -28,6 +28,7 @@ module.exports = function bayerChart() {
   tag(50728, 5, 3, 456);
   for (let i = 0; i < 6; i++) u32(456 + i * 4, 1);
   short(50778, 21); u16(8, entries);
-  for (let i = 0; i < width * height; i++) u16(start + i * 2, i % 6 < 3 ? 250 : 14500);
+  for (let x = 0; x < width; x++) u16(start + x * 2, sample(x));
+  for (let y = 1; y < height; y++) bytes.copy(bytes, start + y * width * 2, start, start + width * 2);
   return bytes;
 };

@@ -107,7 +107,27 @@ async function main(){
  await page.evaluate(()=>Promise.all([setFullscreen(true),setFullscreen(false),setFullscreen(true),setFullscreen(false)]));
  assert.equal(await page.evaluate(()=>state.fullscreen),false);assert.equal(await page.evaluate(()=>!!document.fullscreenElement),false);
  const sidebar=await page.locator('#settings-open').boundingBox(),vp=await viewport();assert.ok(vp.x>sidebar.x+sidebar.width,'normal review stays beside the sidebar after rapid fullscreen toggles');checks.push('rapid fullscreen requests finish at the last target with native state and layout in sync');
- if(process.argv[4]){await page.keyboard.press('ArrowRight');await complete();await page.locator('#zoom-percent').selectOption('100');await complete();g=await geometry();assert.ok(g.natural>6000);assert.equal(await page.locator('#camera-preview').isVisible(),true);assert.match(await page.locator('#camera-preview').getAttribute('title'),/embedded/);checks.push('real Sony RAW zoom selects a full-size representation labelled "Camera preview"');await page.keyboard.press('Escape');await fit();}
+ if(process.argv[4]){
+  const {exiftool}=req('exiftool-vendored');
+  const tags=await exiftool.readRaw(path.join(photos,'04_camera.ARW'),{readArgs:['-fast','-Model','-ExifImageWidth','-ExifImageHeight']}).finally(()=>exiftool.end());
+  await page.keyboard.press('Escape');await fit();
+  await page.keyboard.press('ArrowRight');await complete();
+  await page.locator('#camera-preview').waitFor();
+  await page.locator('#zoom-percent').selectOption('100');await complete();await settled();
+  const size=await page.locator('#review-image').evaluate(img=>[img.naturalWidth,img.naturalHeight].sort((a,b)=>a-b));
+  if(tags.Model==='ILCE-7M3'&&Number(tags.ExifImageWidth)===6000&&Number(tags.ExifImageHeight)===4000){
+   assert.deepEqual(size,[4000,6000]);
+   await page.waitForFunction(()=>document.querySelector('#preview-source').textContent.includes('camera match'));
+   assert.equal(await page.locator('#camera-preview').isVisible(),false);
+   checks.push('Sony a7 III zoom switches from the embedded JPEG to matched sensor detail');
+  }else{
+   assert.ok(size[1]>6000);
+   assert.equal(await page.locator('#camera-preview').isVisible(),true);
+   assert.match(await page.locator('#camera-preview').getAttribute('title'),/embedded/);
+   checks.push('real Sony RAW zoom selects a full-size representation labelled "Camera preview"');
+  }
+  await page.keyboard.press('Escape');await fit();
+ }
 
  // Settings → General → Zoom clicked point to center.
  await page.locator('#settings-open').click();await page.locator('#zoom-click-center').check();await page.locator('#settings-save').click();await page.waitForFunction(()=>!document.querySelector('#settings-dialog').open);
