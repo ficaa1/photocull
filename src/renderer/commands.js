@@ -43,6 +43,19 @@
     add('navigate-'+direction, 'Next photo: '+direction, 'Navigation', [key]);
     add('extend-'+direction, 'Extend selection: '+direction, 'Selection', ['Shift+'+key]);
   }
+  const browsing = ['review', 'grid', 'develop', 'tether'];
+  // Ctrl+Meta+F belongs to system fullscreen.
+  add('find-photos', 'Search photos', 'Navigation', ['Ctrl+F', 'Meta+F'], browsing, { typing: true });
+  for (const [key, jump, title, range] of [
+    ['Home', 'first', 'First photo in view', 'Extend selection to first photo'],
+    ['End', 'last', 'Last photo in view', 'Extend selection to last photo'],
+    ['PageUp', 'page-up', 'Previous grid page', 'Extend selection one page up'],
+    ['PageDown', 'page-down', 'Next grid page', 'Extend selection one page down']
+  ]) {
+    const modes = jump.startsWith('page-') ? ['grid'] : browsing;
+    add('navigate-' + jump, title, 'Navigation', [key], modes, { jump });
+    add('extend-' + jump, range, 'Selection', ['Shift+' + key], modes, { jump, extend: true });
+  }
   for (const [key, flag] of [['P','pick'],['X','reject'],['U','none']]) add('flag-'+flag, {pick:'Pick',reject:'Reject',none:'Clear flag'}[flag], 'Labels', [key], ALL, { ignoreShift: true });
   for (let n=0;n<=5;n++) add('rating-'+n, 'Rating '+n, 'Labels', [String(n)], ALL, { ignoreShift: true });
   for (let n=6;n<=9;n++) add('color-'+n, 'Set color '+(n-5), 'Labels', [String(n)], ALL, { ignoreShift: true });
@@ -60,6 +73,7 @@
   add('focus-overlay','Toggle autofocus overlay','Culling',['A']);
   add('focus-zoom','Zoom to autofocus point','Culling',['Shift+A']);
   add('burst-stack','Expand / collapse burst','Culling',['S'],ALL,{ignoreShift:true});
+  add('burst-compare', 'Compare burst', 'Culling', [], browsing);
   add('burst-keep','Keep sharpest in burst…','Culling',[]);
   add('view-compare','Compare selected photos','View',['C'],ALL);
   add('develop-split','Split before / after (Shift+backslash)','Develop',['|'],['develop']);
@@ -141,7 +155,10 @@
     let custom;
     try{custom=Object.fromEntries(Object.entries(value).map(([id,keys])=>[id,[...new Set(keys.map(normalize))]]));}catch{return validateCustom(value);}
     for(const id of Object.keys(custom))if(table.some(c=>c.id===id))
-      for(const clash of conflicts(table,custom,id,custom[id]))if((clash.hold || clash.id.startsWith('tether-') || ['slideshow','develop-crop','export-proof'].includes(clash.id))&&!Object.hasOwn(custom,clash.id))custom[clash.id]=[];
+      for (const clash of conflicts(table, custom, id, custom[id])) {
+        const fallback = clash.hold || clash.jump || clash.id.startsWith('tether-') || ['slideshow','develop-crop','export-proof','find-photos'].includes(clash.id);
+        if (fallback && !Object.hasOwn(custom, clash.id)) custom[clash.id] = [];
+      }
     return validateCustom(custom);
   }
   function fuzzy(query,text) {

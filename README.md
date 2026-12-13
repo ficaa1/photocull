@@ -80,7 +80,10 @@ Ctrl/Cmd means Control on Windows/Linux and Command on macOS. Defaults are conte
 | Keys | Action |
 | --- | --- |
 | Ctrl/Cmd+O | Open folder |
+| Ctrl/Cmd+F | Focus photo search and select the current query |
 | Arrows / Shift+arrows | Navigate / extend selection |
+| Home / End | First or last photo in this view. Hold Shift to extend the selection |
+| Page Up / Page Down | Move by a full page of grid rows. Hold Shift to extend the selection |
 | P / X / U | Pick / reject / clear flag |
 | 0–5 | Star rating |
 | 6–9 / Alt+1–8 / Alt+0 | First four colors / any color / clear color |

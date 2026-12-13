@@ -1450,6 +1450,12 @@ body:not(.tether-active) #tether-dock, body:not(.tether-active) #tether-stage-ba
 .slider-reset { font-size: var(--fs-s); padding: 0; }
 .compare-pages, #active-metadata-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
 .compare-bar { flex-wrap: wrap; }
+.compare-bar .compare-close { display: none; }
+@media (max-width: 950px) {
+  .compare-bar { gap: var(--s1); }
+  .compare-bar .button { padding-inline: var(--s2); }
+  .compare-bar .compare-close { display: inline-flex; margin-left: auto; }
+}
 .compare-pages { font-variant-numeric: tabular-nums; }
 #active-metadata-filters .button { height: 24px; }
 .analysis-status[data-phase=warn] { max-width: none; font-size: var(--fs-s); gap: 4px; }
