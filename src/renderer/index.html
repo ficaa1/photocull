@@ -30,7 +30,8 @@
     </div>
   </header>
   <div class="workspace">
-    <aside id="sources" class="sidebar" aria-label="Sources and filters">
+    <button id="pane-backdrop" type="button" aria-label="Close panel" tabindex="-1" hidden></button>
+    <aside id="sources" class="sidebar" aria-label="Sources and filters" tabindex="-1">
       <div id="folder-name" class="folder-name">No folder open</div>
       <div id="folder-detail" class="subtle small"></div>
       <div id="devices-panel" class="devices-panel" hidden>
@@ -59,7 +60,7 @@
         <button id="shortcuts" class="text-button" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
       </div>
     </aside>
-    <aside id="tether-dock" class="sidebar tether-panel tether-dock" aria-label="Tether tools">
+    <aside id="tether-dock" class="sidebar tether-panel tether-dock" aria-label="Tether tools" tabindex="-1">
       <header class="tether-dock-header">
         <div class="tether-dock-title"><h2>Tether</h2><span id="tether-dock-status" class="tether-pill" data-state="offline">Offline</span><button id="tether-dock-start" class="button quiet" type="button">Start session…</button><button id="tether-stop" class="button quiet" type="button" title="End the tethered session; the folder stays open" hidden>Stop session</button></div>
         <p id="tether-panel-note" class="subtle small"></p>
@@ -339,7 +340,7 @@
         </div>
       </footer>
     </main>
-    <aside id="inspector" class="inspector">
+    <aside id="inspector" class="inspector" aria-label="Photo details" tabindex="-1">
       <div id="meter-inspector-slot"></div>
       <section id="tether-inspector-histogram-panel" class="tether-histogram-panel" aria-labelledby="tether-histogram-label">
         <div class="sidebar-label tether-histogram-label"><span id="tether-histogram-label">Histogram</span><span id="tether-histogram-source" class="tabular"></span></div>
@@ -508,7 +509,16 @@
     <progress id="image-export-progress" aria-label="Export progress" max="1" value="0" hidden></progress><p id="image-export-status" class="subtle small" role="status" aria-live="polite"></p><pre id="image-export-results" hidden></pre>
   </dialog>
   <!-- End finished-image Export dialog. -->
-  <dialog id="burst-dialog" aria-labelledby="burst-title"><div class="dialog-header"><h2 id="burst-title">Keep sharpest in burst</h2></div><p id="burst-summary"></p><pre id="burst-changes"></pre><p class="subtle small">Flags only. Files stay on disk. Undo restores the whole burst.</p><div class="copy-actions dialog-actions"><button id="burst-cancel" class="button">Cancel</button><button id="burst-confirm" class="button primary">Apply flags</button></div></dialog>
+  <dialog id="burst-dialog" aria-labelledby="burst-title" aria-describedby="burst-summary">
+    <div class="dialog-header"><h2 id="burst-title">Keep sharpest in burst</h2></div>
+    <p id="burst-summary"></p>
+    <ol id="burst-changes" tabindex="0" aria-label="Original preview scores, highest first"></ol>
+    <p class="burst-note">Ranked by preview detail. Files stay on disk. Undo restores the whole burst.</p>
+    <div class="copy-actions dialog-actions">
+      <button id="burst-cancel" class="button" autofocus>Cancel</button>
+      <button id="burst-confirm" class="button primary">Apply flags</button>
+    </div>
+  </dialog>
   <dialog id="settings-dialog">
     <div class="dialog-header"><h2>Settings</h2><button class="close-dialog" aria-label="Close">×</button></div>
     <nav class="settings-tabs" aria-label="Settings"><button data-settings-tab="general" class="active">General</button><button data-settings-tab="editors">External editors</button><button data-settings-tab="metadata">Metadata</button><button data-settings-tab="colors">Colors</button><button data-settings-tab="naming" class="desktop-only">File naming</button><button data-settings-tab="about">About</button></nav>

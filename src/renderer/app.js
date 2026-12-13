@@ -25,10 +25,17 @@ const stageMode = () => state.studio ? 'tether' : 'review';
 const glyph = paths => `<svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 const fullscreenIcons = { enter: glyph('<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>'), exit: glyph('<path d="M3 8h5V3m8 0v5h5M8 21v-5H3m18 0h-5v5"/>') };
 function storeLayout() { try { localStorage.setItem('photocull-layout', JSON.stringify(layoutPrefs)); } catch {} }
+const compactLayout = matchMedia('(max-width: 900px)');
+let compactPane = null;
 function applyPaneLayout() {
-  const narrow = matchMedia('(max-width: 900px)').matches;
-  const sources = narrow ? document.body.classList.contains('mobile-sources') : layoutPrefs[leftPane()];
-  const details = narrow ? document.body.classList.contains('mobile-details') : layoutPrefs.details;
+  const narrow = compactLayout.matches;
+  if (!narrow) compactPane = null;
+  const sources = narrow ? compactPane === 'sources' : layoutPrefs[leftPane()];
+  const details = narrow ? compactPane === 'details' : layoutPrefs.details;
+  document.body.classList.toggle('mobile-sources', narrow && sources);
+  document.body.classList.toggle('mobile-details', narrow && details);
+  $('pane-backdrop').hidden = !compactPane;
+  document.querySelector('main').inert = !!compactPane;
   document.body.classList.toggle('sources-hidden', !narrow && !sources); document.body.classList.toggle('details-hidden', !narrow && !details);
   const left = state.studio ? 'tether tools' : 'sources';
   $('toggle-sidebar').setAttribute('aria-controls', state.studio ? 'tether-dock' : 'sources'); $('toggle-sidebar').title = state.studio ? 'Tether tools (B)' : 'Sources (B)';
@@ -36,11 +43,22 @@ function applyPaneLayout() {
   $('toggle-inspector').setAttribute('aria-expanded', String(details)); $('toggle-inspector').setAttribute('aria-label', details ? 'Hide details' : 'Show details');
   requestGrid(); loupe.layout();
 }
+function setCompactPane(pane) {
+  const button = $((pane || compactPane) === 'sources' ? 'toggle-sidebar' : 'toggle-inspector');
+  compactPane = pane;
+  applyPaneLayout();
+  (pane ? $(button.getAttribute('aria-controls')) : button).focus({ preventScroll: true });
+}
 function togglePane(pane) {
-  if (matchMedia('(max-width: 900px)').matches) document.body.classList.toggle(pane === 'sources' ? 'mobile-sources' : 'mobile-details');
-  else { const key = pane === 'sources' ? leftPane() : pane; layoutPrefs[key] = !layoutPrefs[key]; storeLayout(); }
+  if (compactLayout.matches) {
+    if (!state.fullscreen) setCompactPane(compactPane === pane ? null : pane);
+    return;
+  }
+  const key = pane === 'sources' ? leftPane() : pane;
+  layoutPrefs[key] = !layoutPrefs[key]; storeLayout();
   applyPaneLayout();
 }
+$('pane-backdrop').onclick = () => setCompactPane(null);
 $('toggle-sidebar').onclick = () => togglePane('sources'); $('toggle-inspector').onclick = () => togglePane('details');
 $('grid-size').value = layoutPrefs.gridSize; $('grid-size').oninput = () => { layoutPrefs.gridSize = Number($('grid-size').value); storeLayout(); requestGrid(); };
 // A Tether test shot is an unsaved frame that the loupe shows like a photo; the backend knows nothing about it.
@@ -75,7 +93,7 @@ function photoSwipe({ direction, armed, done }) {
   }
   if (done && armed && photoStage() && photo()) SWIPES[direction]?.();
 }
-matchMedia('(max-width: 900px)').addEventListener('change', applyPaneLayout);
+compactLayout.addEventListener('change', applyPaneLayout);
 applyPaneLayout();
 function workspaceBusy() {
   return state.busy || state.copy.running || state.deleting || !!developView.batch || !!developView.editing;
@@ -674,7 +692,7 @@ async function loadMetadata(item) {
     }
     if (state.selected !== imageId || state.session.id !== sessionId || state.generation !== generation) return;
     const rows = [['Camera', metadata.camera], ['Lens', metadata.lens], ['Exposure', [metadata.shutter ? `${metadata.shutter} s` : '', metadata.aperture, metadata.iso ? `ISO ${metadata.iso}` : ''].filter(Boolean).join(' · ')],
-      ['Captured', formatCaptureDate(metadata.captured)], ...(metadata.flash ? [['Flash', flashText(metadata)]] : []), ['Autofocus', metadata.focus?.source], ['Sharpness', Number.isFinite(culling.scores.get(imageId)) ? culling.scores.get(imageId).toFixed(1) + ' · preview detail' : api.canAnalyze ? 'Pending analysis' : 'Desktop app required'], ['Preview', metadata.width && metadata.height ? `${metadata.width} × ${metadata.height}` : ''], ['Source', metadata.source], ['Develop', item.externalEdit ? `Edited in ${editorName(item.editedBy)} · open Develop to view` : item.developed ? 'Developed hand-off' : item.adjusted ? 'RAW adjustments' : '']];
+      ['Captured', formatCaptureDate(metadata.captured)], ...(metadata.flash ? [['Flash', flashText(metadata)]] : []), ['Autofocus', metadata.focus?.source], ['Sharpness', sharpnessLabel(imageId)], ['Preview', metadata.width && metadata.height ? `${metadata.width} × ${metadata.height}` : ''], ['Source', metadata.source], ['Develop', item.externalEdit ? `Edited in ${editorName(item.editedBy)} · open Develop to view` : item.developed ? 'Developed hand-off' : item.adjusted ? 'RAW adjustments' : '']];
     const shot = item.captureMetadata && metadataRow(item);
     if (shot) rows.push(...[['Creator', shot.creator], ['Copyright', shot.copyright], ['Caption', shot.caption], ['Keywords', shot.keywords?.join(', ')]].filter(([, value]) => value));
     $('metadata').replaceChildren(...rows.flatMap(([name, value]) => {
@@ -686,7 +704,7 @@ async function loadMetadata(item) {
   } catch { if (state.selected === imageId) $('metadata').textContent = 'Metadata unavailable'; }
 }
 
-function thumbnail(item, container) {
+function thumbnail(item, container, { original = state.showOriginal, lazy = false } = {}) {
   const image = document.createElement('img');
   image.alt = ''; image.decoding = 'async';
   image.onerror = () => {
@@ -696,7 +714,8 @@ function thumbnail(item, container) {
     const card = container.closest('button');
     if (card) card.setAttribute('aria-description', [thumbStatus(item), note.textContent].filter(Boolean).join(' · '));
   };
-  image.src = imageUrl(item);
+  if (lazy) image.loading = 'lazy';
+  image.src = imageUrl(item, 'thumb', false, original);
   return image;
 }
 
@@ -1185,7 +1204,10 @@ $('empty-open').onclick = () => {
 $('empty-subfolders').onclick = () => {
   if (state.session && !state.session.recursive && !state.session.removable && !state.studio) void openFolder(true);
 };
-$('compact-workspace').onchange = event => setMode(event.target.value);
+$('compact-workspace').onchange = event => {
+  if (compactPane) setCompactPane(null);
+  setMode(event.target.value);
+};
 if (api.server) $('compact-workspace').querySelector('[value=develop]').remove();
 $('review-mode').onclick = () => setMode('review'); $('grid-mode').onclick = () => setMode('grid'); $('develop-mode').onclick = () => setMode('develop'); $('tether-mode').onclick = () => setMode('tether');
 const filterPanel = $('metadata-filters');
@@ -1392,6 +1414,7 @@ iptc.oninput = event => {
 iptc.addEventListener('keydown', event => {
   const control = event.target;
   if (!control.matches('input, textarea')) return;
+  if (compactPane && event.key === 'Escape') return;
   event.stopPropagation();
   if (control.placeholder === '(Mixed)' && !control.value && ['Backspace', 'Delete'].includes(event.key)) {
     dirtyFields.add(control.name); $('iptc-save').disabled = false;
@@ -1410,6 +1433,7 @@ $('search').onkeydown = event => {
   else $('search').blur();
 };
 document.querySelectorAll('.filter').forEach(button => { button.onclick = () => {
+  if (compactPane) setCompactPane(null);
   state.filter = button.dataset.filter; if (state.filter === 'external') setMode('grid'); $('grid').scrollTop = 0; render(true);
 }; });
 $('undo').onclick = () => commands.execute('undo');
@@ -1435,6 +1459,7 @@ for (const id of ['review-dock', 'filmstrip-hotspot']) {
   $(id).addEventListener('focusin', showDock); $(id).addEventListener('focusout', () => hideDock());
 }
 function applyFullscreen(value) {
+  if (value && compactPane) setCompactPane(null);
   if (value && photo() && !photoStage()) setMode('review');
   const changed = state.fullscreen !== value;
   state.fullscreen = value; document.body.classList.toggle('fullscreen-review', value);
@@ -1664,6 +1689,9 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (document.querySelector('dialog[open]') || document.activeElement?.closest('[role=menu]')) return;
+  if (compactPane && event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+    event.preventDefault(); setCompactPane(null); return;
+  }
   commands.dispatch(event, { typing: ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable,
     button: document.activeElement?.matches('button, summary') });
 });
@@ -2394,8 +2422,8 @@ function settleWelcome(autoOpen) {
 async function dismissWelcome(autoOpen=true){welcome.hidden=true;if(welcome.open)welcome.close();state.settings=await api.settings({welcomeDismissed:true});settleWelcome(autoOpen);}
 // Shows the Sources pane in both the docked and the narrow overlay layout.
 function revealSources() {
-  if(matchMedia('(max-width: 900px)').matches)document.body.classList.add('mobile-sources');
-  else if(!layoutPrefs.sources){layoutPrefs.sources=true;storeLayout();}
+  if (compactLayout.matches) return setCompactPane('sources');
+  if (!layoutPrefs.sources) { layoutPrefs.sources = true; storeLayout(); }
   applyPaneLayout();
 }
 async function chooseCard() {
@@ -2565,6 +2593,13 @@ function stackItems(items) {
     if(item.id!==representative)return false;seen.add(b.id);return true;});
 }
 function bestIn(burst) {return burst && PhotoCullCulling.sharpest(burst.ids,culling.scores);}
+function sharpnessLabel(id) {
+  const score = culling.scores.get(id), burst = culling.byId.get(id);
+  if (!Number.isFinite(score)) return api.canAnalyze ? 'Pending analysis' : 'Desktop app required';
+  if (!burst || !bestIn(burst)) return score.toFixed(1) + ' · preview detail';
+  const rank = 1 + burst.ids.filter(other => culling.scores.get(other) > score).length;
+  return `Rank ${rank} of ${burst.ids.length} · ${score.toFixed(1)}`;
+}
 function burstSignature(item) {const b=culling.byId.get(item.id);return b ? `${b.id}:${b.ids.length}:${culling.expanded.has(b.id)}:${bestIn(b)}` : '';}
 function addBurstBadges(node,item) {
   const b=culling.byId.get(item.id);if(!b)return;
@@ -2652,9 +2687,55 @@ function promptKeepSharpest() {
   if (guardStageCull()) return;
   const burst=culling.byId.get(state.selected),best=bestIn(burst);if(!best || state.busy || state.deleting || state.pendingSaves)return;
   burstPrompt={session:state.session.id,ids:[...burst.ids],best};
-  const items=burst.ids.map(id=>state.session.items.find(i=>i.id===id)),changes=items.filter(i=>i.flag!==(i.id===best?'pick':'reject'));
-  $('burst-summary').textContent=`Pick ${items.find(i=>i.id===best).name} and reject the other ${items.length-1} frame${items.length===2?'':'s'}. ${changes.length} flag${changes.length===1?'':'s'} will change.`;
-  $('burst-changes').textContent=items.map(i=>`${i.name}: ${i.flag} → ${i.id===best?'pick':'reject'}`).join('\n');$('burst-dialog').showModal();
+  const byId = new Map(state.session.items.map(item => [item.id, item]));
+  const proposed = id => id === best ? 'pick' : 'reject';
+  const changes = burst.ids.filter(id => byId.get(id).flag !== proposed(id));
+  $('burst-summary').textContent = `Pick ${byId.get(best).name} and reject the other ${quantity(burst.ids.length - 1, 'frame')}. ${quantity(changes.length, 'flag')} will change.`;
+  const picks = changes.filter(id => byId.get(id).flag === 'pick').length;
+  const visible = new Set(filtered().map(item => item.id));
+  const hidden = changes.filter(id => !visible.has(id)).length;
+  if (picks || hidden) {
+    const warning = document.createElement('span');
+    warning.className = 'burst-warning';
+    const notes = [];
+    if (picks) notes.push(`${quantity(picks, 'existing pick')} will be rejected.`);
+    if (hidden) notes.push(`${quantity(hidden, 'change')} outside this view.`);
+    warning.textContent = notes.join(' ');
+    $('burst-summary').append(warning);
+  }
+  const labels = { none: 'Unflagged', pick: 'Pick', reject: 'Reject' };
+  const ranked = [...burst.ids].sort((a, b) => culling.scores.get(b) - culling.scores.get(a));
+  $('burst-changes').replaceChildren(...ranked.map(id => {
+    const item = byId.get(id), next = proposed(id), focus = focusOf(id);
+    const row = document.createElement('li'), photo = document.createElement('span');
+    photo.className = 'burst-preview';
+    const image = thumbnail(item, photo, { original: true, lazy: true });
+    if (focus) image.onload = () => {
+      const box = PhotoCullView.place({ width: image.naturalWidth, height: image.naturalHeight },
+        { width: photo.clientWidth, height: photo.clientHeight }, 1, focus);
+      image.style.objectFit = 'none';
+      image.style.objectPosition = `${box.left}px ${box.top}px`;
+    };
+    photo.append(image);
+    const name = document.createElement('span'), flags = document.createElement('span');
+    showFilename(name, item.name);
+    flags.className = 'burst-flags';
+    if (item.flag !== next) flags.append(labels[item.flag] + ' → ');
+    const action = document.createElement('strong');
+    action.textContent = labels[next];
+    action.className = next;
+    flags.append(action);
+    if (item.flag === next) flags.append(' · unchanged');
+    const score = document.createElement('span'), area = document.createElement('span');
+    score.className = 'burst-score';
+    score.textContent = culling.scores.get(id).toFixed(1);
+    area.className = 'burst-area';
+    area.textContent = focus ? 'AF crop' : 'Full frame';
+    row.append(photo, name, score, flags, area);
+    return row;
+  }));
+  $('burst-changes').scrollTop = 0;
+  $('burst-dialog').showModal();
 }
 $('focus-toggle').onclick=()=>commands.execute('focus-overlay');$('compare-mode').onclick=()=>commands.execute('view-compare');
 $('burst-stack').onclick=()=>commands.execute('burst-stack');$('burst-keep').onclick=()=>commands.execute('burst-keep');
@@ -2671,8 +2752,7 @@ survey=PhotoCullSurvey.create({api,session:()=>state.session?.id,revision:()=>`$
   decide:(id,patch)=>{const item=state.session?.items.find(photo=>photo.id===id);if(item && !state.busy && !state.deleting)return decide(patch,item);}
 
 });
-const narrowLayout=()=>matchMedia('(max-width: 900px)').matches;
-const inspectorShown=()=>narrowLayout()?document.body.classList.contains('mobile-details'):layoutPrefs.details;
+const inspectorShown = () => compactLayout.matches ? compactPane === 'details' : layoutPrefs.details;
 tether=PhotoCullTether.create({api,toast,emptyChanged:renderEmptyStage,shutterShortcut:()=>shortcutLabel(commands.commands.find(c=>c.id==='tether-shutter')),
   settings:()=>state.settings,saveSettings:async patch=>{state.settings=await api.settings(patch);return state.settings;},
   session:()=>state.session,mode:()=>state.mode,photo,selection,history,item:id=>state.session?.items.find(i=>i.id===id),original:()=>state.showOriginal,imageUrl:(item,kind)=>imageUrl(item,kind),
@@ -2686,7 +2766,7 @@ tether=PhotoCullTether.create({api,toast,emptyChanged:renderEmptyStage,shutterSh
   pin:id=>{if(!survey.pinReference(id))return false;if(state.fullscreen)void setFullscreen(false);loupe.cancelHand();state.generation++;state.mode='compare';render();return true;},
   unpin:()=>{survey.unpin();if(state.mode==='compare'){state.mode=stageMode();render();}tether.render();},
   studio:()=>state.studio,enterStudio:()=>{if(!state.studio)setMode('tether');},
-  revealDock:()=>{if(narrowLayout()?!document.body.classList.contains('mobile-sources'):!layoutPrefs.dock)togglePane('sources');},inspectorVisible:inspectorShown,
+  revealDock:()=>{if(compactLayout.matches ? compactPane !== 'sources' : !layoutPrefs.dock)togglePane('sources');},inspectorVisible:inspectorShown,
   reviewView:loupe.view,reviewViewport:$('image-viewport'),stageChanged:()=>{loupe.cancelHand();render();},
   updateItems:(session,items)=>developView.host.updateItems(session,items),thumbnailsChanged:()=>render(),
   showTestShot:frame=>{

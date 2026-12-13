@@ -40,9 +40,54 @@ async function main() {
     await page.locator('.compare-photo').nth(1).click();await page.keyboard.press('p');await page.waitForFunction(()=>state.session.items[1].flag==='pick');await page.keyboard.press('4');await page.waitForFunction(()=>state.session.items[1].rating===4);assert.equal(await page.evaluate(()=>state.session.items[0].flag),'none');
     await page.keyboard.press('Control+0');await page.keyboard.press('z');await page.waitForFunction(()=>survey.panes.every(p=>p.view.zoom.mode==='ratio'));assert.equal(await page.locator('.compare-photo .focus-box').count(),4);checks.push('four-pane Compare links zoom; pick and rate affect keyboard-focused pane');
     await page.screenshot({path:path.join(reports,'bonus-compare-four-linux.png')});
+    await page.setViewportSize({width: 320, height: 700});
+    assert.ok(await page.locator('.compare-caption').evaluateAll(captions => captions.every(cap => {
+      const reachable = el => {
+        const box = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      };
+      return cap.querySelector('.filename').offsetWidth > 65 && cap.scrollWidth <= cap.clientWidth &&
+        [...cap.querySelectorAll('button,select')].every(reachable);
+    })));
+    await page.setViewportSize({width: 1440, height: 960});
+    checks.push('four-pane Compare keeps filenames, flags and ratings visible at 320 px');
     await page.evaluate(()=>{setMode('review');state.selected=state.session.items[0].id;state.marked=new Set(state.session.items.slice(0,2).map(i=>i.id));setMode('compare');});await page.keyboard.press('ArrowRight');assert.equal(await page.evaluate(()=>survey.state.ids[0]),await page.evaluate(()=>state.session.items[2].id));
     await page.locator('.compare-bar input').uncheck();await page.evaluate(()=>document.activeElement?.blur());await page.keyboard.press('z');assert.notEqual(await page.evaluate(()=>survey.panes[0].view.zoom.mode),await page.evaluate(()=>survey.panes[1].view.zoom.mode));checks.push('candidate arrows avoid duplicate panes and unlink permits independent zoom');
-    await page.keyboard.press('c');await page.evaluate(()=>{state.selected=state.session.items[0].id;resetSelection();render();});await page.locator('#burst-keep').click();await page.locator('#burst-dialog').waitFor({state:'visible'});assert.match(await page.locator('#burst-summary').textContent(),/frame-2.ARW/);await page.locator('#burst-cancel').click();assert.equal(await page.evaluate(()=>window.__bonusMock.keeps.length),0);
+    await page.keyboard.press('c');
+    await page.evaluate(()=>{state.selected=state.session.items[0].id;resetSelection();render();});
+    await page.locator('#pick').click();
+    await page.waitForFunction(() => !state.pendingSaves);
+    await page.locator('#search').fill('frame-1');
+    await page.locator('#burst-keep').click();
+    await page.locator('#burst-dialog').waitFor({state:'visible'});
+    assert.match(await page.locator('#burst-summary').textContent(),/frame-2.ARW/);
+    assert.match(await page.locator('#burst-summary').textContent(), /1 existing pick will be rejected/);
+    assert.match(await page.locator('#burst-summary').textContent(), /1 change outside this view/);
+    const rows = page.locator('#burst-changes li');
+    assert.deepEqual(await rows.locator('.filename').allTextContents(), ['frame-2.ARW', 'frame-3.ARW', 'frame-1.ARW']);
+    assert.match(await rows.nth(0).textContent(), /30\.0.*Pick/);
+    assert.match(await rows.nth(1).textContent(), /20\.0.*Unflagged → Reject/);
+    const crop = await rows.nth(2).locator('img').evaluate(async image => {
+      await image.decode();
+      const style = getComputedStyle(image), [left, top] = style.objectPosition.split(' ').map(parseFloat);
+      return { fit: style.objectFit, x: (image.clientWidth / 2 - left) / image.naturalWidth,
+        y: (image.clientHeight / 2 - top) / image.naturalHeight };
+    });
+    assert.equal(crop.fit, 'none');
+    assert.ok(Math.abs(crop.x - .68) < .001 && Math.abs(crop.y - .42) < .001);
+    await page.setViewportSize({width: 320, height: 700});
+    assert.ok(await page.locator('#burst-dialog').evaluate(dialog => [dialog, dialog.querySelector('ol')].every(el => el.scrollWidth <= el.clientWidth)));
+    await page.setViewportSize({width: 667, height: 375});
+    assert.ok(await page.locator('#burst-dialog').evaluate(dialog => {
+      const list = dialog.querySelector('ol');
+      return dialog.scrollHeight <= dialog.clientHeight && list.children[1].getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom;
+    }), 'the top two candidates and confirmation fit together in landscape');
+    await page.locator('#burst-cancel').click();
+    assert.equal(await page.evaluate(()=>window.__bonusMock.keeps.length),0);
+    await page.setViewportSize({width: 1440, height: 960});
+    await page.locator('#search').fill('');
+    await page.waitForFunction(()=>document.querySelector('#metadata').textContent.includes('Rank 3 of 3'));
+    checks.push('Details ranks the active frame and Keep sharpest shows scores and proposed flags in order at phone width');
     await page.locator('#burst-keep').click();await page.locator('#burst-confirm').click();await page.locator('#burst-dialog').waitFor({state:'hidden'});assert.equal(await page.evaluate(()=>window.__bonusMock.keeps.length),1);assert.deepEqual(await page.evaluate(()=>state.session.items.slice(0,3).map(i=>i.flag)),['reject','pick','reject']);checks.push('Keep sharpest previews exact flag changes and only submits after confirmation');
     await page.keyboard.press('d');await page.waitForFunction(()=>document.querySelector('#develop-timing').textContent.includes('settled'));await page.evaluate(()=>{developView.change('light.exposure',1);});await page.keyboard.press('Shift+Backslash');await page.locator('#develop-wipe').waitFor({state:'visible'});await page.locator('#develop-wipe').focus();await page.keyboard.press('ArrowRight');assert.equal(await page.locator('#develop-wipe').getAttribute('aria-valuenow'),'51');
     const frame=await page.locator('.develop-frame').boundingBox();await page.mouse.move(frame.x+frame.width*.51,frame.y+frame.height*.5);await page.mouse.down();await page.mouse.move(frame.x+frame.width*.7,frame.y+frame.height*.5,{steps:6});await page.mouse.up();assert.ok(Number(await page.locator('#develop-wipe').getAttribute('aria-valuenow'))>=69);assert.equal(await page.locator('.develop-frame .focus-box').count(),1);

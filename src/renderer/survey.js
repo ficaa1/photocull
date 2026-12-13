@@ -124,7 +124,17 @@
           const unpin=el('button','button quiet','Unpin');unpin.onclick=()=>this.host.unpin?.();
           caption.append(replace,unpin);
         }
-        for(const [text,flag] of [['P','pick'],['X','reject'],['U','none']]) {const b=el('button','button quiet',text);b.title=flag==='none'?'Clear flag':flag==='pick'?'Pick':'Reject';b.onclick=()=>{if(!record.id)return;this.activate(index);void this.host.decide(record.id,{flag});};caption.append(b);}
+        record.flags = [];
+        for (const [key, flag, action] of [['P','pick','Pick'], ['X','reject','Reject'], ['U','none','Clear']]) {
+          const button = el('button', 'button quiet');
+          button.title = flag === 'none' ? 'Clear flag' : action;
+          button.setAttribute('aria-label', button.title);
+          button.append(el('span', 'compare-key', key), el('span', 'compare-action', action));
+          button.dataset.flag = flag;
+          button.onclick = () => { if (!record.id) return; this.activate(index); void this.host.decide(record.id, {flag}); };
+          if (flag !== 'none') record.flags.push(button);
+          caption.append(button);
+        }
         const rating=record.rating=el('select');
         for(let i=0;i<=5;i++){const o=el('option','',i?`${i} ★`:'—');o.value=i;rating.append(o);}rating.onchange=()=>{if(!record.id)return;this.activate(index);void this.host.decide(record.id,{rating:Number(rating.value)});};caption.append(rating);
         pane.append(viewport,caption);this.container.append(pane);
@@ -171,6 +181,7 @@
         const decision = item.flag === 'pick' ? ' · Pick' : item.flag === 'reject' ? ' · Reject' : '';
         PhotoCullPresentation.filename(p.name, item.name, decision + (p.previewUnavailable ? ' · Preview unavailable' : ''));
         p.rating.value=item.rating;
+        for (const button of p.flags) button.setAttribute('aria-pressed', String(item.flag === button.dataset.flag));
         p.view.setFocus(this.host.focus(p.id),this.host.overlay());
       }
     }
