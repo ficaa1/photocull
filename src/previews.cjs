@@ -198,7 +198,7 @@ class PreviewService {
     const full = kind === 'full';
     if (policy !== 'off' && !rejected.has('rendered') && kind !== 'thumb') {
       const cached = await this.renders.cached(item, full);
-      if (cached) { this.renders.stats.renderCacheHits++; return { ...cached, info: { ...cached.info, orientation: inventory.record.orientation || cached.info.orientation } }; }
+      if (cached) { this.renders.stats.renderCacheHits++; return cached; }
     }
     const order = kind === 'thumb' ? ['ThumbnailImage', 'ThumbnailTIFF', 'PreviewImage', 'JpgFromRaw', 'OtherImage'] : TAGS;
     let candidate = chooseCandidate(Object.values(inventory.record.candidates).filter(c => c.status === 'ready' && !rejected.has(c.tag)), edge);
@@ -225,8 +225,7 @@ class PreviewService {
       (!candidate || kind !== 'thumb' && policy === 'small' && Math.max(candidate.width, candidate.height) < edge);
     if (shouldRender) {
       try {
-        const rendered = await this.renders.get(item, full, priority);
-        return { ...rendered, info: { ...rendered.info, orientation: inventory.record.orientation || rendered.info.orientation } };
+        return await this.renders.get(item, full, priority, inventory.record.orientation);
       }
       catch (error) {
         if (!candidate) throw error;

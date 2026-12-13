@@ -165,6 +165,28 @@ test('close aborts active heavy work and cancels pending renders without blackli
   await p.close(); await Promise.all([active, pending]); assert.equal(await p.failure(item), null);
 });
 
+test('full-size Bayer detail keeps fine neutral stripes distinct in one tagged JPEG', async t => {
+  const { dir, cache } = await setup(t), file = path.join(dir, 'bars.DNG');
+  await fs.writeFile(file, require('./fixtures/bayer-chart.cjs')());
+  const item = { id: 'bars', path: file, raw: true, fingerprint: 'chart' };
+  const previews = service(t, cache, {});
+  const jpeg = await previews.get(item, 'full');
+  const metadata = await sharp(jpeg).metadata();
+  assert.deepEqual([metadata.width, metadata.height, metadata.hasProfile], [180, 300, true]);
+  const pixels = await sharp(jpeg).extract({ left: 30, top: 30, width: 120, height: 240 }).raw().toBuffer();
+  let cast = 0, contrast = 0;
+  for (let i = 0; i < pixels.length; i += 3) {
+    const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+    cast += Math.max(r, g, b) - Math.min(r, g, b);
+    const row = Math.floor(i / (120 * 3));
+    contrast += row % 6 < 3 ? -g : g;
+  }
+  assert.ok(cast / (pixels.length / 3) < 5, 'black and white stripes should stay neutral');
+  assert.ok(contrast / (pixels.length / 6) > 200, 'adjacent stripes must remain distinct');
+  const rendered = await previews.renders.cached(item, true);
+  assert.ok(jpeg.equals(await fs.readFile(rendered.file)), 'serve the upright render without another lossy encode');
+});
+
 test('LibRaw worker enforces cancellation and timeout', async t => {
   const { dir, item } = await setup(t), controller = new AbortController(); controller.abort();
   await assert.rejects(renderRaw(item.path, path.join(dir, 'out.jpg'), { signal: controller.signal }), e => e.code === 'CANCELED');
