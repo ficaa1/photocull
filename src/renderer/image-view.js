@@ -148,6 +148,10 @@
       viewport.addEventListener('pointercancel', () => this.cancel());
       viewport.addEventListener('lostpointercapture', () => this.cancel());
       viewport.addEventListener('pointerleave', () => { if (!this.pointer) this.hover = null; });
+      // Otherwise Chromium can treat a swipe as a fling and swallow the next tap.
+      if (onSwipe) viewport.addEventListener('touchmove', event => {
+        if (this.pointer?.swipe && event.cancelable) event.preventDefault();
+      }, { passive: false });
       viewport.addEventListener('wheel', event => this.wheel(event), { passive: false });
       // WKWebView (macOS) reports trackpad pinch as gesture events instead of Ctrl+wheel.
       viewport.addEventListener('gesturestart', event => { event.preventDefault(); this.gesture = this.percent(); });

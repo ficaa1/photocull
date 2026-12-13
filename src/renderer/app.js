@@ -2,7 +2,7 @@ const api = window.photocull;
 const $ = id => document.getElementById(id);
 const state = { deleting: false, session: null, selected: null, marked: new Set(), anchor: null, filter: 'all', query: '', metadataFilters: {}, mode: 'review', studio: false, fullscreen: false,
   generation: 0, previewRevision: 0, showOriginal: false, proposals: [], proposalsLoading: false, proposalsBusy: false, proposalWarning: '', pendingSaves: 0, saveError: false, busy: false, settings: { autoAdvance: true, recursive: false, autoOpenCards: true, colors: [], naming: { template: '{filename}', text: '', start: 1 } }, settingsReady: false, colorFilter: '', devices: [], deviceError: '', autoOpened: new Set(), copy: { running: false, destination: null, copiedTo: null } };
-let toastTimer, metadataTimer, framePending = false, handoffUsageKey = '', handoffUsageGeneration = 0;
+let toastTimer, metadataTimer, framePending = false, gridPosition, handoffUsageKey = '', handoffUsageGeneration = 0;
 const gridNodes = new Map(), filmNodes = new Map();
 const culling = { metadata:new Map(), jobs:new Map(), scores:new Map(), bursts:[], byId:new Map(), expanded:new Set(), epoch:0, paused:false, running:false };
 let metadataIndex;
@@ -419,19 +419,25 @@ api.onSidecarWarning(warning => { if (state.session?.id === warning.session) toa
 void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
 
 function renderCounts() {
-  const all = viewedItems(), items = all.filter(i => !i.trashed);
-  const count = items.filter(reviewed).length;
-  $('count-trash').textContent = formatCount(all.length - items.length);
-  $('count-all').textContent = formatCount(items.length);
-  $('count-unreviewed').textContent = formatCount(items.length - count);
-  for (const flag of ['pick', 'reject']) $(`count-${flag}`).textContent = formatCount(items.filter(i => i.flag === flag).length);
+  const counts = { all: 0, unreviewed: 0, pick: 0, reject: 0, rated: 0, external: 0, trash: 0 };
+  for (const item of viewedItems()) {
+    if (item.trashed) { counts.trash++; continue; }
+    counts.all++;
+    if (!reviewed(item)) counts.unreviewed++;
+    if (item.flag === 'pick' || item.flag === 'reject') counts[item.flag]++;
+    if (item.rating > 0) counts.rated++;
+    if (item.externalEdit) counts.external++;
+  }
   const proposed = pendingProposals().length;
-  $('count-external').textContent = `${formatCount(items.filter(i => i.externalEdit).length)}${proposed ? ` (${formatCount(proposed)})` : ''}`;
+  for (const [key, count] of Object.entries(counts)) {
+    $(`count-${key}`).textContent = formatCount(count) + (key === 'external' && proposed ? ` (${formatCount(proposed)})` : '');
+  }
   $('count-external').title = proposed ? `${proposed} proposed matches awaiting review` : '';
-  $('count-rated').textContent = formatCount(items.filter(i => i.rating > 0).length);
-  $('progress-text').textContent = `${formatCount(count)} of ${formatCount(items.length)}`;
-  $('progress-fill').style.width = `${items.length ? count / items.length * 100 : 0}%`;
+  const count = counts.all - counts.unreviewed;
+  $('progress-text').textContent = `${formatCount(count)} of ${formatCount(counts.all)}`;
+  $('progress-fill').style.width = `${counts.all ? count / counts.all * 100 : 0}%`;
   document.querySelectorAll('.filter').forEach(button => { const active = button.dataset.filter === state.filter; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
+  return counts;
 }
 
 function render(reset = false) {
@@ -440,7 +446,7 @@ function render(reset = false) {
   $('export').disabled = state.busy || state.deleting || !state.session?.items.length;
   $('export-menu-button').disabled = $('contact-sheet').disabled = state.busy || state.deleting || !state.session?.items.length;
   $('image-export').disabled = state.busy || !state.session?.items.length || state.deleting || state.copy.running;
-  renderCounts();
+  const counts = renderCounts();
   $('original-toggle').hidden = !state.session?.items.some(i=>i.externalEdit) || state.mode==='develop';
   $('original-toggle').textContent = state.showOriginal ? 'Show External edits (\\)' : 'Show originals (\\)';
   $('original-toggle').setAttribute('aria-pressed',String(state.showOriginal));
@@ -460,12 +466,10 @@ function render(reset = false) {
   $('compact-workspace').querySelector('[value=compare]').hidden = state.mode !== 'compare';
   $('compact-workspace').value = state.mode;
   const hasProposals = state.filter === 'external' && (pendingProposals(true).length || state.proposalsLoading || state.proposalWarning);
-  const folder = tether?.viewedFolder(), emptyFolder = folder && !state.session?.items.some(item => item.tetherFolder === folder && !item.trashed);
   $('no-matches').hidden = !loaded || !!items.length || !!hasProposals || test || state.mode === 'compare' && !survey.root.hidden;
-  $('no-matches-message').textContent = emptyFolder && state.filter !== 'trash' ? `No photos in ${folder}.` : 'No matches.';
-  $('reset-filter').hidden = !!emptyFolder && state.filter !== 'trash';
   $('review').hidden = !test && (!loaded || !items.length || !photoStage());
   $('grid').hidden = !loaded || !items.length && !hasProposals || state.mode !== 'grid';
+  if (reset || $('grid').hidden) gridPosition = null;
   $('grid-size-control').hidden = !loaded || state.mode !== 'grid';
   $('review-mode').setAttribute('aria-pressed', String(state.mode === 'review')); $('grid-mode').setAttribute('aria-pressed', String(state.mode === 'grid'));
   $('review-mode').classList.toggle('active', state.mode === 'review');
@@ -475,6 +479,7 @@ function render(reset = false) {
   document.body.classList.toggle('tether-active', state.studio);
   const titles = { all: 'Photos', unreviewed: 'Unreviewed', pick: 'Picks', reject: 'Rejects', rated: 'Rated', external: 'External edits', trash: 'Trash' };
   $('view-title').textContent = loaded ? titles[state.filter] : 'Photos';
+  if (!$('no-matches').hidden) renderNoMatches(titles[state.filter], counts);
   $('view-count').textContent = loaded ? `${formatCount(items.length)}${state.marked.size > 1 ? ` · ${formatCount(state.marked.size)} selected` : ''}` : '';
   renderBulkActions();
   if (deletePrompt && (state.session?.id !== deletePrompt.session || viewKey() !== deletePrompt.view || !sameIds(deletePrompt.ids))) hideDeletePrompt();
@@ -565,6 +570,13 @@ function renderSelection() {
   renderDecision(item);
   renderColorLabels(item);
   const locked = !!testBlocksCulling();
+  const currentOnly = $('current-only');
+  currentOnly.hidden = locked || state.marked.size < 2;
+  if (!currentOnly.hidden) {
+    const label = `${formatCount(state.marked.size)} selected`;
+    currentOnly.firstElementChild.textContent = label;
+    currentOnly.setAttribute('aria-label', `${label}. Select only the current photo`);
+  }
   for (const button of document.querySelectorAll('.decision-bar button, #color-labels button')) button.disabled = locked;
   if (locked) { $('detail-decision').textContent = testCullMessage; $('flag-overlay').hidden = true; }
   renderFilmstrip(items, index);
@@ -682,7 +694,14 @@ function thumbnail(item, container) {
   return image;
 }
 
+function centerFilmstrip() {
+  const strip = $('filmstrip'), card = strip.querySelector('.current');
+  if (card && photoStage()) strip.scrollLeft = card.offsetLeft - (strip.clientWidth - card.offsetWidth) / 2;
+}
+new ResizeObserver(centerFilmstrip).observe($('filmstrip'));
+
 function renderFilmstrip(items, index) {
+  const strip = $('filmstrip'), previous = strip.querySelector('.current');
   items=stackItems(items);index=items.findIndex(i=>i.id===state.selected);
   const start = Math.max(0, index - 3), nearby = items.slice(start, Math.min(items.length, index + 5));
   if (photoStage()) void api.visible(state.session.id, nearby.map(i => i.id)).catch(() => {});
@@ -701,8 +720,9 @@ function renderFilmstrip(items, index) {
   });
   // Only when the cards differ: re-inserting a card drops its hover state, so a card under the
   // pointer or a finger blinked on every analysis tick.
-  const strip = $('filmstrip');
-  if (nodes.length !== strip.children.length || nodes.some((node, i) => strip.children[i] !== node)) strip.replaceChildren(...nodes);
+  const changed = nodes.length !== strip.children.length || nodes.some((node, i) => strip.children[i] !== node);
+  if (changed) strip.replaceChildren(...nodes);
+  if (changed || previous !== filmNodes.get(state.selected)) centerFilmstrip();
   const retained = new Set(nearby.map(item => item.id)); for (const id of filmNodes.keys()) if (!retained.has(id)) filmNodes.delete(id);
 
 }
@@ -754,6 +774,16 @@ function renderGrid() {
   const viewport = $('grid'), container = $('grid-content'), items = stackItems(filtered());
   const { columns, width, rowHeight } = gridLayout();
   container.style.height = `${Math.ceil(items.length / columns) * rowHeight}px`;
+  // Reveal the row before choosing virtual cards. A scroll or background refresh leaves it alone.
+  if (!gridPosition || gridPosition.id !== state.selected || gridPosition.columns !== columns || gridPosition.rowHeight !== rowHeight) {
+    gridPosition = { id: state.selected, columns, rowHeight };
+    const index = items.findIndex(item => item.id === state.selected);
+    if (index >= 0 && !marquee?.active) {
+      const top = Math.floor(index / columns) * rowHeight;
+      if (top < viewport.scrollTop) viewport.scrollTop = top;
+      else if (top + rowHeight > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = Math.min(top, top + rowHeight - viewport.clientHeight);
+    }
+  }
   const first = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - 1) * columns;
   const last = Math.min(items.length, (Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) + 1) * columns);
   const retained = new Set();
@@ -774,6 +804,7 @@ function renderGrid() {
       node.title = item.name; node.setAttribute('aria-label', item.name); node.setAttribute('aria-description', thumbStatus(item) || 'Unreviewed'); container.append(node); gridNodes.set(item.id, node);
     }
     node.classList.toggle('selected', state.marked.has(item.id)); node.classList.toggle('current', item.id === state.selected);
+    node.setAttribute('aria-current', String(item.id === state.selected));
     node.style.left = `${(i % columns) * width}px`; node.style.top = `${Math.floor(i / columns) * rowHeight}px`;
     node.style.width = `${width - 10}px`; node.style.height = `${rowHeight - 12}px`;
   }
@@ -872,14 +903,7 @@ function select(id, event = {}) {
   // Zoom level and position carry over to the next photo, as in Lightroom.
   // Plain navigation stays on the cheap path; only selection-size changes need the full render.
   if (wasMulti || state.marked.size > 1 || deletePrompt) render(); else renderSelection();
-  if (state.mode === 'grid') {
-    const items = stackItems(filtered()), index = items.findIndex(i => i.id === id);
-    const { columns, rowHeight } = gridLayout();
-    const y = Math.floor(index / columns) * rowHeight;
-    if (y < $('grid').scrollTop) $('grid').scrollTop = y;
-    else if (y + rowHeight > $('grid').scrollTop + $('grid').clientHeight) $('grid').scrollTop = y + rowHeight - $('grid').clientHeight;
-    requestGrid();
-  }
+  if (state.mode === 'grid') requestGrid();
 }
 function navigate(delta, extend = false) {
   if(state.mode==='compare'){survey.swap(delta<0?-1:1);return;}
@@ -1093,6 +1117,7 @@ async function history(direction, expectedMove) {
     regroupBursts();
     state.selected = items[0].id; state.anchor = state.selected; state.marked = new Set(items.map(i => i.id));
     render(); setStatus('Saved');
+    if (items.length > 1) toast(`${direction === 'redo' ? 'Redid' : 'Undid'} changes to ${quantity(items.length, 'photo')}.`);
   } catch (e) { toast(e.message); }
 }
 
@@ -1146,6 +1171,54 @@ $('compact-workspace').onchange = event => setMode(event.target.value);
 if (api.server) $('compact-workspace').querySelector('[value=develop]').remove();
 $('review-mode').onclick = () => setMode('review'); $('grid-mode').onclick = () => setMode('grid'); $('develop-mode').onclick = () => setMode('develop'); $('tether-mode').onclick = () => setMode('tether');
 const filterPanel = $('metadata-filters');
+let searchOrigin;
+function setQuery(query) {
+  if (!state.query) searchOrigin = state.selected;
+  if (!query && !state.selected) state.selected = searchOrigin;
+  state.query = query;
+  if ($('search').value !== query) $('search').value = query;
+  $('grid').scrollTop = 0;
+  render(true);
+}
+function renderNoMatches(title, counts) {
+  const folder = tether?.viewedFolder(), filters = state.colorFilter || Object.keys(state.metadataFilters).length;
+  const show = (filter, query = '') => { clearFilters(); state.filter = filter; setQuery(query); };
+  const showAll = ['Show all photos', () => show('all')];
+  let heading, hint = '', primary = showAll, alternate;
+  if (folder && !counts.all && !counts.trash && state.filter !== 'trash') {
+    heading = `No photos in ${folder}.`;
+    primary = null;
+  } else if (state.query || filters) {
+    heading = state.filter === 'all' ? 'No matching photos' : `No matches in ${title}`;
+    if (state.query) {
+      hint = `No photos match “${state.query}”.`;
+      primary = ['Clear search', () => setQuery('')];
+      if (state.filter !== 'all' || filters) alternate = ['Search all photos', () => show('all', state.query)];
+    } else {
+      hint = 'Try removing a filter.';
+      primary = ['Clear filters', () => show(state.filter)];
+    }
+  } else if (!counts.all && counts.trash) {
+    heading = 'All photos are in Trash';
+    primary = ['Show Trash', () => show('trash')];
+  } else if (state.filter === 'unreviewed') {
+    heading = 'Review complete';
+    hint = `${quantity(counts.all, 'photo')} reviewed · ${quantity(counts.pick, 'pick')} · ${quantity(counts.reject, 'reject')}`;
+    if (counts.pick) {
+      primary = [`Show ${quantity(counts.pick, 'pick')}`, () => show('pick')];
+      alternate = showAll;
+    }
+  } else {
+    heading = { pick: 'No picks yet', reject: 'No rejects', rated: 'No rated photos', external: 'No external edits', trash: 'Trash is empty' }[state.filter];
+  }
+  for (const [node, text] of [[$('no-matches-message'), heading], [$('no-matches-detail'), hint]]) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+  for (const [button, action] of [[$('reset-filter'), primary], [$('empty-alternate'), alternate]]) {
+    button.hidden = !action;
+    if (action) [button.textContent, button.onclick] = action;
+  }
+}
 function clearFilters() {
   state.filter = 'all'; state.query = ''; $('search').value = '';
   clearMetadataFilters();
@@ -1306,11 +1379,21 @@ iptc.addEventListener('keydown', event => {
 iptc.onsubmit = event => { event.preventDefault(); void saveIptc(Object.fromEntries([...dirtyFields].map(field => [field, iptc.elements[field].value]))); };
 $('iptc-add').onclick = () => { const word = $('iptc-keyword').value.trim(); if (word) void saveIptc({ addKeyword: word }); };
 $('iptc-keyword').onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); $('iptc-add').click(); } };
-$('search').oninput = event => { state.query = event.target.value; $('grid').scrollTop = 0; render(true); };
+$('search').oninput = event => setQuery(event.target.value);
+$('search').onkeydown = event => {
+  if (event.isComposing || event.key !== 'Escape' && event.key !== 'Enter') return;
+  event.preventDefault();
+  if (event.key === 'Escape') setQuery('');
+  if (!$('no-matches').hidden) $('reset-filter').focus();
+  else if (!$('review').hidden) $('image-viewport').focus();
+  else $('search').blur();
+};
 document.querySelectorAll('.filter').forEach(button => { button.onclick = () => {
   state.filter = button.dataset.filter; if (state.filter === 'external') setMode('grid'); $('grid').scrollTop = 0; render(true);
 }; });
-$('reset-filter').onclick = () => { clearFilters(); render(true); };
+$('undo').onclick = () => commands.execute('undo');
+$('redo').onclick = () => commands.execute('redo');
+$('current-only').onclick = () => { resetSelection(); render(); $('image-viewport').focus({ preventScroll: true }); };
 $('previous').onclick = () => navigate(-1); $('next').onclick = () => navigate(1);
 $('pick').onclick = () => decide({ flag: photo()?.flag === 'pick' ? 'none' : 'pick' });
 $('reject').onclick = () => decide({ flag: photo()?.flag === 'reject' ? 'none' : 'reject' });
@@ -1717,6 +1800,8 @@ function renderBulkActions() {
   $('trash-restore').hidden = !loaded || state.filter !== 'trash' || !trashed;
   $('empty-trash').hidden = !loaded || state.filter !== 'trash' || !trashed;
   $('trash-restore').disabled = $('empty-trash').disabled = locked;
+  $('history-actions').hidden = !loaded || testBlocksCulling();
+  $('undo').disabled = $('redo').disabled = locked || outstandingDecisions.size > 0;
 }
 
 function scopeItems(scope) {

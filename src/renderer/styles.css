@@ -228,7 +228,11 @@ input[type=search] { width: 100%; padding-left: 26px; font-size: var(--fs-s); }
 .empty-title { margin: 0 0 var(--s2); color: var(--text-2); font-size: var(--fs-l); }
 .empty-hint { margin: var(--s2) 0 0; color: var(--muted); font-size: var(--fs-s); }
 .empty-state .button { height: 32px; padding: 0 var(--s4); }
-.no-matches { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: var(--s2); color: var(--text-2); font-size: var(--fs-m); }
+.no-matches { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; justify-content: safe center; align-items: center; gap: var(--s4); padding: var(--s4); text-align: center; }
+.no-matches h2 { margin: 0; font-size: var(--fs-xl); font-weight: 600; }
+.no-matches p { max-width: 46ch; margin: var(--s2) 0 0; color: var(--text-2); font-size: var(--fs-m); line-height: 1.5; overflow-wrap: anywhere; }
+.no-matches p:empty { display: none; }
+.empty-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--s2) var(--s4); }
 
 /* Review / loupe. */
 .review { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -288,6 +292,15 @@ button.chip:hover, select.chip:hover { background: #2a2d30f0; color: var(--text)
 .photo-name { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .photo-name strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-m); font-weight: 600; color: var(--text); }
 .photo-name .small { color: var(--muted); }
+.photo-name:has(#current-only:not([hidden])) .small { display: none; }
+#current-only { align-self: flex-start; max-width: 100%; height: 24px; padding-inline: 7px; color: var(--accent); background: var(--accent-bg); border-color: var(--accent-line); }
+#current-only:hover { border-color: var(--accent); }
+#current-only span:first-child { overflow: hidden; text-overflow: ellipsis; }
+#current-only span:last-child { font-size: 17px; }
+@media (pointer: coarse), (max-width: 640px) {
+  .photo-name:has(#current-only:not([hidden])) strong { display: none; }
+  #current-only { height: 44px; }
+}
 .rating { display: flex; gap: 0; flex-shrink: 0; }
 .rating button { min-width: 24px; min-height: 24px; background: none; border: 0; color: var(--star-empty); font-size: 19px; line-height: 1; padding: 4px 3px; border-radius: var(--r1); }
 .rating button:hover { color: #a5abb0; }
@@ -300,12 +313,11 @@ button.chip:hover, select.chip:hover { background: #2a2d30f0; color: var(--text)
 #reject .icon { color: var(--red); }
 .decision.active#pick { color: #d8eedd; border-color: #5f8d6b; background: var(--green-bg); }
 .decision.active#reject { color: #f6d9d7; border-color: #9a6264; background: var(--red-bg); }
-.clear-button { border: 0; border-radius: var(--r1); background: transparent; color: var(--muted); width: var(--control); height: var(--control); padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.clear-button { border: 0; border-radius: var(--r1); background: transparent; color: var(--text-2); min-width: 44px; height: var(--control); padding: 0 var(--s1); }
 .clear-button:hover { color: var(--text); background: var(--hover); }
-.clear-button .icon { width: 15px; height: 15px; }
 
 /* Thumbnails: filmstrip and contact sheet share badge rules. */
-.filmstrip { display: flex; gap: 6px; overflow-x: auto; flex-shrink: 0; height: 88px; padding: 2px 2px var(--s2); scrollbar-width: thin; scrollbar-color: #45494d transparent; }
+.filmstrip { position: relative; display: flex; gap: 6px; overflow-x: auto; flex-shrink: 0; height: 88px; padding: 2px 2px var(--s2); scrollbar-width: thin; scrollbar-color: #45494d transparent; }
 .film-card { position: relative; width: 116px; height: 76px; flex-shrink: 0; border: 0; border-radius: var(--r1); padding: 4px; background: var(--panel); }
 @media (hover: hover) { .film-card:hover { background: var(--raised); } }
 .film-card.selected { background: var(--accent-bg); }
@@ -358,6 +370,15 @@ button.chip:hover, select.chip:hover { background: #2a2d30f0; color: var(--text)
 .grid-caption .subtle { font-size: var(--fs-xs); letter-spacing: .03em; }
 .statusbar { display: flex; align-items: center; gap: var(--s4); min-height: 26px; flex-shrink: 0; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--fs-s); }
 #save-status { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+#preview-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#preview-status:empty, .tether-stage-open #history-actions { display: none; }
+#history-actions { display: flex; flex: none; margin-left: auto; gap: 2px; }
+#history-actions .button { height: 24px; padding-inline: var(--s2); }
+@media (max-width: 640px) {
+  .statusbar { gap: var(--s1); }
+  #grid-size { width: 72px; }
+  .grid-size-control > .icon { display: none; }
+}
 .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); display: inline-block; }
 
 /* Details inspector. */
@@ -521,7 +542,7 @@ dialog details > summary:hover { color: var(--text); }
 .fullscreen-review #preview-source { display: none; }
 .fullscreen-review .review-dock { position: absolute; bottom: 0; left: 0; right: 0; padding: 0 var(--s5) 6px; background: #141516f2; border-top: 1px solid var(--line-strong); z-index: 6; transform: translateY(100%); opacity: 0; visibility: hidden; transition: transform .16s var(--ease), opacity .16s var(--ease), visibility .16s; }
 .fullscreen-review.filmstrip-visible .review-dock { transform: translateY(0); opacity: 1; visibility: visible; }
-.fullscreen-review .filmstrip { justify-content: center; margin: 0; height: 86px; }
+.fullscreen-review .filmstrip { justify-content: safe center; margin: 0; height: 86px; }
 .fullscreen-review .filmstrip-hotspot { display: block; position: absolute; bottom: 0; left: 0; right: 0; height: 24px; z-index: 7; }
 .fullscreen-review.filmstrip-visible .filmstrip-hotspot { pointer-events: none; }
 .fullscreen-review .flag-overlay { top: 36px; }
@@ -884,8 +905,7 @@ dialog details > summary:hover { color: var(--text); }
 @media (pointer: coarse) {
   .decision { min-height: 44px; padding-inline: 14px; font-size: var(--fs-xl); }
   .decision kbd { display: none; }
-  .clear-button { width: 44px; height: 44px; }
-  .clear-button .icon { width: 18px; height: 18px; }
+  .clear-button, #history-actions .button { min-width: 44px; height: 44px; font-size: var(--fs-l); }
   .rating button { min-width: 34px; min-height: 44px; font-size: 22px; }
   .image-nav { width: 40px; height: 56px; top: calc(50% - 28px); }
   .view-actions .button { height: 40px; font-size: var(--fs-l); }
