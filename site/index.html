@@ -71,6 +71,16 @@ code,kbd{font-family:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace;font-
 .frame:hover img{transform:scale(1.015)}
 .hero .frame{margin-top:56px;box-shadow:0 40px 120px -40px #000}
 
+.demo{margin:auto;padding:0;width:min(1280px,96vw,calc((100dvh - 72px) * 16 / 9));max-width:none;max-height:none;border:0;border-radius:10px;background:var(--app);color:var(--ink)}
+.demo:not([open]){display:none}
+.demo::backdrop{background:rgb(0 0 0 / 85%)}
+.demo form{display:flex;align-items:center;justify-content:space-between;padding:4px 4px 4px 18px;font-size:var(--s-small);font-weight:600}
+.demo button{display:grid;place-items:center;width:44px;height:44px;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer}
+.demo button:hover{background:var(--raised)}
+.demo video{display:block;width:100%;height:auto;background:#000}
+.demo :focus-visible{outline-offset:-3px}
+html:has(.demo[open]){overflow:hidden}
+
 /* workflow: four steps on one line */
 .flow{padding-top:var(--section)}
 .flow h2{font-size:var(--s-display);max-width:16ch}
@@ -167,6 +177,9 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
   .btn:hover,.btn:active,.frame:hover img{transform:none}
 }
 
+@media (min-width:1021px) and (max-width:1220px){
+  .hero .btn{padding-inline:10px;gap:6px;font-size:15px}
+}
 @media (max-width:1020px){
   .top nav a.opt{display:none}
   .hero .head{display:block}
@@ -223,7 +236,7 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
         <p class="lede">PhotoCull is a desktop app for photographers. Back up the card, pick your keepers from RAW and JPEG previews, develop the RAWs, hand them to your editor and export finished images.</p>
         <div class="actions">
           <a class="btn primary" href="https://github.com/ficaa1/photocull/releases/latest"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>Download PhotoCull</a>
-          <a class="btn quiet" href="https://github.com/ficaa1/photocull">View the source</a>
+          <a class="btn quiet" id="watch" href="img/photocull.mp4"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3 1.5v13L14 8z"/></svg>Watch demo <span class="muted">1:00</span></a>
         </div>
         <p class="fact">Windows and macOS on Apple Silicon · Free and open source, MIT</p>
       </div>
@@ -238,6 +251,32 @@ footer .meta{grid-column:1/-1;display:flex;justify-content:space-between;gap:16p
     </div>
   </div>
 </section>
+
+<dialog class="demo" id="demo" aria-labelledby="demo-title" closedby="any">
+  <form method="dialog">
+    <span id="demo-title">PhotoCull in one minute</span>
+    <button aria-label="Close demo"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="m4 4 12 12M4 16 16 4"/></svg></button>
+  </form>
+  <video controls playsinline preload="none" width="1280" height="720" src="img/photocull.mp4" aria-labelledby="demo-title" aria-describedby="demo-description">
+    <track kind="captions" src="img/photocull.en.vtt" srclang="en" label="English">
+  </video>
+  <p class="sr" id="demo-description">A photographer flags shots with the keyboard, checks autofocus points, compares a burst at 100% and develops the sharpest RAW. A simulated tethered session shows new photos arriving and focus changing in Live View. Music and camera sounds, no narration.</p>
+</dialog>
+<script type="module">
+const watch = document.getElementById('watch');
+const demo = document.getElementById('demo');
+const video = demo.querySelector('video');
+if (demo.showModal && video.canPlayType('video/mp4')) {
+  watch.setAttribute('aria-haspopup', 'dialog');
+  watch.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    demo.showModal();
+    video.play().catch(() => video.focus());
+  });
+  demo.addEventListener('close', () => video.pause());
+}
+</script>
 
 <section class="flow" id="workflow">
   <div class="wrap">

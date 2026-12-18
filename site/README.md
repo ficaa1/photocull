@@ -2,11 +2,15 @@
 
 The page published at www.filipbiljic.com/photocull/ by `.github/workflows/pages.yml`. Every URL in it is relative, so it works under the `/photocull/` path.
 
-- `index.html`: the page, with its styles inline. It uses no script, tracker or external resource.
-- `img/`: screenshots of the app in AVIF and WebP at two widths, and `social.jpg` for link previews.
+- `index.html`: the page, with inline styles and a small script for the demo dialog. Without JavaScript, the Watch demo link opens the MP4 directly. No trackers or external resources.
+- `img/`: screenshots of the app in AVIF and WebP at two widths, `social.jpg` for link previews, and the demo with its English captions.
 - `fonts/`: Schibsted Grotesk, self-hosted, with its SIL Open Font License.
 - `icon.svg`: the app icon from `assets/icon.svg`.
 - `capture.cjs`, `encode.cjs`: how the screenshots are made. Only the files the page loads are published.
+
+## Demo
+
+`img/photocull.mp4` is the one-minute 720p60 web copy with the original stereo mix. Keep the MP4 header at the front for streaming, and update `img/photocull.en.vtt` if the timing changes. The photographs and music (“Smejem se”) are © Filip Biljić. The tethering sequence uses PhotoCull’s camera simulator.
 
 ## Screenshots
 
