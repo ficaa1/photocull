@@ -200,7 +200,7 @@ test('one request answers for many photos, names each failure and leaves the res
 });
 
 test('a signed-in browser gets the page compressed, keeps its files by version and starts over after an update', { timeout: 60000 }, async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-page-')), folder = await fixtures(path.join(root, "Ana & Tom's $&", 'shoot'), 2), renderer = path.resolve(__dirname, '../src/renderer');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-page-')), folder = await fs.realpath(await fixtures(path.join(root, "Ana & Tom's $&", 'shoot'), 2)), renderer = path.resolve(__dirname, '../src/renderer');
   const origin = await startServer(t, root, folder, 'secret');
   const signedOut = await fetch(origin + '/');
   assert.equal(signedOut.headers.get('cache-control'), 'no-store');
