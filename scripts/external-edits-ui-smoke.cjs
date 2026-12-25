@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const sharp = require('sharp');
 const { launch } = require('./launch.cjs');
 const { externalEditFixtures } = require('./external-edit-fixtures.cjs');
 
@@ -51,6 +52,31 @@ async function scenario(bulkAccept) {
     await page.waitForFunction(n => document.querySelectorAll('.grid-card').length === n, accepted);
     assert.equal(await page.locator('#count-external').textContent(), String(accepted));
     assert.equal(await page.locator('.grid-card').count(), accepted);
+    // An external save reaches the page only as an event, also while a hidden window gets no animation frames.
+    const { file } = f.files[2], id = await page.evaluate(() => state.session.items.find(i => i.name === 'DSC003.ARW').id);
+    const shows = async (selector, colour) => {
+      await sharp({ create: { width: 120, height: 80, channels: 3, background: colour } }).tiff().toFile(file);
+      const wanted = Object.values(colour), saved = page.evaluate(async ({ id, file }) => {
+        const body = JSON.stringify({ method: 'develop-mark', params: [state.session.id, id, { tiff: file, editedBy: 'dehancer' }] });
+        return (await (await fetch('/rpc' + location.search, { method: 'POST', body })).json()).ok;
+      }, { id, file });
+      await page.waitForFunction(({ selector, wanted }) => {
+        const image = document.querySelector(selector); if (!image?.complete || !image.naturalWidth) return false;
+        const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d'); ctx.drawImage(image, 0, 0, 1, 1);
+        const pixel = ctx.getImageData(0, 0, 1, 1).data; return wanted.every((value, i) => Math.abs(value - pixel[i]) < 10);
+      }, { selector, wanted }, { polling: 50, timeout: 10000 });
+      assert.equal(await saved, true);
+    };
+    await page.evaluate(() => {
+      // Resize observers run after a frame's callbacks and before its paint.
+      const probe = document.body.appendChild(document.createElement('div')); probe.style.cssText = 'position:fixed;height:1px'; window.emptyPaints = 0;
+      new ResizeObserver(() => { if (!document.querySelector('.grid-card')) emptyPaints++; }).observe(probe);
+      const frame = n => { probe.style.width = `${n % 2 + 1}px`; requestAnimationFrame(() => frame(n + 1)); }; frame(0);
+    });
+    await shows('.grid-card[title="DSC003.ARW"] img', { r: 200, g: 20, b: 20 });
+    assert.equal(await page.evaluate(() => emptyPaints), 0, 'the grid stays filled while its previews are replaced');
+    await page.evaluate(id => { select(id); setMode('review'); window.requestAnimationFrame = () => 0; }, id);
+    await shows('#review-image', { r: 20, g: 20, b: 200 });
     assert.deepEqual(errors, []);
   } finally {
     await app?.close(); await fs.rm(root, { recursive: true, force: true });

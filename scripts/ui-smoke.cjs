@@ -440,6 +440,12 @@ async function main() {
     await page.locator('#reset-filter').click();
     assert.equal(await page.locator('#photo-name').textContent(), 'DSC_0007.jpg', 'a failed search keeps the current photo');
     const original = await page.locator('#photo-name').textContent();
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press('Control+a');
+    const renamed = await page.evaluate(() => state.marked.size), reloads = new Set();
+    assert.ok(renamed > 30);
+    const countReload = request => { const url = new URL(request.url()); if (url.pathname.startsWith('/image/')) reloads.add(url.searchParams.get('v')); };
+    page.on('request', countReload);
     await page.locator('#source-menu-button').click();
     await page.locator('#batch-rename').click();
     await page.locator('#rename-template').fill('UI-{filename}');
@@ -451,6 +457,9 @@ async function main() {
     await page.locator('#toast button').click();
     await page.waitForFunction(name => document.querySelector('#photo-name').textContent === name, original);
     await fs.access(path.join(photos, original));
+    page.off('request', countReload);
+    assert.ok(reloads.size > 0 && reloads.size < renamed, `renaming ${renamed} photos and undoing it reloaded the previews ${reloads.size} times`);
+    await page.keyboard.press('Escape');
     await page.locator('#image-export').click();
     await page.locator('#image-export-wm-enabled').check();
     await page.locator('#image-export-wm-text').fill('© Studio');
