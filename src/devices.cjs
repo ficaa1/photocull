@@ -171,7 +171,7 @@ class DeviceMonitor {
   constructor({ discover = discoverDevices, inspect = null, onChange = () => {}, intervalMs = 5000 } = {}) {
     this.discover = discover; this.inspect = inspect; this.onChange = onChange; this.intervalMs = intervalMs;
     this.devices = []; this.error = ''; this.busy = null; this.stopped = false;
-    this.states = new Map(); this.tookMs = new Map(); this.queue = new Map(); this.running = null; this.draining = false;
+    this.states = new Map(); this.tookMs = new Map(); this.queue = new Map(); this.running = null; this.draining = false; this.ticked = 0;
     // Replies and events can overtake each other on the way to the page, also across a restart of this process.
     this.rev = Date.now();
   }
@@ -184,6 +184,7 @@ class DeviceMonitor {
       try {
         if (before) await before.done;
         if (this.stopped) return this.snapshot();
+        this.noticeSleep();
         let devices = await this.discover({ maxAgeMs });
         const seals = this.inspect && new Map(await Promise.all(devices.map(async device => [device.id, await sealOf(device)])));
         if (this.stopped) return this.snapshot();
@@ -193,18 +194,23 @@ class DeviceMonitor {
         if (changed) this.announce();
         // An explicit request may follow a change on a card whose state is known.
         this.check(maxAgeMs ? devices.filter(device => device.backup?.checking) : devices);
-      } catch { if (!this.stopped) { this.error = 'Card detection unavailable. You can still open a folder.'; this.unknown(this.devices); this.announce(); } }
+      } catch { if (!this.stopped) { this.error = 'Card detection unavailable. You can still open a folder.'; this.states.clear(); this.unknown(this.devices); this.announce(); } }
       finally { if (this.busy === work) this.busy = null; }
       return this.snapshot();
     })();
     return work.done;
   }
   announce() { this.rev++; this.onChange(this.snapshot()); }
-  // A backup folder or drive that stopped answering must not leave an old "safe to format" standing. Cards take turns, so one state lasts
-  // as long as a few rounds. The clock is the computer's, because the process's own can stop during sleep.
+  // A backup folder or drive that stopped answering must not leave an old "safe to format" standing. Cards take turns, so a state lasts a few rounds.
   expired() {
     const round = [...this.tookMs.values()].reduce((sum, ms) => sum + ms, 0), maxAge = Math.min(Math.max(STATE_MAX_AGE_MS, 3 * round), STATE_LIMIT_MS);
-    return [...this.states].filter(([, { at }]) => !(Date.now() - at <= maxAge && Date.now() >= at)).map(([id]) => ({ id }));
+    return [...this.states].filter(([id, state]) => performance.now() - state.since > this.tookMs.get(id) + maxAge).map(([id]) => ({ id }));
+  }
+  // Cards and backups can change while the computer sleeps, and a set clock looks the same. Either way nothing known counts any more.
+  noticeSleep() {
+    const gap = this.ticked && Date.now() - this.ticked;
+    if (gap >= 0 && gap <= 6 * this.intervalMs) return;
+    this.ticked = Date.now(); this.forget(this.devices); this.announce();
   }
   withStates(devices, seals) {
     for (const { id } of this.expired()) this.states.delete(id);
@@ -225,15 +231,18 @@ class DeviceMonitor {
       this.queue.delete(id);
       if (this.stopped) break;
       if (!this.devices.some(d => d.id === id)) continue;
-      const run = this.running = { id, seal: null, controller: new AbortController() }, { signal } = run.controller, started = Date.now();
+      const run = this.running = { id, seal: null, controller: new AbortController() }, { signal } = run.controller, since = performance.now();
       run.seal = await sealOf(device);
-      const backup = await this.inspect(device, signal).catch(() => null);
+      const backup = await this.inspect(device, signal).catch(() => null), tookMs = performance.now() - since, shown = () => this.devices.find(d => d.id === id)?.backup;
+      // The discovery that confirms this answer can hang, so a card that is not safe stops being called safe now.
+      if (!signal.aborted && !backup?.safe && shown()?.safe) { this.states.delete(id); this.unknown([{ id }]); this.announce(); }
       // Stored only between discoveries, so the next one starts after this check and compares the card with the one it began on.
       while (this.busy) await this.busy.done;
+      this.noticeSleep();
       this.running = null;
       if (signal.aborted || !run.seal) continue;
-      const at = Date.now(); this.states.set(id, { seal: run.seal, backup, at }); this.tookMs.set(id, Math.max(0, at - started));
-      if (!this.error && JSON.stringify(backup) !== JSON.stringify(this.devices.find(d => d.id === id)?.backup)) void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS });
+      this.states.set(id, { seal: run.seal, backup, since }); this.tookMs.set(id, tookMs);
+      if (!this.error && JSON.stringify(backup) !== JSON.stringify(shown())) void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS });
     }
     this.draining = false;
   }
@@ -251,7 +260,14 @@ class DeviceMonitor {
     this.forget(stale); this.announce(); void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS });
   }
   snapshot() { return { devices: this.devices, error: this.error, rev: this.rev }; }
-  start() { const poll = () => { const old = this.expired().filter(({ id }) => !this.devices.find(device => device.id === id)?.backup?.checking); if (old.length) { this.unknown(old); this.announce(); } void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS }).then(() => this.check(this.devices)); }; poll(); this.timer = setInterval(poll, this.intervalMs); this.timer.unref(); }
+  // The clocks are looked at first, because a drive that hangs can hold up every discovery.
+  poll() {
+    this.noticeSleep(); this.ticked = Date.now();
+    const old = this.expired().filter(({ id }) => !this.devices.find(device => device.id === id)?.backup?.checking);
+    if (old.length) { this.unknown(old); this.announce(); }
+    return this.refresh({ maxAgeMs: POLL_MAX_AGE_MS }).then(() => this.check(this.devices));
+  }
+  start() { const poll = () => void this.poll(); poll(); this.timer = setInterval(poll, this.intervalMs); this.timer.unref(); }
   async close() { this.stopped = true; clearInterval(this.timer); this.running?.controller.abort(); await this.busy?.done; }
 }
 module.exports = { discoverDevices, inspectRoots, WindowsDrives, windowsRoots, linuxRoots, DeviceMonitor, macRoots, parseDiskInfo };
