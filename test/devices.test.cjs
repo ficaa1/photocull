@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
 const { once } = require('node:events');
 const readline = require('node:readline');
 const { BackupService } = require('../src/backup.cjs');
@@ -123,8 +124,11 @@ test('labels of network and optical drives cannot break the Windows answer', { s
   t.after(async () => { process.env.PSModulePath = saved; await fs.rm(root, { recursive: true }); });
   const drive = (letter, type, label) => `[pscustomobject]@{DeviceID='${letter}:';VolumeName=${label};VolumeSerialNumber=$null;DriveType=[uint32]${type}}`, quoted = "([char]0x201C+'disc'+[char]0x201D)";
   await fs.writeFile(path.join(root, 'Drives', 'Drives.psm1'), `function Get-CimInstance { ${drive('Q', 5, quoted)}; ${drive('R', 4, quoted)}; ${drive('S', 2, "'CARD'")} }\nExport-ModuleMember Get-CimInstance`);
-  // Only the system's own modules besides: searching every installed one can take longer than the query may.
-  process.env.PSModulePath = [root, path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules')].join(path.delimiter);
+  process.env.PSModulePath = root + path.delimiter + saved;
+  // The first PowerShell on a fresh machine can take longer than the app waits for an answer. This test is about the labels.
+  const start = performance.now();
+  await promisify(execFile)('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance | Select-Object DeviceID | ConvertTo-Json'], { windowsHide: true, timeout: 90000 });
+  t.diagnostic(`PowerShell started in ${Math.round(performance.now() - start)} ms`);
   const drives = await new WindowsDrives({ stat: async () => { throw new Error('no volume'); } }).list();
   assert.deepEqual(drives.map(d => [d.DeviceID, d.VolumeName]), [['Q:', null], ['R:', null], ['S:', 'CARD']]);
 });
