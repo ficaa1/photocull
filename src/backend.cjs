@@ -25,8 +25,7 @@ const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
 const { randomBytes } = require('node:crypto');
-const { pipeline } = require('node:stream');
-const { createGzip, gzipSync } = require('node:zlib');
+const { gzipSync } = require('node:zlib');
 const { Library, photoPaths, inside } = require('./library.cjs');
 const { RecipeStore, planExport } = require('./develop.cjs');
 const { planTiffs, writableFolder } = require('./develop-plan.cjs');
@@ -40,7 +39,7 @@ const { DeviceMonitor, discoverDevices } = require('./devices.cjs');
 const { renderName, needsCapture } = require('./renderer/naming.js');
 const { normalizeSettings } = require('./preferences.cjs');
 const { SettingsStore } = require('./settings.cjs');
-const { serverConfig, FolderRoots, allowedHost, createAuth, loadPage, LOGIN_PAGE } = require('./server.cjs');
+const { serverConfig, FolderRoots, allowedHost, createAuth, loadPage, OTHER_VERSION, LOGIN_PAGE } = require('./server.cjs');
 const { ServerTrash } = require('./server-trash.cjs');
 const { exportContactSheet } = require('./contact-sheet.cjs');
 const { PrepareJobs } = require('./prepare.cjs');
@@ -87,7 +86,8 @@ async function start() {
   const trash = config?.trash ? new ServerTrash({ dir: config.trash, roots, days: config.trashDays }) : null;
   if (trash) await trash.init();
   const auth = serverMode ? await createAuth({ password: config.password, dataDir }) : null;
-  const page = serverMode ? await loadPage(rendererDir, RENDERER_FILES) : null;
+  const serverInfo = serverMode ? { roots: roots.roots.map(r => ({ name: r.name, path: r.path })), trash: !!trash, trashDays: config.trashDays } : null;
+  const page = serverMode ? await loadPage(rendererDir, RENDERER_FILES, serverInfo) : null;
   const token = randomBytes(24).toString('hex');
   const listeners = new Set();
   const send = (event, payload) => {
@@ -473,7 +473,7 @@ async function start() {
         if (patch && config.previewCacheGB) { patch = { ...patch }; delete patch.previewCacheGB; }
         return saveSettings(patch);
       },
-      'server-info':() => ({ roots: roots.roots.map(r => ({ name: r.name, path: r.path })), trash: !!trash, trashDays: config.trashDays }),
+      'server-info': () => serverInfo,
       'browse': folder => roots.browse(folder || null),
       'scan': async (folder, recursive) => {
         const session = await open(folder, recursive);
@@ -580,25 +580,22 @@ async function start() {
         try { reply = { ok: true, value: await call(method, params) ?? null }; } catch (error) { reply = { ok: false, error: error.message, ...(error.detail ? { errorDetail: error.detail } : {}) }; }
         // Uncompressed, index replies would compete with photos on a slow link and a long folder list would take seconds.
         const data = Buffer.from(JSON.stringify(reply)), pack = data.length > 1024 && takesGzip(req);
-        // A long reply is compressed off the main thread, so other requests go on. Each chunk waits its turn behind image work, so they are large.
-        const packer = pack && data.length >= 256 * 1024 ? createGzip({ level: 1, chunkSize: 256 * 1024 }) : null, ready = pack && !packer ? gzipSync(data, { level: 1 }) : data;
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...(pack ? { 'Content-Encoding': 'gzip' } : {}) });
-        if (packer) { pipeline(packer, res, () => {}); packer.end(data); } else res.end(ready);
-        return;
+        // Level 1 takes about as long as writing the JSON did. Off the main thread it would wait behind image work.
+        const ready = pack ? gzipSync(data, { level: 1 }) : data;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...(pack ? { 'Content-Encoding': 'gzip' } : {}) }).end(ready); return;
       }
       if (web && route === 'events' && authorized) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }); res.write(': ready\n\n');
         listeners.add(res); req.on('close', () => listeners.delete(res)); return;
       }
       const name = web && req.method === 'GET' && rest.length === 0 ? route || 'index.html' : null;
-      if (serverMode && authorized && (name === 'server-config.js' || page.files.has(name))) {
-        const script = { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' };
-        // The server was updated while this page was loading, so it starts over with the new files.
-        if (name !== 'index.html' && url.searchParams.get('v') !== page.version) { res.writeHead(200, script).end('location.reload();'); return; }
-        if (name === 'server-config.js') { res.writeHead(200, script).end(`window.__PHOTOCULL_SERVER__=${JSON.stringify(methods['server-info']())};`); return; }
+      if (serverMode && authorized && page.files.has(name)) {
+        const asked = url.searchParams.get('v');
+        if (asked && asked !== page.version) { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' }).end(OTHER_VERSION); return; }
         const { headers, body, gzip } = page.files.get(name), pack = takesGzip(req), data = pack ? gzip : body;
-        if (headers.ETag && req.headers['if-none-match']?.includes(page.version)) { res.writeHead(304, headers).end(); return; }
-        res.writeHead(200, { ...headers, ...(pack ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': data.length }).end(data); return;
+        if (asked && req.headers['if-none-match']?.includes(page.version)) { res.writeHead(304, headers).end(); return; }
+        // Without a version, for example behind a proxy that drops it, a browser must not keep the file.
+        res.writeHead(200, { ...headers, ...(asked ? {} : { 'Cache-Control': 'no-store' }), ...(pack ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': data.length }).end(data); return;
       }
       if (!serverMode && RENDERER_FILES.has(name) && name !== 'server.js') {
         const body = await fs.readFile(path.join(rendererDir, name));

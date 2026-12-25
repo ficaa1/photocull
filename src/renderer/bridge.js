@@ -6,7 +6,7 @@
 // server's photo folders (server.js) instead of asking for paths.
 (() => {
   const tauri = window.__TAURI__;
-  const server = !tauri && window.__PHOTOCULL_SERVER__ || null;
+  const server = tauri ? null : JSON.parse(document.querySelector('meta[name="photocull-server"]')?.content || 'null');
   const subscribers = new Map();
   const dispatch = (name, payload) => { for (const callback of subscribers.get(name) || []) callback(payload); };
   const subscribe = (name, callback) => {
