@@ -163,6 +163,7 @@ kbd { color: var(--text-2); font-family: inherit; font-size: var(--fs-xs); borde
 .backup-safe { color: var(--green); display: flex; gap: 5px; }
 .backup-safe::before { content: '✓'; font-weight: 700; }
 .backup-pending { color: var(--warn); }
+.backup-checking { color: var(--muted); }
 .device-backup details { margin-top: 4px; font-size: var(--fs-s); color: var(--muted); }
 .device-backup summary { cursor: pointer; }
 .device-backup pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; max-height: 120px; overflow: auto; margin: 4px 0 0; }

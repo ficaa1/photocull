@@ -6,6 +6,7 @@ const os = require('node:os');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const readline = require('node:readline');
+const { BackupService } = require('../src/backup.cjs');
 const { discoverDevices, windowsRoots, linuxRoots, inspectRoots, WindowsDrives, DeviceMonitor } = require('../src/devices.cjs');
 test('Windows volumes and nested Linux removable partitions map to card roots', () => {
   assert.deepEqual(windowsRoots({ DeviceID: 'F:', VolumeName: 'SONY', VolumeSerialNumber: 'ABC', DriveType: 2 }), [{ root: 'F:\\', label: 'SONY', removable: true, identity: 'ABC' }]);
@@ -192,6 +193,122 @@ test('an explicit refresh waits out a timer check that may use a remembered answ
   assert.equal(closing.checks.length, 1); await Promise.all([late, closed]);
   const mac = started('darwin'), shared = mac.monitor.refresh(); mac.checks[0].answer([{ id: 'card' }]);
   assert.deepEqual((await shared).devices, [{ id: 'card' }]); assert.equal(mac.checks.length, 1); await mac.monitor.close();
+});
+
+// Cards in temporary folders, and a monitor whose backup checks answer only when told to.
+async function cardReader(t) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-states-'))), own = { root, cards: [], events: [], checks: [] };
+  own.insert = async (name, identity = name) => {
+    const dir = path.join(root, name), photoRoot = path.join(dir, 'DCIM'); await fs.mkdir(photoRoot, { recursive: true }); await fs.writeFile(path.join(photoRoot, 'a.ARW'), 'photo');
+    const card = { id: `${dir}:${identity}`, identity, root: dir, photoRoot }; own.cards = [...own.cards.filter(c => c.root !== dir), card]; return card;
+  };
+  own.monitor = new DeviceMonitor({ intervalMs: 1e6, discover: async () => own.cards.map(c => ({ ...c })), onChange: e => own.events.push(structuredClone(e.devices)),
+    inspect: (device, signal) => new Promise(resolve => own.checks.push({ id: device.id, signal, answer: resolve })) });
+  own.poll = async () => { await own.monitor.refresh({ maxAgeMs: 1 }); own.monitor.check(own.monitor.devices); };
+  own.until = async done => { for (let i = 0; !done(); i++) { assert.ok(i < 2000, 'timed out: ' + done); await new Promise(resolve => setTimeout(resolve, 1)); } };
+  own.settle = () => new Promise(resolve => setTimeout(resolve, 30));
+  own.shown = () => own.monitor.devices.map(d => d.backup);
+  t.after(async () => { await own.monitor.close(); await fs.rm(root, { recursive: true, force: true }); });
+  return own;
+}
+const CHECKING = { checking: true }, SAFE = { safe: true, total: 1, missing: [] }, UNSAFE = { safe: false, total: 2, missing: [{ name: 'b.ARW' }] };
+test('a card is listed before its backup state is known, and nobody who asks for the cards waits for it', async t => {
+  const own = await cardReader(t); await own.insert('card');
+  await own.monitor.refresh(); assert.deepEqual(own.events.map(e => e[0].backup), [CHECKING]);
+  await own.until(() => own.checks.length); await own.poll(); assert.deepEqual((await own.monitor.refresh()).devices[0].backup, CHECKING);
+  own.checks[0].answer(SAFE); await own.until(() => own.events.length === 2); assert.deepEqual(own.shown(), [SAFE]);
+  await own.settle(); assert.equal(own.checks.length, 1, 'a poll during a check asks for no second one');
+  // Every poll checks again; the last finished state stands meanwhile and an equal one is not announced.
+  await own.poll(); await own.until(() => own.checks.length === 2); assert.deepEqual(own.shown(), [SAFE]);
+  own.checks[1].answer({ ...SAFE }); await own.settle(); assert.equal(own.events.length, 2);
+  await own.poll(); await own.until(() => own.checks.length === 3); own.checks[2].answer(UNSAFE);
+  await own.until(() => own.events.length === 3); assert.deepEqual(own.shown(), [UNSAFE]);
+  own.monitor.recheck('card'); await own.until(() => own.events.length === 4); assert.deepEqual(own.shown(), [CHECKING]); await own.until(() => own.checks.length === 4);
+});
+test('cards are checked one at a time, also when a check outlasts the poll, and a card that leaves stops its check', async t => {
+  const own = await cardReader(t), first = await own.insert('first'), second = await own.insert('second');
+  await own.poll(); await own.poll(); await own.poll(); await own.settle();
+  assert.deepEqual(own.checks.map(c => c.id), [first.id]);
+  own.cards = [second]; await own.poll(); assert.equal(own.checks[0].signal.aborted, true);
+  own.checks[0].answer(SAFE); await own.until(() => own.checks.length === 2); assert.equal(own.checks[1].id, second.id); assert.deepEqual(own.shown(), [CHECKING]);
+  own.checks[1].answer(SAFE); await own.until(() => own.shown()[0].safe); await own.settle(); assert.equal(own.checks.length, 2, 'polls that passed meanwhile are not made up for');
+});
+test('a backup state is never shown for another card', async t => {
+  const swap = async (own, name, identity) => { await fs.rm(path.join(own.root, name), { recursive: true }); await new Promise(resolve => setTimeout(resolve, 20)); return own.insert(name, identity); };
+  // The same mount point and serial number: only the card's own folders tell the two apart.
+  for (const identity of ['ZERO', 'OTHER']) {
+    const own = await cardReader(t); await own.insert('card', 'ZERO');
+    await own.poll(); await own.until(() => own.checks.length === 1); own.checks[0].answer(SAFE); await own.until(() => own.shown()[0].safe);
+    await swap(own, 'card', identity); await own.poll(); assert.deepEqual(own.shown(), [CHECKING], identity + ' after its check');
+    await own.until(() => own.checks.length === 2); await swap(own, 'card', identity === 'ZERO' ? 'ZERO' : 'THIRD'); own.checks[1].answer(SAFE);
+    await own.settle(); await own.monitor.refresh(); assert.deepEqual(own.shown(), [CHECKING], identity + ' during its check');
+  }
+  const gone = await cardReader(t); await gone.insert('card'); gone.cards[0].photoRoot += '-unreadable';
+  await gone.poll(); await gone.until(() => gone.checks.length === 1); gone.checks[0].answer(SAFE); await gone.settle(); await gone.monitor.refresh(); assert.deepEqual(gone.shown(), [CHECKING], 'a card that cannot be told apart');
+  const own = await cardReader(t); await own.insert('one', 'SAME'); await own.insert('two', 'SAME');
+  await own.poll(); await own.until(() => own.checks.length === 1); own.checks[0].answer(SAFE); await own.until(() => own.checks.length === 2);
+  await own.until(() => own.shown()[0].safe); assert.deepEqual(own.shown(), [SAFE, CHECKING]);
+  own.checks[1].answer(UNSAFE); await own.until(() => own.shown()[1].safe === false); assert.deepEqual(own.shown(), [SAFE, UNSAFE]);
+});
+test('a card removed and put back is checked again before it is called backed up', async t => {
+  const own = await cardReader(t), card = await own.insert('card');
+  await own.poll(); await own.until(() => own.checks.length); own.checks[0].answer(SAFE); await own.until(() => own.shown()[0].safe);
+  own.cards = []; await own.poll(); own.cards = [card]; await own.poll(); assert.deepEqual(own.shown(), [CHECKING]);
+});
+test('a state found while the drives were being read waits for a later discovery to confirm the card', async t => {
+  const own = await cardReader(t), card = await own.insert('card'); await own.poll(); await own.until(() => own.checks.length);
+  let answer; own.monitor.discover = () => new Promise(resolve => { answer = resolve; });
+  const reading = own.monitor.refresh(); own.checks[0].answer(SAFE); await own.settle();
+  own.monitor.discover = async () => []; answer([{ ...card }]); assert.deepEqual((await reading).devices[0].backup, CHECKING);
+  await own.until(() => own.events.length === 2); assert.deepEqual(own.events, [[{ ...card, backup: CHECKING }], []]);
+});
+test('a state that can no longer be checked stops being shown', async t => {
+  const own = await cardReader(t); let now = performance.now(); t.mock.method(performance, 'now', () => now);
+  await own.insert('card'); await own.poll(); await own.until(() => own.checks.length); own.checks[0].answer(SAFE); await own.until(() => own.shown()[0].safe);
+  await own.poll(); await own.until(() => own.checks.length === 2);
+  now += 50_000; await own.poll(); assert.deepEqual(own.shown(), [SAFE]); now += 20_000; await own.poll(); assert.deepEqual(own.shown(), [CHECKING]);
+  own.checks[1].answer(SAFE); await own.until(() => own.shown()[0].safe);
+});
+test('closing does not wait for a backup check that hangs, and announces nothing afterwards', async t => {
+  const own = await cardReader(t); await own.insert('card'); await own.poll(); await own.until(() => own.checks.length);
+  await own.monitor.close(); assert.equal(own.checks[0].signal.aborted, true); own.checks[0].answer(SAFE); await own.settle();
+  assert.equal(own.events.length, 1); assert.deepEqual(own.shown(), [CHECKING]); assert.equal(own.checks.length, 1);
+});
+test('each poll sees photos added to a backed-up card and copies that are lost or changed', async t => {
+  const own = await cardReader(t), card = await own.insert('card'), dest = path.join(own.root, 'dest'); await fs.mkdir(dest);
+  const backups = new BackupService(path.join(own.root, 'data')), identity = 'volume:' + card.identity;
+  await backups.start(card.root, dest, { identity, template: 'copy' });
+  own.monitor.inspect = (device, signal) => backups.snapshot(device.root, 'volume:' + device.identity, signal);
+  const becomes = async safe => { await own.poll(); await own.until(() => own.shown()[0]?.safe === safe); };
+  const added = path.join(card.photoRoot, 'b.ARW'), copy = path.join(dest, 'copy', 'DCIM', 'a.ARW'), record = backups.recordPath(identity), saved = await fs.readFile(record, 'utf8');
+  await becomes(true); await fs.writeFile(added, 'new'); await becomes(false); assert.deepEqual(own.shown()[0].missing.map(f => f.name), [path.join('DCIM', 'b.ARW')]);
+  await fs.rm(added); await becomes(true); await fs.appendFile(copy, 'x'); await becomes(false);
+  await backups.start(card.root, dest, { identity, template: 'second' }); await becomes(true); await fs.rm(path.join(dest, 'second', 'DCIM', 'a.ARW')); await becomes(false);
+  await fs.writeFile(record, saved.slice(0, 40)); await own.poll(); await own.until(() => own.shown()[0] === null);
+});
+test('the app lists cards while a backup check hangs, and a backup or full check replaces what an earlier check found', { timeout: 20000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-listed-'))), card = path.join(root, 'card'), hang = path.join(root, 'hang'), backup = path.join(root, 'backup');
+  for (const dir of [path.join(card, 'DCIM'), backup]) await fs.mkdir(dir, { recursive: true }); await fs.writeFile(path.join(card, 'DCIM', 'a.ARW'), 'photo');
+  await fs.writeFile(path.join(root, 'drives.cjs'), `const fs = require('node:fs'), devices = require(${JSON.stringify(path.resolve(__dirname, '../src/devices.cjs'))}), { BackupService } = require(${JSON.stringify(path.resolve(__dirname, '../src/backup.cjs'))}), card = ${JSON.stringify(card)};
+    devices.discoverDevices = async () => [{ id: 'card', root: card, identity: 'SERIAL', label: 'CARD', camera: true, photoRoot: card + '/DCIM' }];
+    const { snapshot } = BackupService.prototype;
+    BackupService.prototype.snapshot = async function (...args) { const found = await snapshot.apply(this, args); while (fs.existsSync(${JSON.stringify(hang)})) await new Promise(resolve => setTimeout(resolve, 5)); return found; };`);
+  await fs.writeFile(hang, '');
+  const child = spawn(process.execPath, ['-r', path.join(root, 'drives.cjs'), path.resolve(__dirname, '../src/backend.cjs')], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, PHOTOCULL_SMOKE_TEST: '', PHOTOCULL_DATA_DIR: path.join(root, 'data') } });
+  const exited = once(child, 'exit'); t.after(async () => { child.stdin.end(); await exited; await fs.rm(root, { recursive: true, force: true }); });
+  const states = [], replies = new Map(); let seq = 0;
+  readline.createInterface({ input: child.stdout }).on('line', line => { const entry = JSON.parse(line); if (entry.event === 'devices-changed') states.push(entry.payload.devices[0].backup); replies.get(entry.id)?.(entry); });
+  const call = async (method, ...params) => { const id = ++seq, reply = await new Promise(resolve => { replies.set(id, resolve); child.stdin.write(JSON.stringify({ id, method, params }) + '\n'); }); if (!reply.ok) throw new Error(reply.error); return reply.value; };
+  // The first finished state after a backup or full check; a wrong one in between would be caught here.
+  const next = async from => { for (;;) { const found = states.slice(from).find(s => !s?.checking); if (found !== undefined) return found; await new Promise(resolve => setTimeout(resolve, 5)); } };
+  assert.deepEqual((await call('devices')).devices[0].backup, CHECKING);
+  // The check that hangs read the record before this backup wrote it, so its answer must not count.
+  assert.equal((await call('backup-start', card, backup)).status.safe, true); await fs.rm(hang); assert.equal((await next(0))?.safe, true);
+  // Same size and time: only a full check can tell, and an earlier "safe" must not outlive it.
+  const copy = (await fs.readdir(backup, { recursive: true, withFileTypes: true })).find(e => e.name === 'a.ARW'), file = path.join(copy.parentPath, copy.name), { atime, mtime } = await fs.stat(file);
+  await fs.writeFile(file, 'PHOTO'); await fs.utimes(file, atime, mtime); await fs.writeFile(hang, ''); const before = states.length;
+  assert.equal((await call('backup-status', card)).safe, false); assert.deepEqual((await call('devices')).devices[0].backup, CHECKING);
+  await fs.rm(hang); assert.equal((await next(before))?.safe, false);
 });
 
 // macRoots builds POSIX paths, so this only runs where path is POSIX.

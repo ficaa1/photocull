@@ -405,6 +405,9 @@ function loadSession(session) {
 function renderDevices() {
   const removed = state.session?.deviceId && !state.devices.some(d => d.id === state.session.deviceId);
   $('devices-panel').hidden = !state.devices.length && !state.deviceError && !removed;
+  // A backup state can arrive while a button here has keyboard focus.
+  const buttons = id => [...$('device-list').children].filter(row => row.dataset.device === id).flatMap(row => [...row.querySelectorAll('button')]);
+  const held = document.activeElement?.closest('#device-list > div')?.dataset.device, focused = held === undefined ? -1 : buttons(held).indexOf(document.activeElement);
   $('device-list').replaceChildren(...state.devices.map(device => {
     const button = document.createElement('button'); button.className = 'device-button';
     const name = document.createElement('span'), where = document.createElement('span');
@@ -413,8 +416,9 @@ function renderDevices() {
     button.title = device.photoRoot;
     button.disabled = state.busy || state.copy.running || state.deleting;
     button.onclick = () => openDevice(device);
-    const row=document.createElement('div');row.append(button,deviceBackupRow(device));return row;
+    const row=document.createElement('div');row.dataset.device=device.id;row.append(button,deviceBackupRow(device));return row;
   }));
+  if (focused >= 0) buttons(held)[focused]?.focus({ preventScroll: true });
   $('device-status').textContent = removed ? 'Card disconnected' : state.deviceError || '';
 }
 async function openDevice(device) {
@@ -2506,7 +2510,7 @@ $('backup-check').onclick=async()=>{setBackupBusy(true);$('backup-status').textC
 $('backup-cancel').onclick=()=>api.backupCancel();$('backup-close').onclick=()=>backupDialog.close();backupDialog.addEventListener('cancel',e=>{if(backupRunning)e.preventDefault();});
 function canTreatCard() {return !!state.session&&!state.session.removable;}
 async function treatCard(){if(!state.session)return toast('Open a folder first.');if(!canTreatCard())return toast('This session is already a camera card.');receiveDevices(await api.manualCard(state.session.folder));state.session.removable=true;renderEditorActions();toast('Folder is now treated as a camera card.');}
-function deviceBackupRow(device){const row=workspaceNode('div',null,{class:'device-backup'}),status=cardStatuses.get(device.root) || device.backup;row.append(workspaceButton('Back up card…',()=>openBackup(device.root)));if(status){row.append(workspaceNode('p',backupStatusText(status),{class:status.safe?'backup-safe':'backup-pending'}));if(status.missing.length){const detail=workspaceNode('details');detail.append(workspaceNode('summary','Files needing backup'),workspaceNode('pre',status.missing.map(f=>`${f.name}: ${f.reason}`).join('\n')));row.append(detail);}}return row;}
+function deviceBackupRow(device){const row=workspaceNode('div',null,{class:'device-backup'}),status=cardStatuses.get(device.root) || device.backup;row.append(workspaceButton('Back up card…',()=>openBackup(device.root)));if(status?.checking)row.append(workspaceNode('p','Checking backup…',{class:'backup-checking'}));else if(status){row.append(workspaceNode('p',backupStatusText(status),{class:status.safe?'backup-safe':'backup-pending'}));if(status.missing.length){const detail=workspaceNode('details');detail.append(workspaceNode('summary','Files needing backup'),workspaceNode('pre',status.missing.map(f=>`${f.name}: ${f.reason}`).join('\n')));row.append(detail);}}return row;}
 // Add discoverable entry points alongside the existing folder controls.
 const renameDialog = $('rename-dialog');
 let renameSelection, renameGeneration = 0, renameTimer, renameRunning = false;
