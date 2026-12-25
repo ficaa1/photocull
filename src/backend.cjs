@@ -207,7 +207,7 @@ async function start() {
       requireIdle(); source=await backupSource(source);const device=await cardAt(source);requireIdle();
       return backups.start(source,destination,{identity:device ? 'volume:'+(device.identity||device.id) : 'folder:'+source,label:device?.label || path.basename(source),template:options.template || settings.value.backupTemplate});
     },
-    'backup-status': async source => { requireIdle();source=await backupSource(source);const device=await cardAt(source);return backups.status(source,device ? 'volume:'+(device.identity||device.id) : 'folder:'+source); },
+    'backup-status': async source => { requireIdle();source=await backupSource(source);const device=await cardAt(source);requireIdle();return backups.status(source,device ? 'volume:'+(device.identity||device.id) : 'folder:'+source); },
     'backup-cancel': () => backups.cancel(),
     // Develop (rendering is in the shell, src-tauri/src/develop.rs).
     'recipes': () => ({ recipes: recipes.list(), defaultRecipe: settings.value.defaultRecipe, warning: recipes.warning }),

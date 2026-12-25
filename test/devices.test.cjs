@@ -56,11 +56,11 @@ test('Windows is asked again for exactly the drive changes that can hide a card'
   }
 });
 test('a drive that changes while Windows answers is not trusted afterwards', async () => {
-  for (const before of [DISK, { type: 2 }, { ...CARD, serial: '11111111' }]) {
+  for (const [before, after] of [[DISK, CARD], [{ type: 2 }, CARD], [{ type: 2 }, ZERO], [{ ...CARD, serial: '11111111' }, CARD]]) {
     const own = pc({ C, E: before }), describe = own.describe;
-    own.describe = () => { const seen = describe(); own.drives = { C, E: CARD }; own.describe = describe; return seen; };
+    own.describe = () => { const seen = describe(); own.drives = { C, E: after }; own.describe = describe; return seen; };
     await own.windows.list();
-    assert.deepEqual((await own.windows.list()).find(d => d.DeviceID === 'E:'), { DeviceID: 'E:', DriveType: 2, VolumeSerialNumber: CARD.serial, VolumeName: null });
+    assert.deepEqual((await own.windows.list()).find(d => d.DeviceID === 'E:'), { DeviceID: 'E:', DriveType: 2, VolumeSerialNumber: after.serial, VolumeName: null });
     assert.equal(own.queries, 2);
   }
 });
@@ -179,13 +179,19 @@ test('monitor detects insertion, replacement and removal without overlapping dis
   release([]); await Promise.all([first, duplicate]); assert.equal(count, before + 1);
   await monitor.close();
 });
-test('an explicit refresh waits out the timer check and makes its own', async t => {
-  const checks = [], monitor = new DeviceMonitor({ intervalMs: 1e6, discover: use => new Promise(resolve => checks.push({ ...use, answer: resolve })) }); t.after(() => monitor.close());
-  monitor.start(); assert.ok(checks[0].maxAgeMs > 0);
-  const explicit = monitor.refresh(), joined = monitor.refresh(); checks[0].answer([]);
-  while (checks.length < 2) await new Promise(setImmediate);
-  assert.equal(checks[1].maxAgeMs, 0); checks[1].answer([{ id: 'card' }]);
-  assert.deepEqual((await explicit).devices, [{ id: 'card' }]); assert.deepEqual((await joined).devices, [{ id: 'card' }]); assert.equal(checks.length, 2);
+test('an explicit refresh waits out a timer check that may use a remembered answer, and makes its own', async t => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform'); t.after(() => Object.defineProperty(process, 'platform', platform));
+  const started = os => { Object.defineProperty(process, 'platform', { value: os }); const checks = [], monitor = new DeviceMonitor({ intervalMs: 1e6, discover: use => new Promise(resolve => checks.push({ ...use, answer: resolve })) }); monitor.start(); return { checks, monitor }; };
+  const turns = async () => { for (let i = 0; i < 5; i++) await new Promise(setImmediate); };
+  const { checks, monitor } = started('win32'); assert.ok(checks[0].maxAgeMs > 0);
+  const explicit = monitor.refresh(), joined = monitor.refresh(); checks[0].answer([]); await turns();
+  assert.deepEqual(checks.map(check => check.maxAgeMs > 0), [true, false]); checks[1].answer([{ id: 'card' }]);
+  assert.deepEqual((await explicit).devices, [{ id: 'card' }]); assert.deepEqual((await joined).devices, [{ id: 'card' }]); await monitor.close();
+  // Closing starts nothing new, and elsewhere the timer's own answer is already a new one.
+  const closing = started('win32'), late = closing.monitor.refresh(), closed = closing.monitor.close(); closing.checks[0].answer([]); await turns();
+  assert.equal(closing.checks.length, 1); await Promise.all([late, closed]);
+  const mac = started('darwin'), shared = mac.monitor.refresh(); mac.checks[0].answer([{ id: 'card' }]);
+  assert.deepEqual((await shared).devices, [{ id: 'card' }]); assert.equal(mac.checks.length, 1); await mac.monitor.close();
 });
 
 // macRoots builds POSIX paths, so this only runs where path is POSIX.

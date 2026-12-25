@@ -27,8 +27,8 @@ function windowsRoots(value, wsl = false) {
 // Node may report a wider serial number than Win32_LogicalDisk, which has its low 32 bits. Zero identifies nothing, but some
 // cameras format every card with it, and a removable drive counts as a card whichever volume it holds.
 function describes(drive, volume) {
-  if (!volume) return volume === '' && !drive?.VolumeSerialNumber;
-  const serial = (drive?.VolumeSerialNumber || '').toLowerCase().padStart(8, '0');
+  if (!volume || !drive?.VolumeSerialNumber) return volume === '' && !drive?.VolumeSerialNumber;
+  const serial = drive.VolumeSerialNumber.toLowerCase().padStart(8, '0');
   return volume.dev.toString(16).padStart(8, '0').slice(-8) === serial && (typeOf(drive) === REMOVABLE || serial !== '00000000');
 }
 const sameVolume = (drive, before, now) => before && now ? before.dev === now.dev && (typeOf(drive) === REMOVABLE || before.ino === now.ino) : before === now;
@@ -166,14 +166,15 @@ class DeviceMonitor {
     this.discover = discover; this.onChange = onChange; this.intervalMs = intervalMs;
     this.devices = []; this.error = ''; this.busy = null; this.stopped = false;
   }
-  // Only the timer accepts a remembered answer. A caller who needs the current one waits out the timer's check.
+  // Only the timer accepts a remembered answer, which only Windows has. A caller who needs the current one waits out the timer's check.
   async refresh({ maxAgeMs = 0 } = {}) {
     if (this.busy && (maxAgeMs || !this.busy.remembered)) return this.busy.done;
-    const before = this.busy, work = { remembered: maxAgeMs > 0 };
+    const before = this.busy, work = { remembered: maxAgeMs > 0 && process.platform === 'win32' };
     this.busy = work;
     work.done = (async () => {
-      if (before) await before.done;
       try {
+        if (before) await before.done;
+        if (this.stopped) return this.snapshot();
         const devices = await this.discover({ maxAgeMs });
         if (this.stopped) return this.snapshot();
         const changed = JSON.stringify(devices) !== JSON.stringify(this.devices) || this.error;
