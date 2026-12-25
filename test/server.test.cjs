@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
+const sharp = require('sharp');
 const { parseRoots, FolderRoots, allowedHost } = require('../src/server.cjs');
 const { ServerTrash } = require('../src/server-trash.cjs');
 const { measure } = require('../src/sharpness.cjs');
@@ -155,4 +157,37 @@ test('preparing a folder makes thumbnails, previews and focus scores without a b
     assert.equal(typeof (await culling.source(session.id, item.id)).score, 'number', 'focus score cached');
   }
   await library.close();
+});
+
+test('one request answers for many photos, names each failure and leaves the rest for the next request', { timeout: 60000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-index-')), folder = await fixtures(path.join(root, 'shoot'), 12);
+  await fs.writeFile(path.join(folder, 'broken.jpg'), 'not a photo');
+  const caption = 'x'.repeat(40 * 1024), xmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">${caption}</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>`;
+  for (const name of ['long-1.jpg', 'long-2.jpg', 'long-3.jpg']) await sharp({ create: { width: 90, height: 60, channels: 3, background: '#738c62' } }).withXmp(xmp).jpeg().toFile(path.join(folder, name));
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs'), '--server'], { stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, PHOTOCULL_DATA_DIR: path.join(root, 'data'), PHOTOCULL_ROOTS: folder, PHOTOCULL_HOST: '127.0.0.1', PHOTOCULL_PORT: '0', PHOTOCULL_PASSWORD: '', PHOTOCULL_TRASH: '' } });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  t.after(async () => { child.kill(); await exited; await fs.rm(root, { recursive: true, force: true }); });
+  const origin = await new Promise(resolve => { let log = ''; child.stderr.on('data', chunk => { log += chunk; const at = /listening on (\S+:\d+)/.exec(log); if (at) resolve('http://' + at[1]); }); });
+  const post = (method, ...params) => fetch(origin + '/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PhotoCull': '1' }, body: JSON.stringify({ method, params }) });
+  const call = async (...request) => (await post(...request)).json();
+  const { value: session } = await call('scan', folder, false);
+  const ids = [...session.items.map(item => item.id), 'deleted'];
+  const askAll = async method => {
+    const replies = [];
+    for (let left = ids; left.length; left = left.slice(replies.at(-1).length)) replies.push((await call(method, session.id, left)).value);
+    return replies;
+  };
+  assert.ok((await askAll('metadata-many'))[0].length < 13, 'the first reply does not wait for all the photos it could hold');
+  assert.equal((await post('metadata-many', session.id, ids)).headers.get('content-encoding'), 'gzip', 'index replies leave a slow link to the photos');
+  const indexed = await askAll('metadata-many');
+  for (const reply of indexed) assert.ok(JSON.stringify(reply).length < 110 * 1024, 'long captions are spread over replies');
+  for (const [many, single] of [[indexed, 'metadata'], [await askAll('sharpness-many'), 'sharpness']]) {
+    assert.deepEqual(many.flat().map(answer => answer.id), ids);
+    for (const { id, ...answer } of many.flat()) {
+      const { ok, value, error } = await call(single, session.id, id);
+      assert.deepEqual(answer, ok ? { value } : { error });
+    }
+    assert.deepEqual(many.flat().filter(answer => answer.error).map(answer => session.items.find(item => item.id === answer.id)?.name), ['broken.jpg', undefined]);
+  }
 });

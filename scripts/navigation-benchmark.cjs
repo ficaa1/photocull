@@ -49,7 +49,7 @@ async function main() {
     // Keep background indexing from changing the workload between runs.
     const hold = new Promise(resolve => { release = resolve; });
     await page.route('**/rpc*', async route => {
-      if (route.request().postDataJSON().method === 'metadata') await hold;
+      if (route.request().postDataJSON().method.startsWith('metadata')) await hold;
       await route.continue().catch(() => {});
     });
     await page.evaluate(async folder => {
