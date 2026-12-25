@@ -194,7 +194,7 @@ const cameraKey = tags => [tags.Make, tags.Model, tags.SerialNumber || tags.Inte
 
 // ExifTool needs at least 7 ms for a photo besides opening it, so headers pay off only on a drive that is quicker than that.
 // Every slower read uses up the folder's allowance. Once that is gone, ExifTool answers instead.
-const EXIFTOOL_MS = 7, ALLOWANCE_MS = 100, PATIENCE_MS = 250;
+const EXIFTOOL_MS = 7, ALLOWANCE_MS = 100, PATIENCE_MS = 250, IDLE_MS = 3000;
 
 // Reads headers on a thread of its own. Node's few file threads also make the images: headers would wait behind those,
 // a busy computer would look like a slow drive, and a drive that stops answering would hold up every other file.
@@ -206,13 +206,18 @@ class HeaderReader {
   async ask(folder, photos) {
     const left = this.allowances.get(folder) ?? ALLOWANCE_MS;
     if (left <= 0 || this.unanswered) return [];
+    clearTimeout(this.idle);
     if (!this.worker) {
       const worker = this.worker = new Worker(path.join(__dirname, 'header-worker.cjs'));
       worker.unref(); worker.on('error', () => {}); worker.on('exit', () => { if (this.worker === worker) this.worker = null; });
       await once(worker, 'message');
     }
     let timer;
-    const reply = this.unanswered = once(this.worker, 'message').then(([message]) => message).finally(() => { this.unanswered = null; });
+    const reply = this.unanswered = once(this.worker, 'message').then(([message]) => message).finally(() => {
+      this.unanswered = null;
+      // The thread holds some 60 MB, and a folder needs it only while it opens.
+      this.idle = setTimeout(() => this.close(), IDLE_MS).unref();
+    });
     // A reply that has arrived while this thread was busy counts before the time is up.
     const late = new Promise(resolve => { timer = setTimeout(() => setImmediate(resolve, { answers: [], left: 0 }), PATIENCE_MS); });
     this.worker.postMessage({ photos, exifToolMs: EXIFTOOL_MS, allowance: { left, most: ALLOWANCE_MS } });
@@ -222,7 +227,7 @@ class HeaderReader {
       return answers;
     } finally { clearTimeout(timer); }
   }
-  close() { void this.worker?.terminate(); }
+  close() { clearTimeout(this.idle); void this.worker?.terminate(); this.worker = null; }
 }
 
 module.exports = { readHeader, HeaderReader, cameraKey };
