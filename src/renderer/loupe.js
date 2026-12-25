@@ -79,6 +79,12 @@
     return (typeof module !== 'undefined' && module.exports ? require('./commands.js') : root.PhotoCullCommands).loupeAction(event);
   }
 
+  // The browser opens only a few connections, so an image nobody will see must not hold one.
+  function stopLoading(image) {
+    image.onload = image.onerror = null;
+    if (!image.complete) image.removeAttribute('src');
+  }
+
   // Loads low-priority images in order, at most `limit` at once (so prefetches
   // never occupy all of the browser's connections), and abandons those no
   // longer wanted.
@@ -91,7 +97,7 @@
       const wanted = new Set(jobs.map(job => job.key));
       for (const [key, image] of this.active) {
         if (wanted.has(key)) continue;
-        image.onload = image.onerror = null; image.removeAttribute?.('src'); this.active.delete(key);
+        stopLoading(image); this.active.delete(key);
       }
       this.queue = jobs.filter(job => !this.active.has(job.key));
       this.pump();
@@ -220,7 +226,7 @@
     abandon(id) {
       for (const job of this.inflight) {
         if (job.id === id) continue;
-        job.image.onload = job.image.onerror = null; job.image.removeAttribute?.('src'); this.inflight.delete(job);
+        stopLoading(job.image); this.inflight.delete(job);
       }
     }
     store(id, rep) {
@@ -498,7 +504,7 @@
       if (el.navigator.parentElement !== host) host.append(el.navigator);
       el.navigatorPanel.hidden = !(active && docked);
       el.navigatorOverlay.hidden = !(active && !docked && this.view.zoomed);
-      if (!active) return;
+      if (!active) { stopLoading(el.navigatorImage); return; }
       const url = this.view.proof?.image.src || this.imageUrl(this.item, 'thumb');
       if (el.navigatorImage.getAttribute('src') !== url) el.navigatorImage.src = url;
       const rect = this.navRect(); if (!rect) return;
@@ -535,11 +541,12 @@
     // Previews were regenerated (retry, RAW rendering change): reload, keeping
     // the current pixels on screen until replacements arrive.
     invalidate() { this.abandon(null); this.generation++; clearTimeout(this.timer); this.prefetcher.set([]); this.dims.clear(); this.dimRequests.clear(); this.dropAll(); this.shown = null; this.el.image.dataset.stamp = ''; }
-    clear() { this.generation++; this.el.image.dataset.stamp = ''; this.renderNavigator(); }
+    // The stage is empty or covered by another view; show() loads again.
+    clear() { this.abandon(null); this.prefetcher.set([]); clearTimeout(this.timer); this.generation++; this.el.image.dataset.stamp = ''; this.renderNavigator(); }
   }
 
   const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, PREVIEW_EDGE, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
-    formatPercent, keyAction, Prefetcher, Loupe, create: options => new Loupe(options) };
+    formatPercent, keyAction, stopLoading, Prefetcher, Loupe, create: options => new Loupe(options) };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoCullLoupe = api;
 })(globalThis);

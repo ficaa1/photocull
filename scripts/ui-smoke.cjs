@@ -5,6 +5,175 @@ const path = require('node:path');
 const os = require('node:os');
 const { fixtures } = require('./fixtures.cjs');
 
+// Holds every photo response, as a slow card would, and checks that only images on the page still wait for one.
+async function checkUnseenImages(page) {
+  const waiting = new Map();
+  let reported = [];
+  let holding = true;
+  const photoId = url => new URL(url).pathname.split('/')[3];
+  const ended = request => waiting.delete(request);
+  const sent = request => { if (request.postDataJSON()?.method === 'visible') reported = request.postDataJSON().params[1]; };
+  const hold = route => holding ? void waiting.set(route.request(), route) : route.continue();
+  const release = async () => { holding = false; await Promise.all([...waiting.values()].map(route => route.continue().catch(() => {}))); };
+  const shown = () => page.evaluate(() => [...document.querySelectorAll('img')].filter(image => image.offsetParent && !image.complete).map(image => image.src));
+  const urls = list => [...new Set(list)].sort();
+  const onlyShown = async (message, kind = '') => {
+    let last;
+    // Scrolling and mode changes redraw the grid in the next frame.
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    for (let attempt = 0; attempt < 100; attempt++) {
+      last = [urls([...waiting.keys()].map(request => request.url()).filter(url => url.includes(kind))), urls((await shown()).filter(url => url.includes(kind)))];
+      if (last[1].length && JSON.stringify(last[0]) === JSON.stringify(last[1])) return last[0];
+      await page.waitForTimeout(30);
+    }
+    assert.deepEqual(last[0], last[1], message);
+    assert.fail(`${message}: nothing was loading`);
+  };
+  const until = async (test, message) => {
+    for (let attempt = 0; attempt < 100; attempt++) { if (await test()) return; await page.waitForTimeout(30); }
+    assert.fail(message);
+  };
+  const idle = message => until(() => !waiting.size, message);
+  const reload = async () => { holding = true; await page.evaluate(() => refreshPreviews()); };
+  const loaded = selector => page.waitForFunction(selector => {
+    const images = [...document.querySelectorAll(selector)].filter(image => image.offsetParent);
+    return images.length && images.every(image => image.complete);
+  }, selector);
+  const broken = selector => page.locator(selector).evaluateAll(notes => notes.map(note => note.closest('[title]').title).filter(name => !name.startsWith('zzz-')));
+  page.on('requestfailed', ended); page.on('requestfinished', ended); page.on('request', sent);
+  await page.route('**/image/**', hold);
+  try {
+    await page.locator('#search').fill(''); await page.keyboard.press('Escape'); await page.locator('#view-title').click();
+    await page.keyboard.press('g'); await page.locator('.grid-card').first().waitFor();
+    await page.evaluate(() => { state.selected = state.session.items[0].id; resetSelection(); render(); });
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = 0; });
+    await reload();
+    const top = await onlyShown('a new grid loads its cards');
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = grid.scrollHeight; });
+    const end = await onlyShown('scrolled-past cards stop loading');
+    assert.ok(top.some(url => !end.includes(url)), 'the first cards left the grid');
+
+    await page.keyboard.press('e');
+    await onlyShown('a hidden grid stops loading', '/thumb?');
+    await page.waitForFunction(() => loupe.inflight.size > 0);
+    await page.keyboard.press('g');
+    await onlyShown('Grid stops the previews Review was loading');
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = grid.scrollHeight; });
+    await onlyShown('a hidden filmstrip stops loading');
+    await release();
+    await loaded('.grid-card img');
+    assert.deepEqual(await broken('.grid-card .thumbnail-error'), [], 'cards rebuilt after Review show their photos');
+
+    await page.evaluate(() => { state.marked = new Set(state.session.items.map(i => i.id)); render(); });
+    await reload();
+    await page.locator('#export').click(); await page.locator('#copy-next').click();
+    await onlyShown('a turned Copy page stops loading');
+    await page.locator('#export-dialog .close-dialog').click();
+    await onlyShown('a closed Copy dialog stops loading');
+
+    await page.evaluate(() => { state.selected = state.session.items[0].id; state.marked = new Set([state.selected]); render(); setMode('compare'); });
+    await onlyShown('Compare loads its panes', '/preview?');
+    await page.keyboard.press('z'); await page.keyboard.press('Control+Equal');
+    const fullSize = () => urls([...waiting.keys()].map(request => request.url()).filter(url => url.includes('/full?')).map(photoId));
+    const panes = () => page.evaluate(() => survey.panes.map(pane => pane.id));
+    const zoomedPanes = async message => {
+      for (let attempt = 0; attempt < 100 && JSON.stringify(fullSize()) !== JSON.stringify(urls(await panes())); attempt++) await page.waitForTimeout(30);
+      assert.deepEqual(fullSize(), urls(await panes()), message);
+    };
+    await zoomedPanes('zoomed Compare panes load at full size');
+    await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
+    await onlyShown('a replaced Compare photo stops loading', '/preview?');
+    await zoomedPanes('a replaced Compare photo stops loading at full size');
+    // Compare reports no thumbnails of its own, so these reports come from Copy.
+    const copyReported = async message => {
+      const copying = await page.locator('#copy-photos img').evaluateAll(images => images.map(image => image.dataset.photo));
+      await until(() => JSON.stringify(reported) === JSON.stringify(copying), message);
+    };
+    await page.evaluate(() => { state.marked = new Set(state.session.items.map(i => i.id)); render(); });
+    await page.locator('#export').click(); await copyReported('Copy reports its photos when it opens');
+    await page.locator('#copy-next').click(); await copyReported('Copy reports its photos when the page turns');
+    await page.locator('#export-dialog .close-dialog').click(); await until(() => !reported.length, 'closing Copy withdraws its photos');
+
+    await page.locator('#search').fill('nothing-matches-this');
+    await idle('Compare stops loading when no photo matches');
+    await page.locator('#search').fill('');
+    await onlyShown('Compare loads again once photos match', '/preview?');
+    await page.locator('#view-title').click(); await page.keyboard.press('g');
+    await onlyShown('closed Compare panes stop loading');
+    await page.evaluate(() => { state.marked = new Set(state.session.items.slice(0, 5).map(i => i.id)); render(); setMode('compare'); });
+    await onlyShown('Compare loads its first page', '/preview?');
+    await page.evaluate(() => { removeFromSession([...survey.shortlist]); render(); });
+    await idle('Compare stops loading when all its photos are deleted');
+    // Pinned panes survive closing, so an unfinished one has to load again.
+    const pin = () => page.evaluate(() => { survey.pinReference(state.selected); state.mode = 'compare'; render(); });
+    await pin(); await onlyShown('a pinned reference loads', '/preview?');
+    await page.keyboard.press('g'); await onlyShown('a closed reference stops loading');
+    await release();
+    await pin(); await page.waitForFunction(() => document.querySelector('.compare-photo img').naturalWidth > 0);
+    await page.keyboard.press('e');
+    await page.waitForFunction(() => document.querySelector('#review-image').dataset.complete === 'yes');
+  } finally {
+    await release(); await page.unroute('**/image/**', hold);
+    page.off('requestfailed', ended); page.off('requestfinished', ended); page.off('request', sent);
+  }
+}
+
+// Grain makes each preview slow enough to queue; hard links take no space.
+async function manyPhotos(folder) {
+  const first = path.join(folder, 'M_000.jpg');
+  await require('sharp')({ create: { width: 4800, height: 3200, channels: 3, noise: { type: 'gaussian', mean: 128, sigma: 25 } } }).jpeg().toFile(first);
+  await Promise.all(Array.from({ length: 239 }, (_, n) => fs.link(first, path.join(folder, `M_${String(n + 1).padStart(3, '0')}.jpg`))));
+}
+// Every card gets its photo while the grid keeps redrawing, however many are on screen.
+async function checkLargeGrid(page, folder, otherFolder) {
+  const size = page.viewportSize(), refused = [];
+  const replied = async response => {
+    if (response.request().postDataJSON()?.method !== 'visible') return;
+    const reply = await response.json().catch(() => null); if (reply?.ok === false) refused.push({ session: response.request().postDataJSON().params[0], error: reply.error });
+  };
+  // The RAW rendering choice is part of every cached preview's name, so changing it makes them all load afresh.
+  const reload = () => page.evaluate(async () => {
+    const { rawRendering } = await photocull.previewSettings();
+    await photocull.previewSettings(rawRendering === 'off' ? 'missing' : 'off'); refreshPreviews();
+  });
+  const load = () => page.evaluate(async () => {
+    const end = performance.now() + 40000, cards = () => [...document.querySelectorAll('.grid-card')];
+    do { renderGrid(); await new Promise(done => setTimeout(done, 20)); } while (performance.now() < end && !(cards().length && cards().every(card => card.querySelector('img').complete)));
+    return { cards: cards().length, missing: cards().filter(card => !card.querySelector('img').naturalWidth && !card.title.startsWith('zzz-')).map(card => card.title) };
+  });
+  // As in the desktop app, commands do not wait for the browser's image connections.
+  const command = async route => { try { await route.fulfill({ response: await route.fetch() }); } catch { /* The page has closed. */ } };
+  page.on('response', replied); await page.route('**/rpc*', command);
+  try {
+    await page.setViewportSize({ width: 2560, height: 1600 });
+    await page.evaluate(() => setMode('grid')); await page.locator('#grid-size').fill('160');
+    await page.evaluate(folder => window.loadTestFolder(folder), folder);
+    const large = await load();
+    assert.ok(large.cards > 128, `a large window shows ${large.cards} cards`);
+    assert.deepEqual(large.missing, [], 'every card in a large window shows its photo');
+
+    await page.setViewportSize({ width: 2560, height: 1200 });
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = grid.scrollHeight; });
+    await page.locator('#export-menu-button').click(); await page.locator('#contact-sheet').click();
+    await page.locator('#sheet-scope').selectOption('all');
+    await page.locator('#sheet-columns').fill('8'); await page.locator('#sheet-rows').fill('10');
+    assert.equal(await page.locator('#sheet-preview img').count(), 80);
+    await reload();
+    const behind = await load();
+    assert.ok(behind.cards < 128, `the grid behind the contact sheet shows ${behind.cards} cards`);
+    assert.deepEqual(behind.missing, [], 'cards behind a contact sheet show their photos');
+
+    await page.evaluate(folder => window.loadTestFolder(folder), otherFolder);
+    assert.equal(await page.locator('#sheet-preview img').count(), 80, 'the contact sheet still shows the previous folder');
+    assert.deepEqual((await load()).missing, []);
+    await page.waitForTimeout(100);
+    // The folder being left may still be named while it closes; the backend refuses that report on purpose.
+    const session = await page.evaluate(() => state.session.id);
+    assert.deepEqual(refused.filter(reply => reply.session === session), [], 'photos of the previous folder do not void the report');
+    await page.locator('#contact-sheet-dialog .close-dialog').click();
+  } finally { page.off('response', replied); await page.unroute('**/rpc*', command); await page.setViewportSize(size); }
+}
+
 async function main() {
   const root = path.resolve(__dirname, '..');
   const photos = path.join(root, 'artifacts', 'ui-photos');
@@ -517,7 +686,12 @@ async function main() {
     assert.equal(await page.locator('#view-title').textContent(), 'Photos');
     assert.equal(await page.locator('#search').inputValue(), 'DSC_0025');
     assert.equal(await page.locator('#view-count').textContent(), '1');
+    await checkUnseenImages(page);
+    const many = path.join(data, 'many'); await fs.mkdir(many);
+    await manyPhotos(many);
+    await checkLargeGrid(page, many, photos);
     assert.deepEqual(errors, []);
+    report.checks.push('images that leave the page stop loading', 'large grids and grids behind dialogs load every card');
     report.checks.push('Batch rename recovery clears the workspace and allows reopening');
     await fs.writeFile(path.join(screenshots, 'ui-smoke.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));

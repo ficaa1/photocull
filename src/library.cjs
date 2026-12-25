@@ -386,8 +386,12 @@ class Library {
   }
 
   // A provisional JPEG ID keeps resolving to its RAW after a remap, so edits already in flight land on the right photo.
+  find(session, id) {
+    const s = this.get(session);
+    return s.byId.get(id) ?? s.byId.get(s.aliases.get(id));
+  }
   item(session, id) {
-    const s = this.get(session), item = s.byId.get(id) ?? s.byId.get(s.aliases.get(id));
+    const item = this.find(session, id);
     if (!item) throw new Error('Image is not in this folder session.');
     return item;
   }

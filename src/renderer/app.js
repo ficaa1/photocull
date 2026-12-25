@@ -495,6 +495,8 @@ function render(reset = false) {
   $('review').hidden = !test && (!loaded || !items.length || !photoStage());
   $('grid').hidden = !loaded || !items.length && !hasProposals || state.mode !== 'grid';
   if (reset || $('grid').hidden) gridPosition = null;
+  if ($('grid').hidden) dropUnfinished(gridNodes);
+  if ($('review').hidden) dropUnfinished(filmNodes);
   $('grid-size-control').hidden = !loaded || state.mode !== 'grid';
   $('review-mode').setAttribute('aria-pressed', String(state.mode === 'review')); $('grid-mode').setAttribute('aria-pressed', String(state.mode === 'grid'));
   $('review-mode').classList.toggle('active', state.mode === 'review');
@@ -603,10 +605,10 @@ function renderSelection() {
   }
   for (const button of document.querySelectorAll('.decision-bar button, #color-labels button')) button.disabled = locked;
   if (locked) { $('detail-decision').textContent = testCullMessage; $('flag-overlay').hidden = true; }
-  renderFilmstrip(items, index);
+  if (photoStage()) renderFilmstrip(items, index);
   clearTimeout(metadataTimer);
   if (testShot()) return showTestShot();
-  if (photoStage()) loupe.show(item);
+  if (photoStage()) loupe.show(item); else loupe.clear();
   metadataTimer = setTimeout(() => loadMetadata(item), 180);
 }
 
@@ -706,7 +708,7 @@ async function loadMetadata(item) {
 
 function thumbnail(item, container, { original = state.showOriginal, lazy = false } = {}) {
   const image = document.createElement('img');
-  image.alt = ''; image.decoding = 'async';
+  image.alt = ''; image.decoding = 'async'; image.dataset.photo = item.id;
   image.onerror = () => {
     const note = document.createElement('span');
     note.className = 'thumbnail-error'; note.textContent = 'Preview unavailable';
@@ -719,6 +721,31 @@ function thumbnail(item, container, { original = state.showOriginal, lazy = fals
   return image;
 }
 
+// The backend cancels the queued work of every photo left out of this report, so it names all thumbnails in shown views
+// and open dialogs. Finished ones count too: focus analysis may still be waiting for their previews.
+let reportedPhotos = '';
+const shownPhotos = () => [...new Set([...document.querySelectorAll('img[data-photo]:not([hidden] *, dialog:not([open]) *)')].map(image => image.dataset.photo))];
+function reportVisible(ids = shownPhotos()) {
+  if (!state.session) return;
+  reportedPhotos = ids.join();
+  void api.visible(state.session.id, ids).catch(() => {});
+}
+// Photos taken out of these lists never go back in, so their downloads end with them.
+const photoLists = new MutationObserver(records => {
+  for (const { removedNodes } of records) for (const node of removedNodes) {
+    if (!node.isConnected) node.querySelectorAll?.('img').forEach(PhotoCullLoupe.stopLoading);
+  }
+  // The grid and filmstrip report as they draw. Dialogs fill their list on opening and empty it on closing.
+  if (!records.some(({ target }) => target.closest('dialog'))) return;
+  const ids = shownPhotos();
+  if (ids.join() !== reportedPhotos) reportVisible(ids);
+});
+for (const id of ['grid-content', 'filmstrip', 'copy-photos', 'proposal-list', 'burst-changes', 'sheet-preview']) photoLists.observe($(id), { childList: true });
+// The view on screen cancels previews only a hidden card waits for, so that card starts over when its view returns.
+function dropUnfinished(nodes) {
+  for (const [id, node] of nodes) if (!node.querySelector('img').complete) { node.remove(); nodes.delete(id); }
+}
+
 function centerFilmstrip() {
   const strip = $('filmstrip'), card = strip.querySelector('.current');
   if (card && photoStage()) strip.scrollLeft = card.offsetLeft - (strip.clientWidth - card.offsetWidth) / 2;
@@ -729,7 +756,6 @@ function renderFilmstrip(items, index) {
   const strip = $('filmstrip'), previous = strip.querySelector('.current');
   items=stackItems(items);index=items.findIndex(i=>i.id===state.selected);
   const start = Math.max(0, index - 3), nearby = items.slice(start, Math.min(items.length, index + 5));
-  if (photoStage()) void api.visible(state.session.id, nearby.map(i => i.id)).catch(() => {});
   const nodes = nearby.map((item, i) => {
     let button = filmNodes.get(item.id);
     if (!button || button.dataset.revision !== String(state.previewRevision)) {
@@ -749,7 +775,7 @@ function renderFilmstrip(items, index) {
   if (changed) strip.replaceChildren(...nodes);
   if (changed || previous !== filmNodes.get(state.selected)) centerFilmstrip();
   const retained = new Set(nearby.map(item => item.id)); for (const id of filmNodes.keys()) if (!retained.has(id)) filmNodes.delete(id);
-
+  reportVisible();
 }
 
 function badgeRow(node, place) {
@@ -842,8 +868,8 @@ function renderGrid() {
     node.style.left = `${(i % columns) * width}px`; node.style.top = `${Math.floor(i / columns) * rowHeight}px`;
     node.style.width = `${width - 10}px`; node.style.height = `${rowHeight - 12}px`;
   }
-  void api.visible(state.session.id, [...retained].slice(0, 128)).catch(() => {});
   for (const [id, node] of gridNodes) { if (!retained.has(id)) { node.remove(); gridNodes.delete(id); } }
+  reportVisible();
 }
 
 let marquee = null, suppressGridClick = false, gridPointer = 'mouse';
@@ -2787,6 +2813,7 @@ $('burst-stack').onclick=()=>commands.execute('burst-stack');$('burst-keep').onc
 $('analysis-pause').onclick=()=>{if(culling.running){cancelCulling();culling.paused=true;setAnalysis('Analysis paused','paused');setPauseLabel('Resume analysis');}else void analyzeCulling();};
 $('burst-cancel').onclick=()=>{$('burst-dialog').close();burstPrompt=null;};
 $('burst-dialog').addEventListener('cancel',()=>{burstPrompt=null;});
+$('burst-dialog').addEventListener('close',()=>$('burst-changes').replaceChildren());
 $('burst-confirm').onclick=async()=>{
   const prompt=burstPrompt;if(!prompt || prompt.session!==state.session?.id)return;$('burst-confirm').disabled=true;
   try {const result=await api.keepSharpest(prompt.session,prompt.ids);if(state.session?.id===prompt.session){for(const patch of result.items){retireDecisionFields(patch.id,['flag']);Object.assign(state.session.items.find(i=>i.id===patch.id),patch);}renderUnsavedDecisions();state.selected=result.best;resetSelection();render();toast('Kept the sharpest frame · Undo restores the whole burst');}$('burst-dialog').close();burstPrompt=null;}

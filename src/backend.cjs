@@ -365,9 +365,10 @@ async function start() {
       previews.focus(ids.map(id => previewPhoto(library.item(session, id))));
     },
     'visible': (session, ids) => {
-      if (!Array.isArray(ids) || ids.length > 128) throw new Error('Invalid visible image selection.');
+      if (!Array.isArray(ids) || ids.length > 100_000) throw new Error('Invalid visible image selection.');
       const proposed = serverMode ? [] : externalEdits.list(session).map(p => p.itemId);
-      previews.visible([...new Set([...ids, ...proposed])].map(id => previewPhoto(library.item(session, id))));
+      // A page can still name photos that were just deleted or belong to the folder it left.
+      previews.visible([...new Set([...ids, ...proposed])].map(id => library.find(session, id)).filter(Boolean).map(previewPhoto));
     },
     'export-xmp': (session, profile) => library.exportXmp(session, profile ? normalizeSettings(profile) : settings.value),
     // Only the shell calls this, with a path from a native save dialog.
