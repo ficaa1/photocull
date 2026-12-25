@@ -293,8 +293,7 @@ function additive(event) {
 }
 function reviewed(item) { return item.flag !== 'none' || item.rating > 0 || !!item.color; }
 const indexedRows = new WeakMap();
-function metadataRow(item) {
-  const index = culling.metadata.get(item.id)?.index;
+function metadataRow(item, index = culling.metadata.get(item.id)?.index) {
   const preset = state.settings.metadata;
   const cached = indexedRows.get(item);
   if (cached && cached.index === index && cached.preset === preset && cached.overrides === item.metadataOverrides &&
@@ -309,8 +308,13 @@ function matchesMetadata(item) {
     compiledQuery = state.query; compiledFilters = state.metadataFilters;
     matchMetadata = state.query || Object.keys(compiledFilters).length ? PhotoCullMetadata.compile(state.query, compiledFilters) : null;
   }
-  return !matchMetadata || matchMetadata(metadataRow(item));
+  if (!matchMetadata) return true;
+  if (matchMetadata(metadataRow(item))) { matched.details.set(item.id, culling.metadata.get(item.id)?.index); return true; }
+  return inHand(item.id) && matched.details.has(item.id) && matchMetadata(metadataRow(item, matched.details.get(item.id)));
 }
+// The details each photo in the view matched with. When they are corrected, a photo the user has in hand keeps its place by the old ones.
+let matched = { view: '', details: new Map() };
+function inHand(id) { return state.selected === id || state.marked.has(id) || state.mode === 'compare' && !!survey?.state.ids.includes(id); }
 function viewedItems() {
   const items = state.session?.items ?? [], folder = tether?.viewedFolder();
   return folder ? items.filter(item => item.tetherFolder === folder) : items;
@@ -320,7 +324,11 @@ function matchesView(item) {
     state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
   return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item);
 }
-function filtered() { return viewedItems().filter(matchesView); }
+function filtered() {
+  const view = viewKey();
+  if (matched.view !== view) matched = { view, details: new Map() };
+  return viewedItems().filter(matchesView);
+}
 function imageUrl(item, kind = 'thumb', prefetch = false, original = state.showOriginal) {
   return api.imageUrl(state.session.id, item.id, kind, `&d=${item.developRevision || 0}&edit=${item.externalEdit ? 1 : 0}&v=${state.previewRevision}${original ? '&original=1' : ''}${item.contentRev ? `&cr=${item.contentRev}` : ''}${prefetch ? '&prefetch=1' : ''}`);
 }
@@ -478,8 +486,9 @@ function render(reset = false) {
   displayedItems = items;
   $('start-slideshow').disabled = state.busy || state.deleting || !items.length;
   const visible = new Set(items.map(i => i.id)), hadMarked = state.marked.size > 0;
-  if (!visible.has(state.selected)) state.selected = items[0]?.id ?? null;
+  for (const id of matched.details.keys()) if (!visible.has(id)) matched.details.delete(id);
   state.marked = new Set([...state.marked].filter(id => visible.has(id)));
+  if (!visible.has(state.selected)) state.selected = state.marked.values().next().value ?? items[0]?.id ?? null;
   if (hadMarked && state.selected) state.marked.add(state.selected);
   if (reset) resetSelection();
   if (!visible.has(state.anchor)) state.anchor = state.selected;
@@ -1791,7 +1800,7 @@ function applyTetherDelta(delta) {
   const before = filtered(), gone = new Set([...removed].filter(id => !upserted.has(id) && !remap.has(id)));
   if (gone.has(state.selected)) { state.selected = nextSurvivor(before, gone)?.id ?? null; resetSelection(); }
   state.selected = move(state.selected); state.anchor = move(state.anchor); state.marked = new Set([...state.marked].map(move).filter(id => !gone.has(id)));
-  for (const map of [culling.metadata, culling.scores]) for (const [from, to] of remap) if (map.has(from)) { if (!map.has(to)) map.set(to, map.get(from)); map.delete(from); }
+  for (const map of [culling.metadata, culling.scores, matched.details]) for (const [from, to] of remap) if (map.has(from)) { if (!map.has(to)) map.set(to, map.get(from)); map.delete(from); }
   for (const [from, to] of remap) {
     const fields = outstandingDecisions.get(from);
     if (!fields) continue;
@@ -2710,8 +2719,10 @@ async function indexPhotos({ ids, size = photosPerRequest, request, current, rec
 }
 function indexSessionMetadata(session, items) {
   if (metadataIndex?.session === session && (!metadataIndex.done || !metadataIndex.failures)) return metadataIndex.job;
+  const retry = metadataIndex?.session === session;
   const ids = items.map(item => item.id).filter(id => !fullMetadata(id));
-  const run = { session, total: items.length, processed: items.length - ids.length, checked: items.length - ids.length, failures: 0, done: false };
+  const ready = items.length - ids.length, known = new Set(), settled = new Set();
+  const run = { session, total: items.length, processed: ready, checked: ready, failures: 0, done: false };
   metadataIndex = run;
   const refresh = () => {
     regroupBursts(); render();
@@ -2719,27 +2730,23 @@ function indexSessionMetadata(session, items) {
   };
   const current = () => state.session === session && metadataIndex === run;
   const learn = (id, metadata) => { culling.metadata.set(id, metadata); if (state.selected === id) applyFocus(); };
+  const receive = row => {
+    const failed = 'error' in row, { id, value } = row;
+    if (!failed && !value) return;
+    known.add(id); if (!value?.provisional) settled.add(id);
+    run.processed = ready + known.size; run.checked = ready + settled.size;
+    if (fullMetadata(id)) return;
+    if (failed) { run.failures++; culling.metadata.delete(id); }
+    else learn(id, value);
+  };
   run.job = (async () => {
     if (!ids.length) refresh();
     // The photos' own headers fill in search, filters and bursts at once. ExifTool then reads every photo and settles each value.
-    await indexPhotos({ ids, refresh, current, request: (some, patience) => api.metadataMany(session.id, some, patience, true),
-      receive: ({ id, value }) => {
-        if (!value) return;
-        run.processed++;
-        if (!value.provisional) run.checked++;
-        if (!culling.metadata.has(id)) learn(id, value);
-      } });
-    const unread = ids.filter(id => !fullMetadata(id)), known = new Set(unread.filter(id => culling.metadata.has(id)));
-    run.checked = run.total - unread.length; run.processed = run.checked + known.size;
+    // A retry covers only photos ExifTool could not read, whose headers are not to be trusted either.
+    if (!retry) await indexPhotos({ ids, refresh, current, receive, request: (some, patience) => api.metadataMany(session.id, some, patience, true) });
+    const unsettled = ids.filter(id => !settled.has(id));
     // The first photo goes alone, so the first result does not wait for others.
-    await indexPhotos({ ids: [...unread.filter(id => !known.has(id)), ...known], size: 1, refresh, current, request: (some, patience) => api.metadataMany(session.id, some, patience),
-      receive: row => {
-        run.checked++;
-        if (!known.has(row.id)) run.processed++;
-        if (fullMetadata(row.id)) return;
-        if ('error' in row) { run.failures++; culling.metadata.delete(row.id); }
-        else learn(row.id, row.value);
-      } });
+    await indexPhotos({ ids: [...unsettled.filter(id => !known.has(id)), ...unsettled.filter(id => known.has(id))], size: 1, refresh, current, receive, request: (some, patience) => api.metadataMany(session.id, some, patience) });
     run.done = true;
     if (metadataIndex === run) renderIndexStatus();
     return run.failures;

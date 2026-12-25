@@ -413,9 +413,9 @@ class PreviewService {
   metadataFile(key) { return path.join(this.cacheDir, key + '.metadata-v6.json'); }
   async savedMetadata(key) { try { return JSON.parse(await fs.readFile(this.metadataFile(key), 'utf8')); } catch { return null; } }
   // What is known without ExifTool: the saved details, or provisional ones from the photo's own header. Null when only ExifTool can tell.
-  async firstMetadata(item) {
+  async firstMetadata(item, tooLate) {
     const saved = await this.savedMetadata(this.baseKey(item));
-    return saved ? { ...saved, ...this.info(item) } : readHeader(item.path);
+    return saved ? { ...saved, ...this.info(item) } : readHeader(item.path, tooLate);
   }
   metadata(item, kind = 'preview') {
     const key = this.baseKey(item);

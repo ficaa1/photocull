@@ -1,9 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { constants } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const sharp = require('sharp');
 const { parseRoots, FolderRoots, allowedHost } = require('../src/server.cjs');
 const { ServerTrash } = require('../src/server-trash.cjs');
@@ -159,18 +160,24 @@ test('preparing a folder makes thumbnails, previews and focus scores without a b
   await library.close();
 });
 
+async function serve(t, root, photos, ...mode) {
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs'), ...mode], { stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, PHOTOCULL_DATA_DIR: path.join(root, 'data'), PHOTOCULL_ROOTS: photos, PHOTOCULL_HOST: '127.0.0.1', PHOTOCULL_PORT: '0', PHOTOCULL_PASSWORD: '', PHOTOCULL_TRASH: '' } });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  t.after(async () => { child.kill('SIGKILL'); await exited; await fs.rm(root, { recursive: true, force: true }); });
+  const url = await new Promise(resolve => { let log = ''; child.stderr.on('data', chunk => { log += chunk; const at = /listening on (\S+:\d+)|web UI: (\S+)\s/.exec(log); if (at) resolve(new URL(at[2] || 'http://' + at[1])); }); });
+  url.pathname = '/rpc';
+  const post = (method, ...params) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PhotoCull': '1' }, body: JSON.stringify({ method, params }) });
+  const call = async (...request) => (await post(...request)).json();
+  return { post, call };
+}
+
 test('one request answers for many photos, names each failure and leaves the rest for the next request', { timeout: 60000 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-index-')), folder = await fixtures(path.join(root, 'shoot'), 12);
   await fs.writeFile(path.join(folder, 'broken.jpg'), 'not a photo');
   const caption = 'x'.repeat(40 * 1024), xmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">${caption}</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>`;
   for (const name of ['long-1.jpg', 'long-2.jpg', 'long-3.jpg']) await sharp({ create: { width: 90, height: 60, channels: 3, background: '#738c62' } }).withXmp(xmp).jpeg().toFile(path.join(folder, name));
-  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs'), '--server'], { stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, PHOTOCULL_DATA_DIR: path.join(root, 'data'), PHOTOCULL_ROOTS: folder, PHOTOCULL_HOST: '127.0.0.1', PHOTOCULL_PORT: '0', PHOTOCULL_PASSWORD: '', PHOTOCULL_TRASH: '' } });
-  const exited = new Promise(resolve => child.once('exit', resolve));
-  t.after(async () => { child.kill(); await exited; await fs.rm(root, { recursive: true, force: true }); });
-  const origin = await new Promise(resolve => { let log = ''; child.stderr.on('data', chunk => { log += chunk; const at = /listening on (\S+:\d+)/.exec(log); if (at) resolve('http://' + at[1]); }); });
-  const post = (method, ...params) => fetch(origin + '/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PhotoCull': '1' }, body: JSON.stringify({ method, params }) });
-  const call = async (...request) => (await post(...request)).json();
+  const { post, call } = await serve(t, root, folder, '--server');
   const { value: session } = await call('scan', folder, false);
   const ids = [...session.items.map(item => item.id), 'deleted'];
   const askAll = async (method, ...options) => {
@@ -198,4 +205,38 @@ test('one request answers for many photos, names each failure and leaves the res
     }
     assert.deepEqual(many.flat().filter(answer => answer.error).map(answer => session.items.find(item => item.id === answer.id)?.name), ['broken.jpg', undefined]);
   }
+});
+
+test('photo headers on a slow drive are given up at once and never hold more than two reads', { timeout: 30000, skip: process.platform === 'win32' }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-slow-')), { call } = await serve(t, root, root, '--web', '--port', '0'), files = [];
+  // Opening a pipe for reading waits for a writer, like a drive that does not answer. ExifTool has read the photos before that, and the service still knows its answers.
+  const slowFolder = async (name, count) => {
+    const folder = await fixtures(path.join(root, name), count), { value: session } = await call('scan', folder, false), ids = session.items.map(item => item.id), exifTool = [];
+    while (exifTool.length < count) exifTool.push(...(await call('metadata-many', session.id, ids.slice(exifTool.length))).value);
+    const cache = path.join(root, 'data');
+    for (const file of await fs.readdir(cache, { recursive: true })) if (file.endsWith('.metadata-v6.json')) await fs.rm(path.join(cache, file));
+    const pipes = session.items.map(item => path.join(folder, item.name));
+    for (const file of pipes) { await fs.rm(file); execFileSync('mkfifo', [file]); }
+    return { session, ids, pipes, exifTool };
+  };
+  for (const name of ['first', 'second']) {
+    const { session, ids, pipes, exifTool } = await slowFolder(name, 6); files.push(...pipes);
+    const answers = first => [...exifTool.slice(first), ...exifTool.slice(0, first)], ask = async first => (await call('metadata-many', session.id, [...ids.slice(first), ...ids.slice(0, first)], true)).value, start = performance.now();
+    assert.deepEqual(await Promise.all([ask(0), ask(1), ask(2)]), [answers(0), answers(1), answers(2)], 'ExifTool answers instead, in the same request');
+    assert.deepEqual(await ask(3), answers(3), 'from then on');
+    assert.ok((await call('app-info')).value.notices, 'other files are still read');
+    assert.ok(performance.now() - start < 1500, 'without waiting for the drive');
+  }
+  let waiting = 0;
+  // Only a pipe that someone waits to read can be opened this way.
+  for (const file of files) await fs.open(file, constants.O_WRONLY | constants.O_NONBLOCK).then(pipe => { waiting++; return pipe.close(); }, error => assert.equal(error.code, 'ENXIO'));
+  assert.equal(waiting, 2);
+
+  const { session, ids, pipes, exifTool } = await slowFolder('third', 4);
+  let read = 0;
+  const answerEach = async file => { const pipe = await fs.open(file, constants.O_WRONLY | constants.O_NONBLOCK).catch(() => null); if (pipe) { read++; await pipe.close(); } };
+  const drive = setInterval(() => pipes.forEach(answerEach), 60); t.after(() => clearInterval(drive));
+  await call('metadata-many', session.id, ids, true);
+  assert.deepEqual((await call('metadata-many', session.id, ids, true)).value, exifTool, 'a drive that answers, but no faster than ExifTool, is given up too');
+  assert.ok(read > 0 && read < 4, 'before the last photo');
 });

@@ -29,7 +29,7 @@ const { gzipSync } = require('node:zlib');
 const { Library, photoPaths, inside } = require('./library.cjs');
 const { RecipeStore, planExport } = require('./develop.cjs');
 const { planTiffs, writableFolder } = require('./develop-plan.cjs');
-const { mapLimit } = require('./queue.cjs');
+const { PriorityQueue, mapLimit } = require('./queue.cjs');
 const { PreviewService } = require('./previews.cjs');
 const { CullingService } = require('./culling.cjs');
 const { TransferService } = require('./transfer.cjs');
@@ -209,23 +209,30 @@ async function start() {
     return answers;
   };
   const allMetadata = answerMany('metadata');
-  // Reads several photos at once and answers for each one it started. A photo without a value needs ExifTool.
+  // ExifTool needs at least 7 ms for a photo besides opening it. Reading headers first pays off only while two at a time stay below that.
+  // Every read that takes longer uses up the folder's allowance. Once that is gone ExifTool answers instead, in the same request:
+  // a page has few connections, and a thumbnail would take the free one and hold up the photo on the stage.
+  const HEADER_READS = 2, HEADER_MS = 7, HEADER_ALLOWANCE_MS = 100;
+  const headerReads = new PriorityQueue(HEADER_READS), headerAllowance = new WeakMap();
   const firstMetadata = async (session, ids) => {
     if (!Array.isArray(ids) || ids.length > 1000) throw new Error('Invalid photo selection.');
     if (relocating) await relocating;
-    const answers = [], end = performance.now() + 100;
-    let bytes = 0;
-    await mapLimit(ids, 8, async id => {
-      if (answers.length && (bytes >= 64 * 1024 || performance.now() > end)) return;
-      library.get(session);
-      let timer;
-      const late = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
-      const value = await Promise.race([Promise.resolve().then(() => previews.firstMetadata(previewPhoto(library.item(session, id)))).catch(() => null), late]);
-      clearTimeout(timer);
+    const folder = library.get(session), answers = [], end = performance.now() + 100;
+    const allowance = () => headerAllowance.get(folder) ?? HEADER_ALLOWANCE_MS, spend = ms => headerAllowance.set(folder, Math.min(HEADER_ALLOWANCE_MS, allowance() - ms));
+    let bytes = 0, giveUp;
+    const tooSlow = new Promise(resolve => { giveUp = resolve; });
+    const read = async id => {
+      if (allowance() <= 0 || answers.length && (bytes >= 64 * 1024 || performance.now() > end)) return;
+      const asked = performance.now(), late = setTimeout(() => { spend(Infinity); giveUp(); }, HEADER_MS + allowance());
+      // The queue counts a read until it ends, also when nobody waits for it any more.
+      const value = await headerReads.add(Symbol(id), 0, () => previews.firstMetadata(previewPhoto(library.item(session, id)), () => allowance() <= 0)).catch(() => null);
+      clearTimeout(late); spend(performance.now() - asked - HEADER_MS);
       const answer = value ? { id, value } : { id };
       answers.push(answer); bytes += JSON.stringify(answer).length;
-    });
-    return answers;
+    };
+    // The first photo goes alone and shows how fast the drive is.
+    await Promise.race([tooSlow, read(ids[0]).then(() => mapLimit(ids.slice(1), HEADER_READS, read))]);
+    return answers.length || allowance() > 0 ? answers : allMetadata(session, ids);
   };
   const methods = {
     'app-info': async () => ({ name: 'PhotoCull', version: require('../package.json').version, license: 'MIT',

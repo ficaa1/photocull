@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
 const { PreviewService } = require('../src/previews.cjs');
+const { readHeader } = require('../src/photo-header.cjs');
 const { compile, fromExif, descriptive } = require('../src/renderer/metadata-filter.js');
 
 const portrait = { name: 'frame-1.jpg', camera: 'Sony A7', lens: '50mm prime', iso: 800, f: 2.8,
@@ -87,11 +88,84 @@ test('a photo header gives the details ExifTool settles on, or none at all', { t
   damaged['bad-offset'].writeUInt32LE(0x7fffffff, good.indexOf(Buffer.from([0x31, 0x01, 0x02, 0x00])) + 8);
   for (const [name, bytes] of Object.entries(damaged)) { await fs.writeFile(item(name).path, bytes); assert.equal(await service.firstMetadata(item(name)), null, name + ' is left to ExifTool'); }
 
+  if (process.platform === 'linux') {
+    const open = await Promise.all((await fs.readdir('/proc/self/fd')).map(fd => fs.readlink('/proc/self/fd/' + fd).catch(() => '')));
+    assert.deepEqual(open.filter(file => file.endsWith('.jpg') || file.endsWith('.arw')), [], 'every photo is closed again');
+  }
+
   const saved = path.join(root, 'cache', service.baseKey(item('II-full')) + '.metadata-v6.json'), entry = await fs.readFile(saved);
   for (const broken of [Buffer.alloc(0), Buffer.alloc(entry.length), entry.subarray(0, -1)]) {
     await fs.writeFile(saved, broken); service.metadataJobs.clear();
+    const old = saved + '.old'; await fs.rm(old, { force: true }); await fs.link(saved, old);
     assert.equal((await service.firstMetadata(item('II-full'))).provisional, true, 'an entry cut short by a crash is not used');
     await service.metadata(item('II-full'));
     assert.deepEqual(await fs.readFile(saved), entry, 'and is replaced');
+    assert.deepEqual(await fs.readFile(old), Buffer.from(broken), 'by another file, so no reader ever finds half an entry');
+  }
+});
+
+const segment = (kind, body) => { const head = Buffer.from([0xff, kind, 0, 0]); head.writeUInt16BE(body.length + 2, 2); return Buffer.concat([head, body]); };
+const jpeg = (...segments) => Buffer.concat([Buffer.from([0xff, 0xd8]), ...segments, segment(0xc0, Buffer.from([8, 0, 60, 0, 90, 1, 1, 0x11, 0])), Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9])]);
+const exif = (block, ...others) => jpeg(segment(0xe1, Buffer.concat([Buffer.from('Exif\0\0'), block])), ...others);
+const xmp = text => jpeg(segment(0xe1, Buffer.from('http://ns.adobe.com/xap/1.0/\0' + text)));
+const ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5;
+// `parts` lists each directory's position and rows of [tag, type, count, value]; a text or buffer as the value is stored after them.
+function tiff(parts, size = 0) {
+  const chunks = [[0, Buffer.from('II*\0\x08\0\0\0', 'latin1')]];
+  let free = Math.max(...parts.map(([at, rows]) => at + rows.length * 12 + 6));
+  for (const [at, rows, next = 0] of parts) {
+    const block = Buffer.alloc(rows.length * 12 + 6); block.writeUInt16LE(rows.length); block.writeUInt32LE(next, block.length - 4);
+    rows.forEach(([tag, type, count, value], i) => {
+      const row = 2 + i * 12, data = typeof value === 'number' ? null : Buffer.from(value);
+      block.writeUInt16LE(tag, row); block.writeUInt16LE(type, row + 2); block.writeUInt32LE(count ?? data.length, row + 4); block.writeUInt32LE(data ? free : value, row + 8);
+      if (data) { chunks.push([free, data]); free += data.length; }
+    });
+    chunks.push([at, block]);
+  }
+  const file = Buffer.alloc(Math.max(size, free));
+  for (const [at, chunk] of chunks) chunk.copy(file, at);
+  return file;
+}
+const ratio = (over, under) => { const value = Buffer.alloc(8); value.writeUInt32LE(over); value.writeUInt32LE(under, 4); return value; };
+const shot = (make, focal = ratio(35, 1), ...more) => [[0x10f, ASCII, null, make + '\0'], [0x110, ASCII, null, 'Model 1\0'], [0x829a, RATIONAL, 1, ratio(1, 250)], [0x829d, RATIONAL, 1, ratio(28, 10)], [0x8827, SHORT, 1, 640],
+  [0x9003, ASCII, null, '2026:11:03 18:05:00\0'], [0x920a, RATIONAL, 1, focal], [0xa002, LONG, 1, 6000], [0xa003, LONG, 1, 4000], ...more];
+
+test('a photo header leaves values that maker notes, other images in a raw file or an unusual size could change', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-header-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const read = async (name, bytes) => { const file = path.join(root, name); await fs.writeFile(file, bytes); return readHeader(file); };
+  const notes = [0x927c, 7, 200, 600], lens = [0x9416, 1, 4, 0], raw = (make, ...more) => tiff([[8, shot(make, ratio(35, 1), ...more)], [600, [lens]]], 1000);
+  const titledNotes = row => tiff([[8, shot('SONY', ratio(2516, 100), [0x927c, 7, null, Buffer.concat([Buffer.from('SONY DSC \0\0\0'), tiff([[8, [row]]]).subarray(8)])])]]);
+  const rows = count => tiff([[8, [...shot('SONY'), ...Array(count - 9).fill([0x9000, SHORT, 1, 1])]]]);
+  const chain = count => tiff(Array.from({ length: count }, (_, i) => [8 + i * 300, i ? [[0x103, SHORT, 1, 6]] : shot('SONY'), i < count - 1 ? 308 + i * 300 : 0]));
+  const comments = (count, size) => exif(rows(9), ...Array(count).fill(segment(0xfe, Buffer.alloc(size))));
+  const packet = size => tiff([[8, shot('SONY', ratio(35, 1), [0x2bc, 1, null, '<a>' + ' '.repeat(size - 7) + '</a>'])]]);
+  const titled = size => tiff([[8, [...shot('SONY'), [0x10e, ASCII, null, 'x'.repeat(size - 1) + '\0']]]]);
+  for (const [name, answered, left] of [
+    ['focal length in Sony notes.arw', raw('SONY', notes), tiff([[8, shot('SONY', ratio(2516, 100), notes)], [600, [lens]]], 1000)],
+    ['focal length in titled Sony notes.arw', titledNotes([0x9400, 1, 4, 0]), titledNotes(lens)],
+    ['notes of an unknown brand.jpg', exif(raw('SONY', notes)), exif(raw('OTHER', notes))],
+    ['lens only in Nikon notes.jpg', exif(raw('NIKON', notes, [0xa434, ASCII, null, 'Prime\0'])), exif(raw('NIKON', notes))],
+    ['ISO only in notes.jpg', exif(raw('SONY', notes)), exif(tiff([[8, [...shot('SONY').filter(([tag]) => tag !== 0x8827), notes]], [600, [lens]]], 1000))],
+    ['details of another image.arw', raw('SONY', [0x14a, LONG, 1, 600]), tiff([[8, shot('SONY', ratio(35, 1), [0x14a, LONG, 1, 600])], [600, [[0x8827, SHORT, 1, 100]]]])],
+    ['other images in a JPEG.jpg', exif(raw('SONY')), exif(raw('SONY', [0x14a, LONG, 1, 600]))],
+    ['rows.arw', rows(256), rows(257)], ['directories.arw', chain(12), chain(13)], ['text.arw', titled(4096), titled(4097)], ['XMP.arw', packet(64 * 1024), packet(64 * 1024 + 1)],
+    ['segments.jpg', comments(125, 0), comments(126, 0)], ['bytes read.jpg', comments(14, 65000), comments(17, 65000)]
+  ]) {
+    assert.equal((await read(name, answered))?.index.camera, 'Model 1', name + ': the photo without it is answered');
+    assert.equal(await read(name, left), null, name);
+  }
+});
+
+test('a crafted photo header cannot hold up everyone else', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-header-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const spaces = ' '.repeat(65000) + 'x', core = '<r xmlns:dc="http://purl.org/dc/elements/1.1/">', dates = Array(5000).fill([0x9000, SHORT, 1, 1]);
+  for (const [name, bytes] of Object.entries({
+    'spaces.arw': tiff([[8, [[0x8298, ASCII, null, spaces]]]]), 'open tag.jpg': xmp('<a ' + 'b '.repeat(32000)), 'long name.jpg': xmp('<' + 'a'.repeat(65000)), 'open quotes.jpg': xmp('<a "'.repeat(16000)),
+    'list.jpg': xmp(core + '<dc:subject><rdf:Bag>' + '<rdf:li>a</rdf:li>  '.repeat(3000) + 'x</rdf:Bag></dc:subject></r>'), 'circle.arw': tiff([[8, Array(5000).fill([0x8825, LONG, 1, 8])]]),
+    'far directories.arw': tiff([[8, [...shot('SONY'), ...Array(5000).fill([0x14a, LONG, 1, 100000])]], [100000, dates]]), 'segments.jpg': jpeg(Buffer.concat(Array(250000).fill(segment(0xfe, Buffer.alloc(0))))),
+  })) {
+    const file = path.join(root, name); await fs.writeFile(file, bytes);
+    const start = performance.now(), answer = await readHeader(file), time = performance.now() - start;
+    assert.equal(answer, null, name); assert.ok(time < 250, `${name} took ${Math.round(time)} ms`);
   }
 });

@@ -5,7 +5,8 @@ const path = require('node:path');
 const { fromExif } = require('./renderer/metadata-filter.js');
 const { captureTime } = require('./renderer/culling.js');
 
-const PAGE = 128 * 1024, MAX_BYTES = 1024 * 1024;
+// Real photos stay far below these. A file beyond any of them is damaged or crafted, and would hold up everyone else.
+const PAGE = 128 * 1024, MAX_BYTES = 1024 * 1024, MAX_TEXT = 4096, MAX_XMP = 64 * 1024, MAX_ROWS = 256, MAX_DIRECTORIES = 12, MAX_SEGMENTS = 128;
 const TEXT = { 0x10e: 'ImageDescription', 0x10f: 'Make', 0x110: 'Model', 0x13b: 'Artist', 0x8298: 'Copyright', 0x9003: 'DateTimeOriginal', 0x9291: 'SubSecTimeOriginal', 0xa431: 'SerialNumber', 0xa434: 'LensModel' };
 const WHOLE = { 0x112: 'Orientation', 0x8827: 'ISO', 0xa002: 'ExifImageWidth', 0xa003: 'ExifImageHeight' };
 const RATIO = { 0x829a: 'ExposureTime', 0x829d: 'FNumber', 0x920a: 'FocalLength' };
@@ -21,13 +22,14 @@ const XMP_NAMES = { DateTimeOriginal: 'DateCreated', ISO: 'ISOSpeedRatings', Exi
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const unsure = () => { throw new Error('Left to ExifTool.'); };
 
-function pages(handle) {
+function pages(handle, tooLate) {
   let page = Buffer.alloc(0), start = 0, budget = MAX_BYTES;
   return async (offset, length) => {
     if (offset < start || offset + length > start + page.length) {
-      const next = Buffer.allocUnsafe(Math.max(PAGE, length));
-      if ((budget -= next.length) < 0) unsure();
-      page = next.subarray(0, (await handle.read(next, 0, next.length, offset)).bytesRead); start = offset;
+      const size = Math.max(PAGE, length);
+      if ((budget -= size) < 0 || tooLate()) unsure();
+      const next = Buffer.allocUnsafe(size);
+      page = next.subarray(0, (await handle.read(next, 0, size, offset)).bytesRead); start = offset;
     }
     const at = offset - start;
     return at + length <= page.length ? page.subarray(at, at + length) : unsure();
@@ -40,14 +42,21 @@ function asJson(text) {
   if (/^(true|false)$/i.test(text)) return text.toLowerCase() === 'true';
   return /^-?(\d|[1-9]\d{1,14})(\.\d{1,16})?(e[-+]?\d{1,3})?$/i.test(text) ? Number(text) : text;
 }
+// A regular expression would start over at every space of a long run.
+function trimSpaces(text) {
+  let end = text.length;
+  while (text[end - 1] === ' ') end--;
+  return text.slice(0, end);
+}
 function textValue(name, bytes) {
-  const raw = utf8.decode(bytes);
-  if (name === 'Copyright') return asJson(raw.replace(/ *\0/, '\n').replace(/ *\0.*/s, '').replace(/\n$/, ''));
-  const text = raw.replace(/\0.*/s, '');
+  if (bytes.length > MAX_TEXT) unsure();
+  const parts = utf8.decode(bytes).split('\0', 3), [text] = parts;
+  // The photographer's and the editor's copyright, each ended by a NUL.
+  if (name === 'Copyright') return asJson((parts.length === 1 ? text : trimSpaces(text) + '\n' + (parts.length > 2 ? trimSpaces(parts[1]) : parts[1])).replace(/\n$/, ''));
   // ExifTool splits this one into a list of names.
   if (name === 'Artist' && /^"|; /.test(text)) unsure();
   if (name === 'DateTimeOriginal' && !/^\d{4}(:\d\d){2} \d\d(:\d\d){2}$/.test(text)) unsure();
-  return asJson(['Make', 'Model'].includes(name) ? text.replace(/\s+$/, '') : name === 'SubSecTimeOriginal' ? text.replace(/ +$/, '') : text);
+  return asJson(['Make', 'Model'].includes(name) ? text.trimEnd() : name === 'SubSecTimeOriginal' ? trimSpaces(text) : text);
 }
 // Perl rounds an exact half to even and JavaScript rounds it up.
 const fixed = (value, digits) => value * 10 ** digits % 1 === 0.5 ? unsure() : value.toFixed(digits);
@@ -63,8 +72,11 @@ async function exif(read, length, isRaw) {
   const head = await read(0, 8), order = head.toString('latin1', 0, 2), little = order === 'II' || order !== 'MM' && unsure();
   const u16 = (bytes, at) => little ? bytes.readUInt16LE(at) : bytes.readUInt16BE(at), u32 = (bytes, at) => little ? bytes.readUInt32LE(at) : bytes.readUInt32BE(at);
   if (u16(head, 2) !== 42) unsure();
+  let directories = 0;
   const directory = async at => {
-    const count = u16(await read(at, 2), 0), block = await read(at + 2, count * 12 + 4);
+    const count = u16(await read(at, 2), 0);
+    if (++directories > MAX_DIRECTORIES || count > MAX_ROWS) unsure();
+    const block = await read(at + 2, count * 12 + 4);
     const rows = Array.from({ length: count }, (_, i) => ({ tag: u16(block, i * 12), type: u16(block, i * 12 + 2), count: u32(block, i * 12 + 4), value: block.subarray(i * 12 + 8, i * 12 + 12) }));
     for (const { tag, type, count: values, value } of rows) {
       const size = TYPE_BYTES[type] * values, from = u32(value, 0);
@@ -85,8 +97,7 @@ async function exif(read, length, isRaw) {
     else { const pair = type === 5 ? await read(u32(value, 0), 8) : unsure(); tags[name] = ratioValue(name, u32(pair, 0), u32(pair, 4)); }
   }
   // The thumbnail's directory fills in what the photo's own lacks. A raw image's directory can replace it.
-  for (let at = first.next, left = 4; at; ) {
-    if (!left--) unsure();
+  for (let at = first.next; at; ) {
     const thumbnail = await directory(at);
     if (thumbnail.rows.some(row => NAMES[row.tag] && !Object.hasOwn(tags, NAMES[row.tag]))) unsure();
     at = thumbnail.next;
@@ -102,12 +113,13 @@ async function exif(read, length, isRaw) {
     if ((await directory(at + (titled ? 12 : 0))).rows.some(row => row.tag === SONY_LENS_NOTES)) unsure();
   }
   return { tags, notes: !!notes, sized: rows.some(row => SIZE_TAGS.includes(row.tag)),
-    xmp: !packet ? '' : isRaw ? utf8.decode(await read(u32(packet.value, 0), packet.count)) : unsure() };
+    xmp: !packet ? '' : isRaw && packet.count <= MAX_XMP ? utf8.decode(await read(u32(packet.value, 0), packet.count)) : unsure() };
 }
 
 async function jpeg(read) {
   let found = { tags: {}, notes: false, sized: false, xmp: '' }, xmp = '', hasExif = false, size;
-  for (let at = 2; ;) {
+  for (let at = 2, left = MAX_SEGMENTS; ;) {
+    if (!left--) unsure();
     const head = await read(at, 4), kind = head[1], length = head.readUInt16BE(2);
     if (head[0] !== 0xff || length < 2) unsure();
     if (kind === 0xda) break;
@@ -130,8 +142,15 @@ const DUBLIN_CORE = 'http://purl.org/dc/elements/1.1/', CORE_NAMES = { title: 'T
 // Only the plain lists that cameras and editors write. A property in any other form is left to ExifTool.
 function xmpTags(xmp) {
   const tags = {}, open = [];
-  for (const [, close, name, alone] of xmp.matchAll(/<(\/?)([\w:.-]+)(?:[^<>"']|"[^"]*"|'[^']*')*?(\/?)>/g)) {
-    if (close ? open.pop() !== name : !alone && !open.push(name)) unsure();
+  for (let at = xmp.indexOf('<'); at >= 0; at = xmp.indexOf('<', at)) {
+    if (xmp[at + 1] === '?') { at = xmp.indexOf('?>', at); if (at < 0) unsure(); continue; }
+    const from = at, closing = xmp[at + 1] === '/';
+    while (xmp[++at] !== '>') {
+      if (xmp[at] === '"' || xmp[at] === "'") at = xmp.indexOf(xmp[at], at + 1);
+      if (at < 0 || at >= xmp.length || xmp[at] === '<') unsure();
+    }
+    const name = /^[\w:.-]+/.exec(xmp.slice(from + (closing ? 2 : 1), at))?.[0];
+    if (!name || (closing ? open.pop() !== name : xmp[at - 1] !== '/' && !open.push(name))) unsure();
   }
   if (open.length) unsure();
   if (!xmp.includes(DUBLIN_CORE)) return tags;
@@ -139,8 +158,9 @@ function xmpTags(xmp) {
   for (const [name, tag] of Object.entries(CORE_NAMES)) {
     const uses = xmp.split(new RegExp(`dc:${name}\\b`)).length - 1;
     if (!uses) continue;
+    if (uses !== 2) unsure();
     const list = new RegExp(`<dc:${name}>\\s*<rdf:(Alt|Bag|Seq)>((?:\\s*<rdf:li(?: xml:lang=(?:"x-default"|'x-default'))?>[^<]+</rdf:li>)+)\\s*</rdf:\\1>\\s*</dc:${name}>`).exec(xmp);
-    if (uses !== 2 || !list) unsure();
+    if (!list) unsure();
     const values = [...list[2].matchAll(/>([^<]+)<\/rdf:li>/g)].map(([, text]) => {
       if (text !== text.trim()) unsure();
       return asJson(text.replace(/&(\w*;?)/g, (_, entity) => ENTITIES[entity.replace(';', '')] && entity.endsWith(';') ? ENTITIES[entity.slice(0, -1)] : unsure()));
@@ -151,11 +171,12 @@ function xmpTags(xmp) {
   return tags;
 }
 
-async function readHeader(file) {
+async function readHeader(file, tooLate = () => false) {
   let handle;
   try {
+    if (tooLate()) return null;
     handle = await fs.open(file);
-    const read = pages(handle), magic = (await read(0, 4)).toString('latin1');
+    const read = pages(handle, tooLate), magic = (await read(0, 4)).toString('latin1');
     const raw = path.extname(file).toLowerCase() === '.arw' && ['II*\0', 'MM\0*'].includes(magic);
     if (!raw && !magic.startsWith('\xff\xd8\xff')) return null;
     const { tags, notes, sized, xmp, size } = raw ? await exif(read, (await handle.stat()).size, true) : await jpeg(read);

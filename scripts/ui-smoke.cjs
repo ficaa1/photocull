@@ -40,15 +40,23 @@ async function main() {
     await page.locator('#empty-open').waitFor();
     await page.screenshot({ path: path.join(screenshots, 'photocull-empty.png') });
     let releaseMetadata, releaseExifTool;
-    const hold = new Promise(resolve => { releaseMetadata = resolve; }), holdExifTool = new Promise(resolve => { releaseExifTool = resolve; });
-    let indexRequests = 0;
+    const hold = new Promise(resolve => { releaseMetadata = resolve; });
+    let holdExifTool = new Promise(resolve => { releaseExifTool = resolve; });
+    let indexRequests = 0, headerRequests = 0, doubted = [], slowDrive = false;
     const outages = { true: 0, false: 0 };
     await page.route('**/rpc*', async route => {
       const { method, params } = route.request().postDataJSON() || {}, headers = method === 'metadata-many' && params[2] === true;
       if (method?.startsWith('metadata')) await (headers ? hold : holdExifTool);
       if (method === 'metadata-many') indexRequests++;
+      if (headers) headerRequests++;
+      if (headers && slowDrive) return route.continue({ postData: JSON.stringify({ method, params: params.slice(0, 2) }) });
       if (method === 'metadata-many' && outages[headers] < 2) await (outages[headers]++ ? route.fulfill({ status: 502, json: { message: 'Bad gateway' } }) : route.abort('connectionreset'));
-      else await route.continue();
+      else if (headers && doubted.length) {
+        const response = await route.fetch(), reply = await response.json();
+        const wrong = await page.evaluate(names => state.session.items.filter(item => names.includes(item.name)).map(item => item.id), doubted);
+        for (const row of reply.value) if (wrong.includes(row.id)) row.value = { provisional: true, index: { camera: 'Doubtful', iso: 100, embedded: {} }, captureTime: null, cameraKey: '' };
+        await route.fulfill({ response, json: reply });
+      } else await route.continue();
     });
     await page.evaluate(folder => window.loadTestFolder(folder), photos);
     await page.waitForFunction(() => document.querySelector('#review-image').dataset.complete === 'yes', { timeout: 60000 });
@@ -70,7 +78,65 @@ async function main() {
     assert.equal(await page.locator('#view-count').textContent(), String(totalPhotos - 4));
     assert.equal(await page.locator('#metadata-index-status').textContent(), 'Metadata unavailable for 3 photos', 'indexing resumes after a dropped connection and a proxy error');
     assert.equal(await page.locator('#analysis-pause').textContent(), 'Resume analysis');
+    // Details from the headers that ExifTool corrects, or rejects for the empty file, while the user works in a search.
+    doubted = ['DSC_0010.jpg', 'DSC_0012.jpg', 'DSC_0014.jpg', 'zzz-empty.jpg'];
+    const card = name => page.locator('.grid-card', { hasText: name }), status = page.locator('#metadata-index-status'), viewCount = page.locator('#view-count');
+    const reopen = async () => {
+      holdExifTool = new Promise(resolve => { releaseExifTool = resolve; });
+      await page.evaluate(folder => window.loadTestFolder(folder), photos);
+      await page.locator('#search').fill('iso:100');
+      await page.waitForFunction(() => document.querySelector('#view-count').textContent === '4');
+      await page.locator('#grid-mode').click();
+    };
+    const settle = async () => { releaseExifTool(); await page.waitForFunction(() => metadataIndex.done); };
+    await reopen();
+    await card('DSC_0012').click(); await card('DSC_0014').click({ modifiers: ['Control'] }); await card('zzz-empty').click({ modifiers: ['Control'] });
+    await settle();
+    assert.equal(await viewCount.textContent(), '3 · 3 selected', 'a corrected photo leaves the view, but the selected ones stay');
+    assert.equal(await page.evaluate(() => photo().name), 'zzz-empty.jpg');
+    await page.keyboard.press('x');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '3' && !state.pendingSaves);
+    assert.deepEqual(await page.evaluate(() => state.session.items.filter(item => item.flag === 'reject').map(item => item.name)), ['DSC_0012.jpg', 'DSC_0014.jpg', 'zzz-empty.jpg']);
+    await page.keyboard.press('u');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '0' && !state.pendingSaves);
+    await card('DSC_0014').click();
+    assert.equal(await viewCount.textContent(), '1', 'a photo left behind follows its corrected details');
+    await page.locator('#search').fill('iso:100 ');
+    assert.equal(await viewCount.textContent(), '0', 'a new search uses them for every photo');
+
+    await reopen();
+    await card('DSC_0012').click(); await page.keyboard.press('c');
+    await settle();
+    assert.deepEqual(await page.locator('.compare-photo img').evaluateAll(images => images.map(image => image.alt)), ['DSC_0012.jpg', 'DSC_0014.jpg'], 'compared photos stay side by side');
     await page.locator('#search').fill('');
+    await page.locator('#grid-mode').click(); await page.locator('[data-filter=unreviewed]').click();
+    await card('DSC_0004').click(); await card('DSC_0005').click({ modifiers: ['Control'] }); await card('DSC_0006').click({ modifiers: ['Control'] });
+    await page.keyboard.press('c'); await page.keyboard.press('x');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1' && !state.pendingSaves);
+    assert.match(await viewCount.textContent(), / · 2 selected$/, 'when the current photo leaves the view, no other one joins the selection');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '0');
+    await page.locator('[data-filter=all]').click(); await page.locator('#review-mode').click();
+
+    // A photo that ExifTool rejected has no details to offer while it is tried again.
+    const answeredHeaders = headerRequests;
+    holdExifTool = new Promise(resolve => { releaseExifTool = resolve; });
+    await page.waitForFunction(() => document.querySelector('#analysis-pause').textContent === 'Retry analysis');
+    await page.locator('#analysis-pause').click();
+    await page.waitForFunction(() => !metadataIndex.done);
+    await page.locator('#search').fill('iso:100');
+    await settle();
+    assert.deepEqual([headerRequests, await viewCount.textContent(), await status.textContent()], [answeredHeaders, '0', 'Metadata unavailable for 3 photos']);
+    doubted = [];
+    // On a slow drive ExifTool answers the first request already, and its answers are final.
+    slowDrive = true; indexRequests = headerRequests = 0;
+    await page.reload(); await page.evaluate(folder => window.loadTestFolder(folder), photos);
+    await page.waitForFunction(() => metadataIndex.done);
+    await page.locator('#search').fill('iso:100');
+    assert.deepEqual([indexRequests - headerRequests, await viewCount.textContent(), await status.textContent()], [0, '0', 'Metadata unavailable for 3 photos']);
+    slowDrive = false;
+    await page.reload(); await page.evaluate(folder => window.loadTestFolder(folder), photos);
+    await page.waitForFunction(() => metadataIndex.done);
     await page.locator('#metadata-filter-toggle').click();
     const panel = page.locator('#metadata-filters');
     await panel.locator('[name=camera]').selectOption('Studio A7');
