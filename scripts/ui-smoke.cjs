@@ -90,7 +90,7 @@ async function main() {
     };
     const settle = async () => { releaseExifTool(); await page.waitForFunction(() => metadataIndex.done); };
     await reopen();
-    await card('DSC_0012').click(); await card('DSC_0014').click({ modifiers: ['Control'] }); await card('zzz-empty').click({ modifiers: ['Control'] });
+    await card('DSC_0012').click(); await card('DSC_0014').click({ modifiers: ['ControlOrMeta'] }); await card('zzz-empty').click({ modifiers: ['ControlOrMeta'] });
     await settle();
     assert.equal(await viewCount.textContent(), '3 · 3 selected', 'a corrected photo leaves the view, but the selected ones stay');
     assert.equal(await page.evaluate(() => photo().name), 'zzz-empty.jpg');
@@ -113,7 +113,7 @@ async function main() {
     assert.deepEqual(await page.evaluate(() => selection().map(item => item.name)), ['DSC_0007.jpg', 'DSC_0008.jpg', 'DSC_0009.jpg', 'DSC_0010.jpg'], 'a range takes in every photo on screen');
     await card('DSC_0010').click(); await page.keyboard.press('x');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1' && !state.pendingSaves);
-    await card('DSC_0008').click({ modifiers: ['Control'] }); await card('DSC_0009').click();
+    await card('DSC_0008').click({ modifiers: ['ControlOrMeta'] }); await card('DSC_0009').click();
     await card('DSC_0010').waitFor({ state: 'detached' }); // It leaves with the next drawing.
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '0');
@@ -125,7 +125,7 @@ async function main() {
     assert.deepEqual(await page.locator('.compare-photo img').evaluateAll(images => images.map(image => image.alt)), ['DSC_0012.jpg', 'DSC_0014.jpg'], 'compared photos stay side by side');
     await page.locator('#search').fill('');
     await page.locator('#grid-mode').click(); await page.locator('[data-filter=unreviewed]').click();
-    await card('DSC_0004').click(); await card('DSC_0005').click({ modifiers: ['Control'] }); await card('DSC_0006').click({ modifiers: ['Control'] });
+    await card('DSC_0004').click(); await card('DSC_0005').click({ modifiers: ['ControlOrMeta'] }); await card('DSC_0006').click({ modifiers: ['ControlOrMeta'] });
     await page.keyboard.press('c'); await page.keyboard.press('x');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1' && !state.pendingSaves);
     assert.match(await viewCount.textContent(), / · 2 selected$/, 'when the current photo leaves the view, no other one joins the selection');
