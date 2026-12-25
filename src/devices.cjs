@@ -6,13 +6,69 @@ const execute = promisify(execFile);
 const { DOMParser } = require('@xmldom/xmldom');
 const { SUPPORTED } = require('./library.cjs');
 
-const WINDOWS_QUERY = `$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -in @(2,3) } | Select-Object DeviceID,VolumeName,VolumeSerialNumber,DriveType) | ConvertTo-Json -Compress`;
+const RUN = { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 };
+// Win32_LogicalDisk.DriveType
+const REMOVABLE = 2, FIXED = 3, NETWORK = 4, OPTICAL = 5;
+const PATIENCE_MS = 1000;
+const WINDOWS_QUERY = `$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,VolumeSerialNumber,DriveType) | ConvertTo-Json -Compress`;
+async function queryWindows(powershell = 'powershell.exe') {
+  const { stdout } = await execute(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_QUERY], RUN);
+  return JSON.parse(stdout.replace(/^\uFEFF/, '') || '[]');
+}
+const lettered = value => (Array.isArray(value) ? value : value ? [value] : []).filter(d => /^[A-Za-z]:$/.test(d.DeviceID));
 function windowsRoots(value, wsl = false) {
-  return (Array.isArray(value) ? value : value ? [value] : []).filter(d => /^[A-Za-z]:$/.test(d.DeviceID)).map(d => ({
+  return lettered(value).filter(d => [REMOVABLE, FIXED].includes(Number(d.DriveType))).map(d => ({
     root: wsl ? `/mnt/${d.DeviceID[0].toLowerCase()}` : d.DeviceID + '\\',
-    label: d.VolumeName || d.DeviceID, removable: Number(d.DriveType) === 2, identity: d.VolumeSerialNumber || d.DeviceID,
+    label: d.VolumeName || d.DeviceID, removable: Number(d.DriveType) === REMOVABLE, identity: d.VolumeSerialNumber || d.DeviceID,
   }));
 }
+// Node may report a wider volume serial number than Win32_LogicalDisk, which has its low 32 bits. Zero identifies nothing.
+function describes(serial, volume) {
+  if (!volume) return volume === '' && !serial;
+  return !!serial && !/^0*$/.test(serial) && volume.split(':')[0].padStart(8, '0').slice(-8) === serial.toLowerCase().padStart(8, '0');
+}
+// Reuses PowerShell's answer only while every drive letter still holds the volume that answer described.
+class WindowsDrives {
+  constructor({ query = queryWindows, stat = fs.stat } = {}) {
+    this.query = query; this.stat = stat;
+    this.known = null; this.latest = null; this.order = 0; this.hung = new Set();
+  }
+  async list({ folders = [], maxAgeMs = Infinity } = {}) {
+    const asked = ++this.order, known = this.known;
+    if (known && performance.now() - known.at < maxAgeMs && await this.unchanged(known, folders)) return known.drives;
+    // A query that began before this caller asked may have missed the newest card.
+    if (!(this.latest?.started > asked)) this.latest = this.ask();
+    return this.latest.answer;
+  }
+  async unchanged({ volumes }, folders) {
+    // A folder on a letter that was a network or optical drive has nothing to compare with.
+    const letters = folders.map(folder => /^[a-z](?=:)/i.exec(folder)?.[0].toUpperCase()).filter(Boolean);
+    if (letters.some(letter => !volumes.has(letter))) return false;
+    return (await Promise.all([...volumes].map(async ([letter, volume]) => await this.volume(letter) === volume))).every(Boolean);
+  }
+  ask() {
+    const request = { started: ++this.order };
+    request.answer = (async () => {
+      const drives = lettered(await this.query()), found = new Map(drives.map(d => [d.DeviceID[0].toUpperCase(), d]));
+      // A disconnected network drive can hold one of Node's four file threads for many seconds.
+      const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].filter(letter => ![NETWORK, OPTICAL].includes(Number(found.get(letter)?.DriveType)));
+      const volumes = new Map(await Promise.all(letters.map(async letter => [letter, await this.volume(letter)])));
+      const described = [...volumes].every(([letter, volume]) => describes(found.get(letter)?.VolumeSerialNumber, volume));
+      if (this.latest === request) this.known = described ? { drives, volumes, at: performance.now() } : null;
+      return drives;
+    })();
+    return request;
+  }
+  // '' is a letter without a readable volume, null one that did not answer in time.
+  async volume(letter) {
+    if (this.hung.has(letter)) return null;
+    let timer;
+    const read = this.stat(`${letter}:\\`, { bigint: true }).then(s => `${s.dev.toString(16)}:${s.ino}`, () => '')
+      .finally(() => { clearTimeout(timer); this.hung.delete(letter); });
+    return Promise.race([read, new Promise(resolve => { timer = setTimeout(() => { this.hung.add(letter); resolve(null); }, PATIENCE_MS); })]);
+  }
+}
+const windowsDrives = new WindowsDrives();
 function linuxRoots(value) {
   const output = [];
   function visit(device, removable = false) {
@@ -54,21 +110,19 @@ async function macRoots({ execute: run = execute, volumeRoot = '/Volumes', readD
   }
   return result;
 }
-async function discoverDevices(config = {}) {
-  const opts = { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 };
+// folders: where the caller is about to read or write; maxAgeMs: when to ask Windows again even if no drive changed.
+async function discoverDevices(config = {}, { folders, maxAgeMs } = {}) {
   let roots = [];
   if (process.platform === 'win32') {
-    const result = await execute('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_QUERY], opts);
-    roots = windowsRoots(JSON.parse(result.stdout.replace(/^\uFEFF/, '') || '[]'));
+    roots = windowsRoots(await windowsDrives.list({ folders, maxAgeMs }));
   } else if (process.platform === 'darwin') {
     roots = await macRoots();
   } else if (process.platform === 'linux') {
-    const result = await execute('lsblk', ['-J', '-o', 'NAME,RM,HOTPLUG,TRAN,MOUNTPOINTS,LABEL,UUID,TYPE'], opts);
+    const result = await execute('lsblk', ['-J', '-o', 'NAME,RM,HOTPLUG,TRAN,MOUNTPOINTS,LABEL,UUID,TYPE'], RUN);
     roots = linuxRoots(JSON.parse(result.stdout));
     if (process.env.WSL_DISTRO_NAME) {
       try {
-        const result = await execute('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_QUERY], opts);
-        roots.push(...windowsRoots(JSON.parse(result.stdout.replace(/^\uFEFF/, '') || '[]'), true));
+        roots.push(...windowsRoots(await queryWindows('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'), true));
       } catch { /* WSL may not expose Windows removable drives. */ }
     }
   }
@@ -124,4 +178,4 @@ class DeviceMonitor {
   start() { void this.refresh(); this.timer = setInterval(() => void this.refresh(), this.intervalMs); this.timer.unref(); }
   async close() { this.stopped = true; clearInterval(this.timer); await this.busy; }
 }
-module.exports = { discoverDevices, inspectRoots, windowsRoots, linuxRoots, DeviceMonitor, macRoots, parseDiskInfo };
+module.exports = { discoverDevices, inspectRoots, WindowsDrives, windowsRoots, linuxRoots, DeviceMonitor, macRoots, parseDiskInfo };

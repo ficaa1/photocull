@@ -97,25 +97,25 @@ async function start() {
   let externalEdits, tether, previews;
   const library = new Library(dataDir, {
     keepSessions: serverMode ? 8 : 1, settings: () => settings.value, recipeSettings: id => recipes.get(id)?.settings,
-    cardRoots: async () => [...new Set([...devices.devices, ...await cards()].map(device => device.root).concat(settings.value.manualCards))],
+    cardRoots: async folders => [...new Set([...devices.devices, ...await cards({ folders })].map(device => device.root).concat(settings.value.manualCards))],
     embeddedMetadata: item => previews.metadata(item).then(data => data.index.embedded),
     linkedHandoffs: () => externalEdits?.linkedPaths || new Set(), pairingExclusions: () => tether?.exclusions() || [],
     captureExposure: file => tether?.captureExposure(file) ?? null, onWarning: warning => send('sidecar-warning', warning)
   });
   const transfers = new TransferService({ recipeSettings: id => recipes.get(id)?.settings, onProgress: value => send('copy-progress', value), captureDate: item => previews.metadata(item).then(data => data.captured) });
   const backups = new BackupService(dataDir, { onProgress: value => send('backup-progress', value) });
-  const cards = smoke ? async () => process.env.PHOTOCULL_TEST_DEVICES ? JSON.parse(await fs.readFile(process.env.PHOTOCULL_TEST_DEVICES, 'utf8')) : [] : () => discoverDevices(settings.value);
-  const devices = new DeviceMonitor({ discover: async () => { const found=await cards();if(!smoke)for(const device of found)device.backup=await backups.snapshot(device.root,'volume:'+device.identity).catch(()=>null);return found; }, onChange: value => send('devices-changed', value) });
+  const cards = smoke ? async () => process.env.PHOTOCULL_TEST_DEVICES ? JSON.parse(await fs.readFile(process.env.PHOTOCULL_TEST_DEVICES, 'utf8')) : [] : use => discoverDevices(settings.value, use);
+  const devices = new DeviceMonitor({ discover: async () => { const found=await cards({ maxAgeMs: 60_000 });if(!smoke)for(const device of found)device.backup=await backups.snapshot(device.root,'volume:'+device.identity).catch(()=>null);return found; }, onChange: value => send('devices-changed', value) });
   const GB = 1024 ** 3;
   previews = new PreviewService(path.join(dataDir, 'previews'), { rendering: settings.value.rawRendering, maxDiskBytes: settings.value.previewCacheGB * GB, onState: status => send('preview-state', status) });
   externalEdits = new ExternalEdits(library, previews.exif, () => settings.value); await externalEdits.init();
 
   const culling = new CullingService(library,previews,() => settings.value);
-  // A card inserted since the last poll still counts, so this asks the system afresh.
+  // A card inserted since the last poll still counts, so this checks the drives afresh.
   const onCard = async (folder, { cameraOnly = false } = {}) => {
     const real = await fs.realpath(folder);
     const within = list => list.some(device => (!cameraOnly || device.camera !== false) && inside(device.root, real));
-    return !cameraOnly && settings.value.manualCards.some(root => inside(root, real)) || within(devices.devices) || within(await cards());
+    return !cameraOnly && settings.value.manualCards.some(root => inside(root, real)) || within(devices.devices) || within(await cards({ folders: [real] }));
   };
   // Copying and deleting must not overlap: a copy could read a photo that a
   // deletion is removing. The shell brackets each deletion with
@@ -169,7 +169,7 @@ async function start() {
     try {
       const folder = library.get(session);
       if (!folder.removable) {
-        const roots = [...new Set([...devices.devices, ...await cards()].map(d => d.root).concat(settings.value.manualCards))];
+        const roots = [...new Set([...devices.devices, ...await cards({ folders: [folder.folder] })].map(d => d.root).concat(settings.value.manualCards))];
         const photos = ids.map(id => library.item(session, id));
         if (photos.some(photo => roots.some(root => inside(root, photo.path)))) throw new Error('Moving or renaming photos is unavailable on camera cards.');
         items = photos;
