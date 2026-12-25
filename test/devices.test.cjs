@@ -267,14 +267,14 @@ test('a state found while the drives were being read waits for a later discovery
   await own.until(() => own.events.length === 2); assert.deepEqual(own.events, [[{ ...card, backup: CHECKING }], []]);
 });
 test('a state that can no longer be checked stops being shown', async t => {
-  const own = await cardReader(t); let now = performance.now(); t.mock.method(performance, 'now', () => now);
+  const own = await cardReader(t); let now = Date.now(); t.mock.method(Date, 'now', () => now);
   await own.insert('card'); await own.poll(); await own.until(() => own.checks.length); own.checks[0].answer(SAFE); await own.until(() => own.shown()[0].safe);
   await own.poll(); await own.until(() => own.checks.length === 2);
   now += 50_000; await own.poll(); assert.deepEqual(own.shown(), [SAFE]); now += 20_000; await own.poll(); assert.deepEqual(own.shown(), [CHECKING]);
   own.checks[1].answer(SAFE); await own.until(() => own.shown()[0].safe);
 });
 test('cards that take turns keep their states between checks, but never for more than ten minutes', async t => {
-  const own = await cardReader(t); let now = performance.now(); t.mock.method(performance, 'now', () => now);
+  const own = await cardReader(t); let now = Date.now(); t.mock.method(Date, 'now', () => now);
   const answer = async (n, tookMs) => { await own.until(() => own.checks.length === n); await own.settle(); now += tookMs; own.checks[n - 1].answer(SAFE); };
   await own.insert('fast'); await own.insert('slow'); await own.poll();
   await answer(1, 1000); await answer(2, 100_000); await own.until(() => own.shown().every(state => state.safe));
@@ -283,8 +283,20 @@ test('cards that take turns keep their states between checks, but never for more
   own.monitor.states.clear(); await answer(3, 8 * 3600_000); await own.until(() => own.shown().some(state => state.safe));
   now += 601_000; await own.poll(); assert.ok(own.shown().every(state => state.checking));
 });
+test('drives that stop answering take "safe to format" with them, and drives that fail now and then do not restart a check', async t => {
+  const own = await cardReader(t); let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  await own.insert('card'); own.monitor.intervalMs = 20; own.monitor.start(); await own.until(() => own.checks.length === 1); own.checks[0].answer(SAFE); await own.until(() => own.shown()[0].safe);
+  const list = own.monitor.discover; let release; own.monitor.discover = () => new Promise(resolve => { release = resolve; }); await own.until(() => release);
+  now += 61_000; await own.until(() => own.events.at(-1)[0].backup.checking); assert.deepEqual(own.shown(), [CHECKING]); own.monitor.discover = list; release(own.cards);
+
+  const shaky = await cardReader(t); await shaky.insert('card'); await shaky.poll(); await shaky.until(() => shaky.checks.length === 1);
+  shaky.monitor.discover = async () => { throw new Error('no answer'); }; const events = shaky.events.length;
+  await shaky.poll(); await shaky.poll(); assert.equal(shaky.checks[0].signal.aborted, false); shaky.checks[0].answer(SAFE); await shaky.settle();
+  assert.deepEqual(shaky.shown(), [CHECKING]); assert.equal(shaky.events.length, events + 2, 'one message for each failure');
+  shaky.monitor.discover = async () => shaky.cards.map(c => ({ ...c })); await shaky.poll(); assert.deepEqual(shaky.shown(), [SAFE]);
+});
 test('the page hears of every reset, in order, and a request starts a new check', async t => {
-  const own = await cardReader(t); await own.insert('one'); await own.insert('two'); await own.poll(); await own.until(() => own.checks.length === 1);
+  const started = Date.now(), own = await cardReader(t); assert.ok(own.monitor.rev >= started, 'above anything an earlier process sent'); await own.insert('one'); await own.insert('two'); await own.poll(); await own.until(() => own.checks.length === 1);
   // The second card already reads "checking" when a backup of it ends; the page may show the answer of that backup.
   const before = own.events.length; own.monitor.recheck('two'); assert.equal(own.events.length, before + 1); assert.deepEqual(own.events.at(-1).map(d => d.backup), [CHECKING, CHECKING]);
   own.checks[0].answer(SAFE); await own.until(() => own.checks.length === 2); own.checks[1].answer(SAFE); await own.until(() => own.shown().every(state => state.safe)); await own.settle();

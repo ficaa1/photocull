@@ -415,8 +415,8 @@ function renderDevices() {
       const button = document.createElement('button'), name = document.createElement('span'), where = document.createElement('span');
       button.className = 'device-button'; name.className = 'device-name'; where.className = 'device-path'; button.append(name, where);
       button.onclick = () => openDevice(device);
-      const backup = workspaceNode('div', null, { class: 'device-backup' }); backup.append(workspaceButton('Back up card…', () => openBackup(device.root)));
-      row.append(button, backup);
+      const backup = workspaceNode('div', null, { class: 'device-backup' }); files = workspaceNode('details'); files.append(workspaceNode('summary', 'Files needing backup'), workspaceNode('pre'));
+      backup.append(workspaceButton('Back up card…', () => openBackup(device.root)), workspaceNode('p'), files); row.append(button, backup);
     }
     if (list.children[i] !== row) list.insertBefore(row, list.children[i] || null);
     const button = row.firstElementChild;
@@ -2520,20 +2520,12 @@ function canTreatCard() {return !!state.session&&!state.session.removable;}
 async function treatCard(){if(!state.session)return toast('Open a folder first.');if(!canTreatCard())return toast('This session is already a camera card.');receiveDevices(await api.manualCard(state.session.folder));state.session.removable=true;renderEditorActions();toast('Folder is now treated as a camera card.');}
 // The card list alone decides whether a card may be called safe to format; a finished dialog's answer can be out of date a moment later.
 function renderDeviceBackup(row, device) {
-  const status = Object.hasOwn(device, 'backup') ? device.backup : cardStatuses.get(device.root), shown = JSON.stringify(status) || '';
-  if (row.shownBackup === shown) return;
-  row.shownBackup = shown;
-  const open = !!row.querySelector('details')?.open;
-  while (row.children.length > 1) row.lastElementChild.remove();
-  if (status?.checking) row.append(workspaceNode('p', 'Checking backup…', { class: 'backup-checking' }));
-  else if (status) {
-    row.append(workspaceNode('p', backupStatusText(status), { class: status.safe ? 'backup-safe' : 'backup-pending' }));
-    if (status.missing.length) {
-      const detail = workspaceNode('details'); detail.open = open;
-      detail.append(workspaceNode('summary', 'Files needing backup'), workspaceNode('pre', status.missing.map(f => `${f.name}: ${f.reason}`).join('\n')));
-      row.append(detail);
-    }
-  }
+  const answer = cardStatuses.get(device.root), status = Object.hasOwn(device, 'backup') ? device.backup || !answer?.safe && answer : answer;
+  const text = row.querySelector('p'), files = row.querySelector('details'), missing = status?.missing || [];
+  text.hidden = !status; text.className = status?.checking ? 'backup-checking' : status?.safe ? 'backup-safe' : 'backup-pending';
+  text.textContent = !status ? '' : status.checking ? 'Checking backup…' : backupStatusText(status);
+  const list = files.querySelector('pre'), names = missing.map(f => `${f.name}: ${f.reason}`).join('\n');
+  files.hidden = !missing.length; if (list.textContent !== names) list.textContent = names;
 }
 // Add discoverable entry points alongside the existing folder controls.
 const renameDialog = $('rename-dialog');

@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -155,4 +157,14 @@ test('preparing a folder makes thumbnails, previews and focus scores without a b
     assert.equal(typeof (await culling.source(session.id, item.id)).score, 'number', 'focus score cached');
   }
   await library.close();
+});
+
+test('the server answers the page in the shapes the desktop app uses, also where it has nothing to offer', { timeout: 20000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-shapes-'))); await fs.mkdir(path.join(root, 'photos'));
+  const env = { ...process.env, PHOTOCULL_DATA_DIR: path.join(root, 'data'), PHOTOCULL_ROOTS: 'Photos=' + path.join(root, 'photos'), PHOTOCULL_HOST: '127.0.0.1', PHOTOCULL_PORT: '0' };
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs'), '--server'], { env, stdio: ['ignore', 'ignore', 'pipe'] }), exited = once(child, 'exit');
+  t.after(async () => { child.kill(); await exited; await fs.rm(root, { recursive: true, force: true }); });
+  let log = ''; const port = await new Promise((resolve, reject) => { child.stderr.on('data', data => { log += data; const found = /listening on 127\.0\.0\.1:(\d+)/.exec(log); if (found) resolve(found[1]); }); child.once('exit', () => reject(new Error(log))); });
+  const reply = await fetch(`http://127.0.0.1:${port}/rpc`, { method: 'POST', headers: { 'X-PhotoCull': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ method: 'devices', params: [] }) });
+  assert.deepEqual(await reply.json(), { ok: true, value: { devices: [], error: '' } });
 });

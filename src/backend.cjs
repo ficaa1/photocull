@@ -468,7 +468,7 @@ async function start() {
       'prepare-status': () => prepare.list(),
       'prepare-cancel': session => prepare.cancel(session),
       'sharpness': (session, id) => culling.score(session, id),
-      'devices': () => [],
+      'devices': () => ({ devices: [], error: '' }),
       'open-device': () => { throw new Error('Camera cards are not available on the server.'); },
       'copy-picks': async (session, destination, options) => copyPicks(session, await roots.resolve(destination), options),
     });
