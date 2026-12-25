@@ -495,6 +495,8 @@ function render(reset = false) {
   $('review').hidden = !test && (!loaded || !items.length || !photoStage());
   $('grid').hidden = !loaded || !items.length && !hasProposals || state.mode !== 'grid';
   if (reset || $('grid').hidden) gridPosition = null;
+  if ($('grid').hidden) dropUnfinished(gridNodes);
+  if ($('review').hidden) dropUnfinished(filmNodes);
   $('grid-size-control').hidden = !loaded || state.mode !== 'grid';
   $('review-mode').setAttribute('aria-pressed', String(state.mode === 'review')); $('grid-mode').setAttribute('aria-pressed', String(state.mode === 'grid'));
   $('review-mode').classList.toggle('active', state.mode === 'review');
@@ -603,10 +605,10 @@ function renderSelection() {
   }
   for (const button of document.querySelectorAll('.decision-bar button, #color-labels button')) button.disabled = locked;
   if (locked) { $('detail-decision').textContent = testCullMessage; $('flag-overlay').hidden = true; }
-  renderFilmstrip(items, index);
+  if (photoStage()) renderFilmstrip(items, index);
   clearTimeout(metadataTimer);
   if (testShot()) return showTestShot();
-  if (photoStage()) loupe.show(item);
+  if (photoStage()) loupe.show(item); else loupe.clear();
   metadataTimer = setTimeout(() => loadMetadata(item), 180);
 }
 
@@ -706,7 +708,7 @@ async function loadMetadata(item) {
 
 function thumbnail(item, container, { original = state.showOriginal, lazy = false } = {}) {
   const image = document.createElement('img');
-  image.alt = ''; image.decoding = 'async';
+  image.alt = ''; image.decoding = 'async'; image.dataset.photo = item.id;
   image.onerror = () => {
     const note = document.createElement('span');
     note.className = 'thumbnail-error'; note.textContent = 'Preview unavailable';
@@ -719,6 +721,25 @@ function thumbnail(item, container, { original = state.showOriginal, lazy = fals
   return image;
 }
 
+// Photos taken out of these lists never go back in, so their downloads end with them.
+const removedPhotos = new MutationObserver(records => {
+  for (const { removedNodes } of records) for (const node of removedNodes) {
+    if (!node.isConnected) node.querySelectorAll?.('img').forEach(PhotoCullLoupe.stopLoading);
+  }
+});
+for (const id of ['grid-content', 'filmstrip', 'copy-photos', 'proposal-list', 'burst-changes', 'sheet-preview']) removedPhotos.observe($(id), { childList: true });
+// The backend cancels waiting previews of every photo not named here, so an open dialog's photos go first.
+let photosInView = [];
+function reportVisible(ids = photosInView) {
+  photosInView = ids;
+  const inDialog = [...document.querySelectorAll('dialog[open] img[data-photo]')].map(image => image.dataset.photo);
+  void api.visible(state.session.id, [...new Set([...inDialog, ...ids])].slice(0, 128)).catch(() => {});
+}
+// The view on screen cancels previews only a hidden card waits for, so that card starts over when its view returns.
+function dropUnfinished(nodes) {
+  for (const [id, node] of nodes) if (!node.querySelector('img').complete) { node.remove(); nodes.delete(id); }
+}
+
 function centerFilmstrip() {
   const strip = $('filmstrip'), card = strip.querySelector('.current');
   if (card && photoStage()) strip.scrollLeft = card.offsetLeft - (strip.clientWidth - card.offsetWidth) / 2;
@@ -729,7 +750,7 @@ function renderFilmstrip(items, index) {
   const strip = $('filmstrip'), previous = strip.querySelector('.current');
   items=stackItems(items);index=items.findIndex(i=>i.id===state.selected);
   const start = Math.max(0, index - 3), nearby = items.slice(start, Math.min(items.length, index + 5));
-  if (photoStage()) void api.visible(state.session.id, nearby.map(i => i.id)).catch(() => {});
+  reportVisible(nearby.map(i => i.id));
   const nodes = nearby.map((item, i) => {
     let button = filmNodes.get(item.id);
     if (!button || button.dataset.revision !== String(state.previewRevision)) {
@@ -842,7 +863,7 @@ function renderGrid() {
     node.style.left = `${(i % columns) * width}px`; node.style.top = `${Math.floor(i / columns) * rowHeight}px`;
     node.style.width = `${width - 10}px`; node.style.height = `${rowHeight - 12}px`;
   }
-  void api.visible(state.session.id, [...retained].slice(0, 128)).catch(() => {});
+  reportVisible([...retained]);
   for (const [id, node] of gridNodes) { if (!retained.has(id)) { node.remove(); gridNodes.delete(id); } }
 }
 
@@ -1548,6 +1569,7 @@ function renderCopyPhotos() {
   $('copy-page').textContent = items.length ? `${formatCount(start + 1)}–${formatCount(Math.min(start + copyPageSize, items.length))} of ${formatCount(items.length)}` : '';
   $('copy-previous').disabled = start === 0;
   $('copy-next').disabled = start + copyPageSize >= items.length;
+  if ($('export-dialog').open) reportVisible();
 }
 $('copy-previous').onclick = () => { copyPage--; renderCopyPhotos(); };
 $('copy-next').onclick = () => { copyPage++; renderCopyPhotos(); };
@@ -2787,6 +2809,7 @@ $('burst-stack').onclick=()=>commands.execute('burst-stack');$('burst-keep').onc
 $('analysis-pause').onclick=()=>{if(culling.running){cancelCulling();culling.paused=true;setAnalysis('Analysis paused','paused');setPauseLabel('Resume analysis');}else void analyzeCulling();};
 $('burst-cancel').onclick=()=>{$('burst-dialog').close();burstPrompt=null;};
 $('burst-dialog').addEventListener('cancel',()=>{burstPrompt=null;});
+$('burst-dialog').addEventListener('close',()=>$('burst-changes').replaceChildren());
 $('burst-confirm').onclick=async()=>{
   const prompt=burstPrompt;if(!prompt || prompt.session!==state.session?.id)return;$('burst-confirm').disabled=true;
   try {const result=await api.keepSharpest(prompt.session,prompt.ids);if(state.session?.id===prompt.session){for(const patch of result.items){retireDecisionFields(patch.id,['flag']);Object.assign(state.session.items.find(i=>i.id===patch.id),patch);}renderUnsavedDecisions();state.selected=result.best;resetSelection();render();toast('Kept the sharpest frame · Undo restores the whole burst');}$('burst-dialog').close();burstPrompt=null;}

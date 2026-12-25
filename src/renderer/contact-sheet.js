@@ -63,7 +63,7 @@ window.PhotoCullContactSheet = { init({ $, api, session, selection, imageUrl, la
       const { x, y } = PhotoCullSheetLayout.cell(g, index);
       const tile = document.createElement('div');
       tile.className = 'sheet-tile';
-      const image = new Image(); image.alt = ''; image.src = imageUrl(item);
+      const image = new Image(); image.alt = ''; image.dataset.photo = item.id; image.src = imageUrl(item);
       image.style.height = imgShare;
       tile.append(image);
       const captionBox = document.createElement('div');

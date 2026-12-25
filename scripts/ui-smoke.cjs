@@ -5,6 +5,99 @@ const path = require('node:path');
 const os = require('node:os');
 const { fixtures } = require('./fixtures.cjs');
 
+// Holds every photo response, as a slow card would, and checks that only images on the page still wait for one.
+async function checkUnseenImages(page) {
+  const waiting = new Map(), visibleCalls = [];
+  let holding = true;
+  const photoId = url => new URL(url).pathname.split('/')[3];
+  const ended = request => waiting.delete(request);
+  const sent = request => { if (request.postDataJSON()?.method === 'visible') visibleCalls.push(request.postDataJSON().params[1]); };
+  const hold = route => holding ? void waiting.set(route.request(), route) : route.continue();
+  const release = async () => { holding = false; await Promise.all([...waiting.values()].map(route => route.continue().catch(() => {}))); };
+  const shown = () => page.evaluate(() => [...document.querySelectorAll('img')].filter(image => image.offsetParent && !image.complete).map(image => image.src));
+  const urls = list => [...new Set(list)].sort();
+  const onlyShown = async (message, kind = '') => {
+    let last;
+    // Scrolling and mode changes redraw the grid in the next frame.
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    for (let attempt = 0; attempt < 100; attempt++) {
+      last = [urls([...waiting.keys()].map(request => request.url()).filter(url => url.includes(kind))), urls((await shown()).filter(url => url.includes(kind)))];
+      if (last[1].length && JSON.stringify(last[0]) === JSON.stringify(last[1])) return last[0];
+      await page.waitForTimeout(30);
+    }
+    assert.deepEqual(last[0], last[1], message);
+    assert.fail(`${message}: nothing was loading`);
+  };
+  const reload = async () => { holding = true; await page.evaluate(() => refreshPreviews()); };
+  const loaded = selector => page.waitForFunction(selector => {
+    const images = [...document.querySelectorAll(selector)].filter(image => image.offsetParent);
+    return images.length && images.every(image => image.complete);
+  }, selector);
+  const broken = selector => page.locator(selector).evaluateAll(notes => notes.map(note => note.closest('[title]').title).filter(name => !name.startsWith('zzz-')));
+  page.on('requestfailed', ended); page.on('requestfinished', ended); page.on('request', sent);
+  await page.route('**/image/**', hold);
+  try {
+    await page.locator('#search').fill(''); await page.keyboard.press('Escape'); await page.locator('#view-title').click();
+    await page.keyboard.press('g'); await page.locator('.grid-card').first().waitFor();
+    await page.evaluate(() => { state.selected = state.session.items[0].id; resetSelection(); render(); });
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = 0; });
+    await reload();
+    const top = await onlyShown('a new grid loads its cards');
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = grid.scrollHeight; });
+    const end = await onlyShown('scrolled-past cards stop loading');
+    assert.ok(top.some(url => !end.includes(url)), 'the first cards left the grid');
+
+    await page.keyboard.press('e');
+    await onlyShown('a hidden grid stops loading', '/thumb?');
+    await page.waitForFunction(() => loupe.inflight.size > 0);
+    await page.keyboard.press('g');
+    await onlyShown('Grid stops the previews Review was loading');
+    await page.locator('#grid').evaluate(grid => { grid.scrollTop = grid.scrollHeight; });
+    await onlyShown('a hidden filmstrip stops loading');
+    await release();
+    await loaded('.grid-card img');
+    assert.deepEqual(await broken('.grid-card .thumbnail-error'), [], 'cards rebuilt after Review show their photos');
+
+    await page.evaluate(() => { state.marked = new Set(state.session.items.map(i => i.id)); render(); });
+    await reload();
+    await page.locator('#export').click(); await page.locator('#copy-next').click();
+    await onlyShown('a turned Copy page stops loading');
+    await page.evaluate(() => renderGrid());
+    const copying = await page.locator('#copy-photos img').evaluateAll(images => images.map(image => image.dataset.photo));
+    await page.waitForTimeout(100);
+    assert.deepEqual(copying.filter(id => !visibleCalls.at(-1).includes(id)), [], 'the grid behind Copy keeps its photos wanted');
+    await page.locator('#export-dialog .close-dialog').click();
+    await onlyShown('a closed Copy dialog stops loading');
+
+    await page.evaluate(() => { state.selected = state.session.items[0].id; state.marked = new Set([state.selected]); render(); setMode('compare'); });
+    await onlyShown('Compare loads its panes', '/preview?');
+    await page.keyboard.press('z'); await page.keyboard.press('Control+Equal');
+    const fullSize = () => urls([...waiting.keys()].map(request => request.url()).filter(url => url.includes('/full?')).map(photoId));
+    const panes = () => page.evaluate(() => survey.panes.map(pane => pane.id));
+    const zoomedPanes = async message => {
+      for (let attempt = 0; attempt < 100 && JSON.stringify(fullSize()) !== JSON.stringify(urls(await panes())); attempt++) await page.waitForTimeout(30);
+      assert.deepEqual(fullSize(), urls(await panes()), message);
+    };
+    await zoomedPanes('zoomed Compare panes load at full size');
+    await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
+    await onlyShown('a replaced Compare photo stops loading', '/preview?');
+    await zoomedPanes('a replaced Compare photo stops loading at full size');
+    await page.keyboard.press('g');
+    await onlyShown('closed Compare panes stop loading');
+    // Pinned panes survive closing, so an unfinished one has to load again.
+    const pin = () => page.evaluate(() => { survey.pinReference(state.selected); state.mode = 'compare'; render(); });
+    await pin(); await onlyShown('a pinned reference loads', '/preview?');
+    await page.keyboard.press('g'); await onlyShown('a closed reference stops loading');
+    await release();
+    await pin(); await page.waitForFunction(() => document.querySelector('.compare-photo img').naturalWidth > 0);
+    await page.keyboard.press('e');
+    await page.waitForFunction(() => document.querySelector('#review-image').dataset.complete === 'yes');
+  } finally {
+    await release(); await page.unroute('**/image/**', hold);
+    page.off('requestfailed', ended); page.off('requestfinished', ended); page.off('request', sent);
+  }
+}
+
 async function main() {
   const root = path.resolve(__dirname, '..');
   const photos = path.join(root, 'artifacts', 'ui-photos');
@@ -517,7 +610,9 @@ async function main() {
     assert.equal(await page.locator('#view-title').textContent(), 'Photos');
     assert.equal(await page.locator('#search').inputValue(), 'DSC_0025');
     assert.equal(await page.locator('#view-count').textContent(), '1');
+    await checkUnseenImages(page);
     assert.deepEqual(errors, []);
+    report.checks.push('images that leave the page stop loading');
     report.checks.push('Batch rename recovery clears the workspace and allows reopening');
     await fs.writeFile(path.join(screenshots, 'ui-smoke.json'), JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));
