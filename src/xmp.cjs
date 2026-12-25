@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { publish, checkedMove, stamp } = require('./exclusive-move.cjs');
+const { publish, checkedMove, matches, stamp } = require('./exclusive-move.cjs');
 const { randomUUID } = require('node:crypto');
 const { normalizeSettings, text } = require('./preferences.cjs');
 const { DOMParser, XMLSerializer } = require('@xmldom/xmldom');
@@ -49,7 +49,7 @@ function normalizeCaptureMetadata(input) {
     keywords: [...new Set((input.keywords || []).map(k => text(k, 128)).filter(Boolean))], presetId: input.presetId ?? null };
 }
 function captureSettings(settings, item) {
-  const config = normalizeSettings(settings);
+  const config = normalizeSettings(settings && { ...('metadata' in settings && { metadata: settings.metadata }), ...('colors' in settings && { colors: settings.colors }) });
   if (item?.captureMetadata) {
     const { creator, copyright, caption, keywords } = normalizeCaptureMetadata(item.captureMetadata);
     Object.assign(config.metadata, { creator, copyright, caption, keywords, title: '' });
@@ -58,7 +58,8 @@ function captureSettings(settings, item) {
   return config;
 }
 
-const dcFields = { title: ['title', 'Alt'], caption: ['description', 'Alt'], creator: ['creator', 'Seq'], copyright: ['rights', 'Alt'], keywords: ['subject', 'Bag'] };
+// Alt text is edited in place and lists are moved to the end, so Alt fields come first to keep the order stable.
+const dcFields = { title: ['title', 'Alt'], caption: ['description', 'Alt'], copyright: ['rights', 'Alt'], creator: ['creator', 'Seq'], keywords: ['subject', 'Bag'] };
 const rdfChildren = (parent, name) => Array.from(parent?.childNodes || []).filter(n => n.namespaceURI === RDF && n.localName === name);
 function rdfValue(entry) {
   return entry.getAttributeNS(RDF, 'parseType') === 'Resource' ? rdfChildren(entry, 'value')[0] : entry;
@@ -156,10 +157,13 @@ function generatedProperties(description, scopes) {
     return result;
   };
   const result = copy(description, true);
-  for (const [namespace, prefix] of bindings) if (scopes[prefix] !== namespace) result.setAttributeNS(XMLNS, 'xmlns:' + prefix, namespace);
+  for (const [namespace, prefix] of bindings) result.setAttributeNS(XMLNS, 'xmlns:' + prefix, namespace);
   const serializer = new XMLSerializer(), xml = serializer.serializeToString(result);
   const opening = /^<[^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>/.exec(xml)[0];
-  return { attributes: Array.from(result.attributes).map(attr => serializer.serializeToString(attr)).join(''),
+  // Declarations come first, where the next write finds them, so writing the same state again changes nothing.
+  const declared = attr => attr.namespaceURI === XMLNS, attributes = Array.from(result.attributes);
+  return { attributes: [...attributes.filter(attr => declared(attr) && scopes[attr.localName] !== attr.value), ...attributes.filter(attr => !declared(attr))]
+      .map(attr => serializer.serializeToString(attr)).join(''),
     children: result.childNodes.length ? xml.slice(opening.length, -('</' + result.nodeName + '>').length) : '' };
 }
 
@@ -171,6 +175,7 @@ function patchProperties(xml, owned, description, localized, original) {
   const elements = localized.size ? original.getElementsByTagName('*') : null;
   let elementIndex = 0, match, insertion, target, subject;
   const key = (ns, name) => ns + ':' + name;
+  const inserted = () => new XMLSerializer().serializeToString(description).replace(/\/>$/, `></${description.nodeName}>`);
   const decode = value => value.replace(/&(#x[\da-f]+|#\d+|amp|quot|apos|lt|gt);/gi, (_, entity) => entity[0] === '#' ? String.fromCodePoint(parseInt(entity.slice(entity[1].toLowerCase() === 'x' ? 2 : 1), entity[1].toLowerCase() === 'x' ? 16 : 10)) : ({ amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' })[entity.toLowerCase()]);
   while ((match = tokens.exec(xml))) {
     const token = match[0], start = match.index, end = tokens.lastIndex;
@@ -219,14 +224,14 @@ function patchProperties(xml, owned, description, localized, original) {
         edits.push([start, end, '']);
       }
       if (ns === RDF && local === 'RDF' && insertion === undefined) {
-        edits.push([end - 2, end, '>' + new XMLSerializer().serializeToString(description) + '</' + name + '>']); insertion = -1;
+        edits.push([end - 2, end, '>' + inserted() + '</' + name + '>']); insertion = -1;
       }
     } else {
       if (node === target) edits.push([end - 1, end - 1, node.generated.attributes]);
       stack.push(node);
     }
   }
-  if (!target && insertion >= 0) edits.push([insertion, insertion, new XMLSerializer().serializeToString(description)]);
+  if (!target && insertion >= 0) edits.push([insertion, insertion, inserted()]);
   if (insertion === undefined) throw new Error('Unsupported RDF structure; existing sidecar left intact.');
   for (const [start, end, value] of edits.sort((a, b) => b[0] - a[0])) xml = xml.slice(0, start) + value + xml.slice(end);
   return xml;
@@ -328,8 +333,11 @@ function updateXmp(xml, decision, settings) {
   if (decision.captureMetadata) scalar(PHOTOCULL, 'photocull', 'captureMetadata', JSON.stringify({ version: 1, metadata: normalizeCaptureMetadata(decision.captureMetadata) }));
   if (Object.hasOwn(decision, 'develop')) scalar(PHOTOCULL, 'photocull', 'develop', JSON.stringify({ version: 1, state: decision.develop ? { ...portableDevelop(decision.develop, decision.path, decision.photoRoot), edited: !!decision.develop.editedBy } : null }));
   desc.setAttributeNS(XMLNS, 'xmlns:rdf', RDF);
+  for (const attr of Array.from(desc.attributes)) if (![XMLNS, RDF].includes(attr.namespaceURI)) desc.setAttributeNode(desc.removeAttributeNode(attr));
   return patchProperties(xml || base, owned, desc, localized, original);
 }
+
+const EDIT_LIMIT = 2 * 1024 * 1024;
 
 async function atomicWrite(file, data, exclusive = false) {
   const temp = `${file}.${randomUUID()}.tmp`;
@@ -341,26 +349,61 @@ async function atomicWrite(file, data, exclusive = false) {
   } finally { await fs.rm(temp, { force: true }).catch(() => {}); }
 }
 
-async function editedXmp(source, destination, decision, settings) {
+async function editedXmp(source, destination, decision, settings, known) {
   let old = '';
   try {
     const info = await fs.lstat(source);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error('The XMP destination must be a regular file.');
-    if (info.size > 2 * 1024 * 1024) throw new Error('Existing sidecar exceeds the 2 MB editing limit; it was left intact.');
-    old = await fs.readFile(source, 'utf8');
+    if (info.size > EDIT_LIMIT) throw new Error('Existing sidecar exceeds the 2 MB editing limit; it was left intact.');
+    old = known && matches(info, known.receipt) ? known.xml : await fs.readFile(source, 'utf8');
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const next = updateXmp(old, decision, settings);
-  if (old) await fs.copyFile(source, destination + '.photocull-backup', fs.constants.COPYFILE_EXCL).catch(error => {
-    if (error.code !== 'EEXIST') throw error;
-  });
+  if (old) await backupOriginal(source, destination);
   return next;
 }
+async function backupOriginal(source, destination) {
+  await fs.copyFile(source, destination + '.photocull-backup', fs.constants.COPYFILE_EXCL).catch(error => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+}
 
-async function writeXmp(file, decision, settings, renamed) {
+async function inspectFolder(dir) {
+  const [info, real, names] = await Promise.all([fs.stat(dir), fs.realpath(dir), fs.readdir(dir), fs.access(dir, fs.constants.W_OK)]);
+  return { writable: !!(info.mode & 0o222), real: real === dir, names: new Set(names) };
+}
+// Reads a sidecar that passes every check a write makes. Null leaves the refusal, and its wording, to the write.
+async function readWritable(file, renamed, folders) {
+  try {
+    const dir = path.dirname(file);
+    if (!folders.has(dir)) folders.set(dir, inspectFolder(dir));
+    const folder = await folders.get(dir);
+    if (!folder.writable || renamed && !folder.real) return null;
+    if (!fs.constants.O_NOFOLLOW && !(await fs.lstat(file)).isFile()) return null;
+    const handle = await fs.open(file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || !(info.mode & 0o222) || info.size > EDIT_LIMIT || renamed && !matches(info, renamed.expected)) return null;
+      const bytes = await handle.readFile();
+      return { bytes, xml: bytes.toString('utf8'), receipt: stamp(info), backedUp: folder.names.has(path.basename(file) + '.photocull-backup') };
+    } finally { await handle.close(); }
+  } catch { return null; }
+}
+function holds({ bytes, xml }, decision, settings) {
+  if (!decision.modified || !xml.includes(new Date(decision.modified).toISOString())) return false;
+  try { return Buffer.from(updateXmp(xml, decision, settings)).equals(bytes); } catch { return false; }
+}
+
+// With `folders`, a map shared by one batch, a sidecar that already holds the exact bytes is left alone.
+async function writeXmp(file, decision, settings, renamed, folders) {
+  const exclusive = !renamed && decision.exclusiveSidecar && !decision.renameSidecars?.has(file);
+  const known = folders && !exclusive ? await readWritable(file, renamed, folders) : null;
+  if (known && holds(known, decision, settings)) {
+    if (!known.backedUp) await backupOriginal(file, file);
+    return { receipt: known.receipt, metadata: descriptive(parse(known.xml)), unchanged: true };
+  }
   await writableSidecar(file);
   if (!renamed) {
-    const exclusive = decision.exclusiveSidecar && !decision.renameSidecars?.has(file);
-    const data = exclusive ? updateXmp('', decision, settings) : await editedXmp(file, file, decision, settings);
+    const data = exclusive ? updateXmp('', decision, settings) : await editedXmp(file, file, decision, settings, known);
     await atomicWrite(file, data, exclusive);
     return { receipt: stamp(await fs.lstat(file)), metadata: descriptive(parse(data)) };
   }

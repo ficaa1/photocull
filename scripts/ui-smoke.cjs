@@ -304,7 +304,7 @@ async function main() {
     await page.locator('#metadata-export summary').click();
     await page.locator('#export-xmp').click();
     await page.locator('#metadata-results:not([hidden])').waitFor();
-    assert.match(await page.locator('#metadata-results').textContent(), /written/);
+    assert.match(await page.locator('#metadata-results').textContent(), /\d+ written · \d+ already up to date · 0 failed/);
     assert.doesNotMatch(await page.locator('#metadata-results').textContent(), /Could not write/);
     // The preview cache reports its size and can be cleared from Settings.
     await page.locator('[data-settings-tab="general"]').click();

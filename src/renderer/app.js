@@ -1644,8 +1644,8 @@ $('export-xmp').onclick = async () => {
   try {
     const result = await api.exportXmp(state.session.id, readSettings());
     $('metadata-results').hidden = false;
-    $('metadata-results').textContent = `${result.written} written · ${result.failures.length} failed\n` + result.failures.map(f => `${f.name}: ${f.reason}`).join('\n');
-    toast(`${result.written} XMP sidecars written${result.failures.length ? `; ${result.failures.length} failed` : ''}`);
+    $('metadata-results').textContent = `${result.written} written · ${result.unchanged} already up to date · ${result.failures.length} failed\n` + result.failures.map(f => `${f.name}: ${f.reason}`).join('\n');
+    toast(`${result.written} XMP sidecars written${result.unchanged ? `; ${result.unchanged} already up to date` : ''}${result.failures.length ? `; ${result.failures.length} failed` : ''}`);
   } catch (e) { toast(e.message); }
   finally { $('export-xmp').disabled = false; setBusy(false); }
 };

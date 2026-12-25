@@ -289,6 +289,12 @@ test('XMP autosave never claims a sidecar added after publication', async t => {
   assert.equal(await fs.readFile(sidecar, 'utf8'), foreign);
   assert.equal((await lib.exportXmp(session.id)).written, 0);
   assert.equal(await fs.readFile(sidecar, 'utf8'), foreign);
+  // Not even a file with the very bytes PhotoCull would write is claimed.
+  const own = updateXmp('', lib.sidecarItem(lib.get(session.id), lib.item(session.id, ids[0])), DEFAULTS);
+  await fs.writeFile(sidecar, own);
+  const refused = await lib.exportXmp(session.id);
+  assert.deepEqual([refused.written, refused.unchanged, refused.failures.length], [0, 0, 1]);
+  assert.equal(await fs.readFile(sidecar, 'utf8'), own);
 });
 
 test('undo refuses a companion captured after the rename', async t => {
@@ -332,6 +338,23 @@ test('autosave refuses a replacement for an XMP recorded by Undo', async t => {
   await assert.rejects(fs.access(path.join(dir, 'one.xmp')), { code: 'ENOENT' });
   await fs.rename(file, file + '.foreign'); await fs.rename(file + '.original', file);
   await assert.rejects(run('undo'), /changed/);
+});
+
+test('export leaves a current renamed sidecar alone but refuses an identical replacement', async t => {
+  const { dir, lib } = await fixture(t, ['one.JPG']);
+  await fs.writeFile(path.join(dir, 'one.xmp'), require('../src/xmp.cjs').updateXmp('', { rating: 1 }));
+  lib.settings = () => DEFAULTS;
+  const session = await lib.scan(dir), id = session.items[0].id, file = path.join(dir, 'new.xmp');
+  await lib.batchRename(session.id, [id], { template: 'new' }, 'apply');
+  await lib.decide(session.id, id, { rating: 5 });
+  await lib.flushSidecars();
+  const before = await fs.stat(file);
+  assert.deepEqual(await lib.exportXmp(session.id), { written: 0, unchanged: 1, failures: [] });
+  assert.equal((await fs.stat(file)).ino, before.ino);
+  await fs.copyFile(file, file + '.copy'); await fs.rename(file + '.copy', file);
+  const refused = await lib.exportXmp(session.id);
+  assert.deepEqual([refused.written, refused.unchanged], [0, 0]);
+  assert.match(refused.failures[0].reason, /new\.xmp changed since scan/);
 });
 
 test('a sidecar arriving during autosave leaves the original recoverable', async t => {

@@ -59,7 +59,7 @@ test('sidecar shutdown drains Move to Selects and commits the Library and shoot 
       names.push(finalRelPath);
     }
     // Establish the unrated sidecar independently of the autosave timer.
-    assert.deepEqual(await call('export-xmp', [session.id]), { written: 1, failures: [] });
+    assert.deepEqual(await call('export-xmp', [session.id]), { written: 0, unchanged: 1, failures: [] });
     await call('decide', [session.id, itemId, { rating: 4 }]);
     const moved = await call('tether-move', [shootId, session.id, [itemId], 'Capture'], true);
     assert.deepEqual(await exited, [0, null]);
@@ -370,7 +370,7 @@ test('XMP export leaves unedited images and existing color labels intact', async
   const file = path.join(photos, 'a.jpg.xmp');
   const xmp = updateXmp('', { flag: 'none', rating: 3 }).replace('xmp:Label=""', 'xmp:Label="Blue"');
   await fs.writeFile(file, xmp);
-  const library = new Library(path.join(root, 'data')), s = await library.scan(photos);
+  const library = new Library(path.join(root, 'data'), { settings: () => ({ ...require('../src/preferences.cjs').DEFAULTS, writeSidecars: 'never' }) }), s = await library.scan(photos);
   assert.equal((await library.exportXmp(s.id)).written, 0);
   assert.equal(await fs.readFile(file, 'utf8'), xmp);
   const item = s.items.find(i => i.name === 'b.jpg');
@@ -380,7 +380,7 @@ test('XMP export leaves unedited images and existing color labels intact', async
   assert.equal(await fs.readFile(file, 'utf8'), xmp);
   const a = s.items.find(i => i.name === 'a.jpg');
   await library.decide(s.id, a.id, { rating: 4 });
-  assert.equal((await library.exportXmp(s.id)).written, 2);
+  assert.deepEqual(await library.exportXmp(s.id), { written: 1, unchanged: 1, failures: [] });
   assert.match(await fs.readFile(file, 'utf8'), /xmp:Label="Blue"/, 'A star edit must preserve unmanaged color labels');
 });
 

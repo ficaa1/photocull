@@ -34,7 +34,9 @@ for (const name of ['lightroom', 'darktable', 'capture-one']) test(`${name} keep
   let next = xml;
   const item = { flag: 'reject', rating: 4, color: '5', modified: 1700000000000, develop: { recipe: 'camera', settings: { light: { exposure: 0.5 } }, tiff: null, editedBy: null } };
   for (let n = 0; n < 8; n++) {
+    const previous = next;
     next = updateXmp(next, item);
+    if (n) assert.equal(next, previous, 'Writing the same decision again must not change a byte');
     assert.equal(descriptions(next).length, 1, 'New properties must merge into the existing Description');
   }
   for (const bytes of foreign) assert.ok(next.includes(bytes), 'Foreign properties must not be serialized or reformatted');
@@ -51,7 +53,9 @@ test('namespace aliases, nested foreign properties, quoted markup and empty RDF 
   assert.ok(next.includes("f:note='a > b'")); assert.ok(next.includes('<f:tree><p:Rating>99</p:Rating></f:tree>'));
   assert.equal(readXmp(next).rating, 5);
   const empty = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>`;
-  assert.equal(readXmp(updateXmp(empty, { flag: 'pick', rating: 3 })).rating, 3);
+  const filled = updateXmp(empty, { flag: 'pick', rating: 3, modified: 1700000000000 });
+  assert.equal(readXmp(filled).rating, 3);
+  assert.equal(updateXmp(filled, { flag: 'pick', rating: 3, modified: 1700000000000 }), filled);
 });
 
 test('editing a title keeps localized text, foreign qualifiers and other RDF subjects intact', () => {
@@ -287,6 +291,94 @@ test('read-only locations, malformed XML and symlinks are left intact without te
   assert.ok(!(await fs.readdir(photos)).some(n => n.endsWith('.tmp')));
 });
 
+test('export leaves current sidecars untouched, also after reopening, and rewrites stale ones', async t => {
+  const names = ['rated.ARW', 'described.ARW', 'developed.ARW'], preset = { metadata: { creator: 'Studio', copyright: '© Studio', keywords: ['stage'] } };
+  const { photos, data, library } = await setup(t, preset, names);
+  const files = names.map(name => path.join(photos, name.replace('.ARW', '.xmp')));
+  const inodes = () => Promise.all(files.map(async file => (await fs.stat(file)).ino));
+  const session = await library.scan(photos), id = name => session.items.find(item => item.name === name).id;
+  await library.decide(session.id, id('rated.ARW'), { rating: 3 });
+  await library.editMetadata(session.id, [id('described.ARW')], { title: 'Dusk', caption: 'Town <hall>', creator: 'Ana', copyright: '© Ana', addKeyword: 'dance' });
+  await library.developSet(session.id, [id('developed.ARW')], { recipe: 'camera', settings: { light: { exposure: 0.5 } } });
+  await library.flushSidecars();
+  const autosaved = await inodes(), current = { written: 0, unchanged: 3, failures: [] };
+  assert.deepEqual(await library.exportXmp(session.id), current);
+  assert.deepEqual(await inodes(), autosaved);
+  for (const file of files) assert.equal(await fs.readFile(file + '.photocull-backup', 'utf8'), await fs.readFile(file, 'utf8'));
+  await library.close();
+
+  const settings = normalizeSettings(preset), fresh = new Library(data, { settings: () => settings }), reopened = await fresh.scan(photos);
+  t.after(() => fresh.close());
+  assert.deepEqual(await fresh.exportXmp(reopened.id), current);
+  assert.deepEqual(await inodes(), autosaved);
+
+  const [rated, described] = files, foreign = (await fs.readFile(described, 'utf8')).replace('<rdf:Description ', '<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.50" ');
+  await fs.writeFile(rated, (await fs.readFile(rated, 'utf8')).replace('xmp:Rating="3"', 'xmp:Rating="1"'));
+  await fs.writeFile(described, foreign);
+  assert.deepEqual(await fresh.exportXmp(reopened.id), { written: 1, unchanged: 2, failures: [] });
+  assert.equal(state(await fs.readFile(rated, 'utf8')).rating, 3);
+  assert.equal(await fs.readFile(described, 'utf8'), foreign);
+  assert.deepEqual(await fresh.exportXmp(reopened.id, normalizeSettings({ metadata: { ...preset.metadata, copyright: '© New' } })), { written: 2, unchanged: 1, failures: [] });
+  assert.equal(state(await fs.readFile(rated, 'utf8')).metadata.copyright, '© New');
+});
+
+test('reopening takes the file time only when the sidecar holds something new', async t => {
+  const { photos, data, library } = await setup(t), file = path.join(photos, 'photo.xmp');
+  const session = await library.scan(photos), id = session.items[0].id;
+  await library.decide(session.id, id, { rating: 3 });
+  await library.close();
+  const { modified } = library.item(session.id, id), { store } = library.get(session.id);
+  const saved = await fs.readFile(store), xml = await fs.readFile(file, 'utf8'), later = modified + 5000;
+  const reopen = async text => {
+    await fs.writeFile(store, saved); await fs.writeFile(file, text);
+    return (await new Library(data, { settings: () => normalizeSettings({ writeSidecars: 'never' }) }).scan(photos)).items[0];
+  };
+  assert.equal((await reopen(xml)).modified, modified);
+  const rated = await reopen(xml.replace('xmp:Rating="3"', 'xmp:Rating="5"'));
+  assert.equal(rated.rating, 5); assert.equal(rated.modified, (await fs.stat(file)).mtimeMs);
+  assert.equal((await reopen(xml.replace(new Date(modified).toISOString(), new Date(later).toISOString()))).modified, later);
+});
+
+test('export still refuses sidecars it could not write, whatever they hold', { skip: process.platform === 'win32' }, async t => {
+  const names = ['fine', 'linked', 'locked', 'huge', 'broken', 'gone'], { root, photos, library } = await setup(t, {}, names.map(name => name + '.ARW'));
+  const session = await library.scan(photos), file = name => path.join(photos, name + '.xmp');
+  await library.decideMany(session.id, session.items.map(item => item.id), { rating: 4 });
+  await library.exportXmp(session.id);
+  await fs.rename(file('linked'), path.join(root, 'elsewhere.xmp')); await fs.symlink(path.join(root, 'elsewhere.xmp'), file('linked'));
+  await fs.chmod(file('locked'), 0o444);
+  await fs.appendFile(file('huge'), ' '.repeat(2 * 1024 * 1024));
+  await fs.writeFile(file('broken'), '<x/>');
+  await fs.rm(file('gone'));
+  const result = await library.exportXmp(session.id), reasons = Object.fromEntries(result.failures.map(f => [path.parse(f.name).name, f.reason]));
+  assert.deepEqual([result.written, result.unchanged], [1, 1]);
+  assert.deepEqual(reasons, { linked: 'The XMP destination must be a regular file.', locked: 'Sidecar location is read-only.',
+    huge: 'Existing sidecar exceeds the 2 MB editing limit; it was left intact.', broken: 'The existing XMP is malformed or unsupported; it was left intact.' });
+  assert.equal(state(await fs.readFile(file('gone'), 'utf8')).rating, 4);
+  await fs.chmod(photos, 0o555);
+  try {
+    const refused = await library.exportXmp(session.id);
+    assert.deepEqual([refused.written, refused.unchanged, refused.failures.length], [0, 0, 6]);
+    assert.ok(refused.failures.every(f => f.reason === 'Sidecar location is read-only.'));
+  } finally { await fs.chmod(photos, 0o755); }
+});
+
+test('export merges into a sidecar another program replaces while it runs', async t => {
+  const { photos, library, setSettings } = await setup(t), file = path.join(photos, 'photo.xmp'), lstat = fs.lstat;
+  const session = await library.scan(photos), foreign = await fixture('lightroom');
+  await library.decide(session.id, session.items[0].id, { rating: 3 });
+  await library.flushSidecars();
+  setSettings({ writeSidecars: 'never' });
+  await library.decide(session.id, session.items[0].id, { rating: 5 });
+  t.mock.method(fs, 'lstat', async (target, ...args) => {
+    if (target === file && await fs.readFile(file, 'utf8') !== foreign) await fs.writeFile(file, foreign);
+    return lstat(target, ...args);
+  }, { times: 1 });
+  assert.deepEqual(await library.exportXmp(session.id), { written: 1, unchanged: 0, failures: [] });
+  const xml = await fs.readFile(file, 'utf8');
+  assert.equal(state(xml).rating, 5);
+  assert.ok(xml.includes('crs:Exposure2012="+0.35"'));
+});
+
 test('300 decisions acknowledge durable local state without waiting for sidecar I/O', async t => {
   const { photos, library } = await setup(t, {}, Array.from({ length: 300 }, (_, n) => `photo-${n}.JPG`));
   const s = await library.scan(photos), start = performance.now();
@@ -357,7 +449,7 @@ test('inline edits on cards survive a restart and reach XMP through explicit exp
   const expected = { creator: 'Ana', keywords: ['Studio'], caption: 'A portrait', title: 'Golden hour' };
   assert.equal(reopened.items[0].rating, 3);
   assert.deepEqual(reopened.items[0].metadataOverrides, expected);
-  assert.deepEqual(await fresh.exportXmp(reopened.id), { written: 1, failures: [] });
+  assert.deepEqual(await fresh.exportXmp(reopened.id), { written: 1, unchanged: 0, failures: [] });
   assert.deepEqual(state(await fs.readFile(path.join(photos, 'photo.xmp'), 'utf8')).metadata, expected);
   assert.equal(await fs.readFile(path.join(photos, 'photo.ARW'), 'utf8'), 'synthetic photo');
 });
@@ -411,7 +503,7 @@ test('a rating change on a card preserves a pending undo until explicit export',
     assert.equal(item.metadataOverrides?.creator ?? item.sidecarMetadata?.creator, undefined);
     assert.equal(state(await fs.readFile(file, 'utf8')).metadata.creator, 'Cleo');
   }
-  assert.deepEqual(await fresh.exportXmp(reopened.id), { written: 1, failures: [] });
+  assert.deepEqual(await fresh.exportXmp(reopened.id), { written: 1, unchanged: 0, failures: [] });
   const final = state(await fs.readFile(file, 'utf8'));
   assert.equal(final.metadata?.creator, undefined);
   assert.equal(final.metadataOverrides?.creator, undefined);

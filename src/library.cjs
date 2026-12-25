@@ -136,6 +136,13 @@ function mergeXmpMetadata(item, cached, incoming) {
   return unsynced;
 }
 
+const savedDecision = (item, folder) => ({
+  ...decision(item), path: path.relative(folder, item.path), fingerprint: item.fingerprint, modified: item.modified,
+  edited: item.edited, observedMetadata: Object.hasOwn(item, 'metadataOverrides') ? item.observedMetadata : undefined, ...captureFields(item), ...metadataState(item),
+  sidecarMetadata: Object.hasOwn(item, 'metadataOverrides') ? item.sidecarMetadata : undefined,
+  ...(item.develop ? { develop: portableDevelop(item.develop, item.path, folder) } : {})
+});
+
 function recordXmpWrite(item, snapshot, observed) {
   item.observedMetadata = observed;
   if (!Object.hasOwn(item, 'metadataOverrides')) {
@@ -322,15 +329,19 @@ class Library {
       if (sidecars.length) {
         const winner = sidecars[0];
         if (!valid || winner.modified > item.modified) {
-          const state = winner.state;
+          const state = winner.state, modified = item.modified;
+          const held = () => { const { modified, sidecarMetadata = {}, ...rest } = savedDecision(item, folder); return { ...rest, sidecarMetadata }; };
+          const before = held();
           Object.assign(item, decision({ ...item, ...state }), { modified: winner.modified });
           needsMetadataSync = mergeXmpMetadata(item, valid ? cached : null, state);
           if (state.captureMetadata) item.captureMetadata = state.captureMetadata;
-          imported = true;
           if (Object.hasOwn(state, 'develop')) {
             const resolved = resolveDevelop(state.develop, item.path, folder);
             item.develop = developState(resolved);
           }
+          // A sidecar reaches the disk after the decision it holds. Its file time is news only if a value changed.
+          if (valid && state.modified && state.modified === Math.trunc(modified) && isDeepStrictEqual(held(), before)) item.modified = modified;
+          else imported = true;
         } else if (!Object.hasOwn(cached, 'metadataOverrides')) item.sidecarMetadata = winner.state.metadata;
       }
       const ahead = valid && item.modified > (sidecars[0]?.modified || 0);
@@ -400,12 +411,7 @@ class Library {
     const write = this.writes.catch(() => {}).then(async () => {
       this.pendingSaves.delete(s.id);
       const data = JSON.stringify({ version: 1, folder: s.folder, decisions: Object.fromEntries(s.items.map(i =>
-        [i.storageId || i.id, {
-          ...decision(i), path: path.relative(s.folder, i.path), fingerprint: i.fingerprint, modified: i.modified,
-          edited: i.edited, observedMetadata: Object.hasOwn(i, 'metadataOverrides') ? i.observedMetadata : undefined, ...captureFields(i), ...metadataState(i),
-          sidecarMetadata: Object.hasOwn(i, 'metadataOverrides') ? i.sidecarMetadata : undefined,
-          ...(i.develop ? { develop: portableDevelop(i.develop, i.path, s.folder) } : {})
-        }])) });
+        [i.storageId || i.id, savedDecision(i, s.folder)])) });
       await fs.mkdir(path.dirname(s.store), { recursive: true });
       await atomicWrite(s.store, data); this.stats.sessionWrites++;
     });
@@ -549,14 +555,15 @@ class Library {
     return { ...item, photoRoot: s.folder, develop };
   }
 
-  async writeSidecar(s, item, settings) {
+  // Autosave omits `folders`: every queued decision has a new time, so its sidecar is never current.
+  async writeSidecar(s, item, settings, folders) {
     const renamed = s.renameUndo?.get(item.id)?.pairs.get(item.sidecar);
     if (renamed?.invalid) throw problem(item.sidecar);
     try {
-      const { receipt, metadata } = await writeXmp(item.sidecar, item, settings, renamed);
+      const { receipt, metadata, unchanged = false } = await writeXmp(item.sidecar, item, settings, renamed, folders);
       s.byId.get(item.id)?.renameSidecars.set(item.sidecar, receipt);
       if (renamed) renamed.expected = receipt;
-      return metadata;
+      return { observed: metadata, unchanged };
     } catch (error) {
       if (renamed && ['ENOENT', 'FILE_CHANGED'].includes(error.code)) renamed.invalid = true;
       throw error;
@@ -602,7 +609,7 @@ class Library {
           if (!source.isFile() || await fs.realpath(item.path) !== item.path || `${source.dev}:${source.ino}` !== item.fileId || source.size !== item.size || source.mtimeMs !== item.mtimeMs) throw new Error('Photo changed; reopen it before writing XMP.');
           if (owners.get(s.id).get(item.sidecar) > 1) throw new Error('Multiple photos share this sidecar name.');
           const snapshot = this.sidecarItem(s, item);
-          const observed = await this.writeSidecar(s, snapshot, this.settings());
+          const { observed } = await this.writeSidecar(s, snapshot, this.settings());
           if (recordXmpWrite(item, snapshot, observed)) updated.add(s);
           this.stats.sidecarWrites++;
         } catch (e) {
@@ -1038,24 +1045,24 @@ class Library {
     const s = this.get(sessionId);
     // Snapshot decisions so keystrokes during export do not change the current batch.
     const items = s.items.filter(i => i.edited || i.modified && (i.develop || i.captureMetadata || Object.hasOwn(i, 'metadataOverrides'))).map(i => this.sidecarItem(s, i));
-    const failures = [], paths = new Map();
+    const failures = [], paths = new Map(), folders = new Map();
     // A same-stem second RAW format must never silently overwrite another decision.
     for (const item of s.items) {
       const count = (paths.get(item.sidecar) ?? 0) + 1;
       paths.set(item.sidecar, count);
     }
-    let written = 0, saveBaseline = false;
+    let written = 0, unchanged = 0, saveBaseline = false;
     await mapLimit(items, 3, async item => {
       try {
         if (paths.get(item.sidecar) > 1) throw new Error('Multiple RAWs share this sidecar name; rename them before exporting.');
-        const observed = await this.writeSidecar(s, item, settings);
+        const result = await this.writeSidecar(s, item, settings, folders);
         const current = s.byId.get(item.id);
-        if (current && recordXmpWrite(current, item, observed)) saveBaseline = true;
-        written++;
+        if (current && recordXmpWrite(current, item, result.observed)) saveBaseline = true;
+        if (result.unchanged) unchanged++; else written++;
       } catch (e) { failures.push({ name: item.name, reason: e.message }); }
     });
     if (saveBaseline) await this.save(s);
-    return { written, failures };
+    return { written, unchanged, failures };
   }
 
   // Lists the files to delete for each photo, image first, so a failure there

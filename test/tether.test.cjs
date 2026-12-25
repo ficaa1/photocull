@@ -624,7 +624,7 @@ test('next capture metadata snapshots a preset, latches None and honors the XMP 
   // Metadata-only captures are part of explicit export, and reopen without the session file restores them from XMP.
   await fs.rm(path.join(ctx.root, 'Ceramics-0001.xmp'));
   const exported = await ctx.library.exportXmp(ctx.session, { ...ctx.store.value, writeSidecars: 'never' });
-  assert.equal(exported.written, 3);
+  assert.deepEqual(exported, { written: 1, unchanged: 2, failures: [] });
   await fs.rm(path.join(ctx.dataDir, 'sessions'), { recursive: true });
   const reopened = await new Library(ctx.dataDir, { settings: () => ctx.store.value }).scan(ctx.root);
   assert.equal(reopened.items.find(i => i.name === 'Ceramics-0001.ARW').captureMetadata.creator, 'Client Studio');
