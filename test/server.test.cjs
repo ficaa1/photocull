@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const sharp = require('sharp');
-const { parseRoots, FolderRoots, allowedHost } = require('../src/server.cjs');
+const { parseRoots, FolderRoots, allowedHost, loadPage } = require('../src/server.cjs');
 const { ServerTrash } = require('../src/server-trash.cjs');
 const { measure } = require('../src/sharpness.cjs');
 const { PrepareJobs } = require('../src/prepare.cjs');
@@ -18,6 +18,14 @@ async function tempDir(t, name) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), `photocull-${name}-`)));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   return root;
+}
+
+async function startServer(t, root, folder, password = '') {
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs'), '--server'], { stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, PHOTOCULL_DATA_DIR: path.join(root, 'data'), PHOTOCULL_ROOTS: folder, PHOTOCULL_HOST: '127.0.0.1', PHOTOCULL_PORT: '0', PHOTOCULL_PASSWORD: password, PHOTOCULL_TRASH: '' } });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  t.after(async () => { child.kill(); await exited; await fs.rm(root, { recursive: true, force: true }); });
+  return new Promise(resolve => { let log = ''; child.stderr.on('data', chunk => { log += chunk; const at = /listening on (\S+:\d+)/.exec(log); if (at) resolve('http://' + at[1]); }); });
 }
 
 test('photo roots come from PHOTOCULL_ROOTS as named or bare absolute paths', () => {
@@ -164,11 +172,7 @@ test('one request answers for many photos, names each failure and leaves the res
   await fs.writeFile(path.join(folder, 'broken.jpg'), 'not a photo');
   const caption = 'x'.repeat(40 * 1024), xmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">${caption}</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>`;
   for (const name of ['long-1.jpg', 'long-2.jpg', 'long-3.jpg']) await sharp({ create: { width: 90, height: 60, channels: 3, background: '#738c62' } }).withXmp(xmp).jpeg().toFile(path.join(folder, name));
-  const child = spawn(process.execPath, [path.resolve(__dirname, '../src/backend.cjs'), '--server'], { stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, PHOTOCULL_DATA_DIR: path.join(root, 'data'), PHOTOCULL_ROOTS: folder, PHOTOCULL_HOST: '127.0.0.1', PHOTOCULL_PORT: '0', PHOTOCULL_PASSWORD: '', PHOTOCULL_TRASH: '' } });
-  const exited = new Promise(resolve => child.once('exit', resolve));
-  t.after(async () => { child.kill(); await exited; await fs.rm(root, { recursive: true, force: true }); });
-  const origin = await new Promise(resolve => { let log = ''; child.stderr.on('data', chunk => { log += chunk; const at = /listening on (\S+:\d+)/.exec(log); if (at) resolve('http://' + at[1]); }); });
+  const origin = await startServer(t, root, folder);
   const post = (method, ...params) => fetch(origin + '/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PhotoCull': '1' }, body: JSON.stringify({ method, params }) });
   const call = async (...request) => (await post(...request)).json();
   const { value: session } = await call('scan', folder, false);
@@ -193,4 +197,59 @@ test('one request answers for many photos, names each failure and leaves the res
     }
     assert.deepEqual(many.flat().filter(answer => answer.error).map(answer => session.items.find(item => item.id === answer.id)?.name), ['broken.jpg', undefined]);
   }
+});
+
+test('a signed-in browser gets the page compressed, keeps its files by version and starts over after an update', { timeout: 60000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-page-')), folder = await fixtures(path.join(root, 'shoot'), 2), renderer = path.resolve(__dirname, '../src/renderer');
+  const origin = await startServer(t, root, folder, 'secret');
+  const signedOut = await fetch(origin + '/');
+  assert.equal(signedOut.headers.get('cache-control'), 'no-store');
+  assert.match(await signedOut.text(), /action="\/login"/);
+  const signIn = await fetch(origin + '/login', { method: 'POST', body: new URLSearchParams({ password: 'secret' }), redirect: 'manual' });
+  const headers = { Cookie: signIn.headers.get('set-cookie').split(';')[0] }, get = (url, extra) => fetch(new URL(url, origin), { headers: { ...headers, ...extra } });
+
+  const page = await get('/'), html = await page.text(), source = await fs.readFile(path.join(renderer, 'index.html'), 'utf8');
+  assert.equal(page.headers.get('cache-control'), 'no-store', 'the page itself is always asked for, so signing out and updates show at once');
+  assert.equal(page.headers.get('content-security-policy'), /Content-Security-Policy" content="([^"]+)"/.exec(source)[1]);
+  assert.doesNotMatch(html, /Content-Security-Policy/, 'a policy in the page makes the browser load the scripts one by one');
+  const urls = [...html.matchAll(/(?:src|href)="([^"]+\.(?:js|css)[^"]*)"/g)].map(match => match[1]);
+  assert.ok(urls.length > 20);
+  for (const url of [...urls, urls.at(-1).replace('app.js', 'focus-mask-worker.js')]) {
+    const name = url.split('?')[0], file = await get(url), text = await file.text();
+    assert.equal((await fetch(new URL(url, origin))).status, 403, name);
+    assert.equal(await (await get(url.replace(/v=\w+/, 'v=older'))).text(), 'location.reload();', name);
+    if (name === 'server-config.js') { assert.equal(file.headers.get('cache-control'), 'no-store'); continue; }
+    assert.equal(text, await fs.readFile(path.join(renderer, name), 'utf8'), name);
+    assert.deepEqual(['content-encoding', 'cache-control', 'vary'].map(key => file.headers.get(key)), ['gzip', 'private, max-age=31536000, immutable', 'Accept-Encoding'], name);
+  }
+  const again = await get(urls.at(-1), { 'If-None-Match': (await get(urls.at(-1))).headers.get('etag') });
+  assert.equal(again.status, 304);
+  const plain = await get(urls.at(-1), { 'Accept-Encoding': 'identity' });
+  assert.equal(plain.headers.get('content-encoding'), null);
+  assert.equal(await plain.text(), await fs.readFile(path.join(renderer, 'app.js'), 'utf8'));
+
+  const rpc = (method, params, extra) => fetch(origin + '/rpc', { method: 'POST', headers: { ...headers, 'X-PhotoCull': '1', ...extra }, body: JSON.stringify({ method, params }) });
+  const long = await rpc('app-info', []), short = await rpc('scan', [folder, false]);
+  assert.deepEqual([long, short].map(reply => reply.headers.get('cache-control')), ['no-store', 'no-store']);
+  assert.equal(long.headers.get('content-encoding'), 'gzip');
+  const refused = await rpc('app-info', [], { 'Accept-Encoding': 'deflate, gzip;q=0' });
+  assert.equal(refused.headers.get('content-encoding'), null);
+  assert.deepEqual(await long.json(), await refused.json());
+  const { value: session } = await short.json(), image = await get(`/image/${session.id}/${session.items[0].id}/thumb`);
+  assert.deepEqual(['content-encoding', 'cache-control'].map(key => image.headers.get(key)), [null, 'private, max-age=31536000, immutable']);
+  const events = await get('/events'), reader = events.body.getReader();
+  assert.equal(events.headers.get('content-encoding'), null);
+  assert.equal(Buffer.from((await reader.read()).value).toString(), ': ready\n\n');
+  await reader.cancel();
+});
+
+test('changing any page file changes the version of all of them', async t => {
+  const dir = path.join(await tempDir(t, 'version'), 'renderer'), types = new Map([['index.html', 'text/html'], ['app.js', 'text/javascript'], ['focus-mask-worker.js', 'text/javascript']]);
+  await fs.cp(path.resolve(__dirname, '../src/renderer'), dir, { recursive: true });
+  const first = await loadPage(dir, types);
+  assert.equal((await loadPage(dir, types)).version, first.version);
+  await fs.appendFile(path.join(dir, 'focus-mask-worker.js'), '\n');
+  const second = await loadPage(dir, types);
+  assert.notEqual(second.version, first.version);
+  assert.ok(second.files.get('index.html').body.includes(`src="app.js?v=${second.version}"`));
 });

@@ -1,4 +1,4 @@
-importScripts('overlays.js');
+importScripts('overlays.js' + self.location.search);
 
 let frame;
 self.onmessage = ({ data: { pixels, width, height, options } }) => {

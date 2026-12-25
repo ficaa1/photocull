@@ -25,7 +25,8 @@ const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
 const { randomBytes } = require('node:crypto');
-const { gzipSync } = require('node:zlib');
+const { pipeline } = require('node:stream');
+const { createGzip, gzipSync } = require('node:zlib');
 const { Library, photoPaths, inside } = require('./library.cjs');
 const { RecipeStore, planExport } = require('./develop.cjs');
 const { planTiffs, writableFolder } = require('./develop-plan.cjs');
@@ -39,7 +40,7 @@ const { DeviceMonitor, discoverDevices } = require('./devices.cjs');
 const { renderName, needsCapture } = require('./renderer/naming.js');
 const { normalizeSettings } = require('./preferences.cjs');
 const { SettingsStore } = require('./settings.cjs');
-const { serverConfig, FolderRoots, allowedHost, createAuth, LOGIN_PAGE } = require('./server.cjs');
+const { serverConfig, FolderRoots, allowedHost, createAuth, loadPage, LOGIN_PAGE } = require('./server.cjs');
 const { ServerTrash } = require('./server-trash.cjs');
 const { exportContactSheet } = require('./contact-sheet.cjs');
 const { PrepareJobs } = require('./prepare.cjs');
@@ -86,6 +87,7 @@ async function start() {
   const trash = config?.trash ? new ServerTrash({ dir: config.trash, roots, days: config.trashDays }) : null;
   if (trash) await trash.init();
   const auth = serverMode ? await createAuth({ password: config.password, dataDir }) : null;
+  const page = serverMode ? await loadPage(rendererDir, RENDERER_FILES) : null;
   const token = randomBytes(24).toString('hex');
   const listeners = new Set();
   const send = (event, payload) => {
@@ -537,6 +539,7 @@ async function start() {
     finally { if (conflicts) fileRequests--; }
   };
 
+  const takesGzip = req => /\bgzip\b(?!\s*;\s*q=0(\.0*)?\s*(,|$))/i.test(req.headers['accept-encoding']);
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const [, route, ...rest] = url.pathname.split('/');
@@ -575,27 +578,30 @@ async function start() {
         const { method, params } = JSON.parse(body);
         let reply;
         try { reply = { ok: true, value: await call(method, params) ?? null }; } catch (error) { reply = { ok: false, error: error.message, ...(error.detail ? { errorDetail: error.detail } : {}) }; }
-        // Index replies would compete with photos on a slow link. A larger reply would hold up other requests while it is compressed.
-        const text = JSON.stringify(reply), pack = text.length > 1024 && text.length < 256 * 1024 && /\bgzip\b/.test(req.headers['accept-encoding']);
-        res.writeHead(200, { 'Content-Type': 'application/json', ...(pack ? { 'Content-Encoding': 'gzip' } : {}) }).end(pack ? gzipSync(text, { level: 1 }) : text); return;
+        // Uncompressed, index replies would compete with photos on a slow link and a long folder list would take seconds.
+        const data = Buffer.from(JSON.stringify(reply)), pack = data.length > 1024 && takesGzip(req);
+        // A long reply is compressed off the main thread, so other requests go on. Each chunk waits its turn behind image work, so they are large.
+        const packer = pack && data.length >= 256 * 1024 ? createGzip({ level: 1, chunkSize: 256 * 1024 }) : null, ready = pack && !packer ? gzipSync(data, { level: 1 }) : data;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...(pack ? { 'Content-Encoding': 'gzip' } : {}) });
+        if (packer) { pipeline(packer, res, () => {}); packer.end(data); } else res.end(ready);
+        return;
       }
       if (web && route === 'events' && authorized) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }); res.write(': ready\n\n');
         listeners.add(res); req.on('close', () => listeners.delete(res)); return;
       }
-      if (serverMode && authorized && route === 'server-config.js') {
-        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(`window.__PHOTOCULL_SERVER__=${JSON.stringify(methods['server-info']())};`); return;
-      }
       const name = web && req.method === 'GET' && rest.length === 0 ? route || 'index.html' : null;
-      if (name && RENDERER_FILES.has(name) && (authorized || !serverMode) && (name !== 'server.js' || serverMode)) {
-        let body = await fs.readFile(path.join(rendererDir, name));
-        // The page's CSP allows same-origin scripts only, so the server's settings arrive as one.
-        if (serverMode && name === 'index.html') body = body.toString().replace('<script src="bridge.js"></script>',
-          '<script src="server-config.js"></script><script src="bridge.js"></script><script src="server.js"></script>')
-          // On phones the page itself never zooms: a quick double tap on a button would zoom it with no way back,
-          // because the photo fills the screen and takes every gesture. Tap zooms the photo instead.
-          .replace('content="width=device-width, initial-scale=1"', 'content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"');
+      if (serverMode && authorized && (name === 'server-config.js' || page.files.has(name))) {
+        const script = { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' };
+        // The server was updated while this page was loading, so it starts over with the new files.
+        if (name !== 'index.html' && url.searchParams.get('v') !== page.version) { res.writeHead(200, script).end('location.reload();'); return; }
+        if (name === 'server-config.js') { res.writeHead(200, script).end(`window.__PHOTOCULL_SERVER__=${JSON.stringify(methods['server-info']())};`); return; }
+        const { headers, body, gzip } = page.files.get(name), pack = takesGzip(req), data = pack ? gzip : body;
+        if (headers.ETag && req.headers['if-none-match']?.includes(page.version)) { res.writeHead(304, headers).end(); return; }
+        res.writeHead(200, { ...headers, ...(pack ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': data.length }).end(data); return;
+      }
+      if (!serverMode && RENDERER_FILES.has(name) && name !== 'server.js') {
+        const body = await fs.readFile(path.join(rendererDir, name));
         res.writeHead(200, { 'Content-Type': RENDERER_FILES.get(name) + '; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(body); return;
       }

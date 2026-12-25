@@ -3,7 +3,9 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const net = require('node:net');
-const { createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
+const { promisify } = require('node:util');
+const gzip = promisify(require('node:zlib').gzip);
+const { createHash, createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
 const { RAW, SUPPORTED } = require('./library.cjs');
 const { mapLimit } = require('./queue.cjs');
 
@@ -121,6 +123,32 @@ async function createAuth({ password, dataDir }) {
   };
 }
 
+// The page's files, read and compressed once. index.html names the others by version, so a browser
+// can keep them and still never runs files of two versions together.
+async function loadPage(dir, types) {
+  const files = new Map(await Promise.all([...types.keys()].map(async name => [name, { body: await fs.readFile(path.join(dir, name)) }])));
+  const hash = createHash('sha256');
+  for (const [name, { body }] of files) hash.update(name).update(body);
+  const version = hash.digest('hex').slice(0, 16), index = files.get('index.html'), html = index.body.toString();
+  // Browsers do not look ahead for scripts past a policy in a meta tag, so it travels as a header.
+  const [meta, policy] = /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(html);
+  // The policy allows same-origin scripts only, so the server's settings arrive as one.
+  index.body = Buffer.from(html.replace(meta, '').replace('<script src="bridge.js"></script>',
+    '<script src="server-config.js"></script><script src="bridge.js"></script><script src="server.js"></script>')
+    .replace(/(src|href)="([\w-]+\.(?:js|css))"/g, `$1="$2?v=${version}"`)
+    // On phones the page itself never zooms: a quick double tap on a button would zoom it with no way back,
+    // because the photo fills the screen and takes every gesture. Tap zooms the photo instead.
+    .replace('content="width=device-width, initial-scale=1"', 'content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"'));
+  await Promise.all([...files].map(async ([name, file]) => {
+    file.gzip = await gzip(file.body, { level: 9 });
+    // Over plain HTTP a browser may ignore `immutable` and ask again on reload; the tag spares it the download.
+    file.headers = { 'Content-Type': types.get(name) + '; charset=utf-8', Vary: 'Accept-Encoding', ...(file === index
+      ? { 'Cache-Control': 'no-store', 'Content-Security-Policy': policy }
+      : { 'Cache-Control': 'private, max-age=31536000, immutable', ETag: `W/"${version}"` }) };
+  }));
+  return { version, files };
+}
+
 const LOGIN_PAGE = failed => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PhotoCull</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0f10;color:#e8e9ea;font:15px system-ui,sans-serif}
 form{display:grid;gap:12px;width:min(320px,86vw)}input,button{font:inherit;padding:11px 12px;border-radius:8px;border:1px solid #3f4246;background:#1b1c1e;color:inherit}
@@ -128,4 +156,4 @@ button{background:#e6e3da;color:#1d1e1f;border:0;font-weight:600}p{margin:0;colo
 <strong>PhotoCull</strong><input type="password" name="password" placeholder="Password" autofocus autocomplete="current-password" aria-label="Password">
 ${failed ? '<p>Wrong password.</p>' : ''}<button>Sign in</button></form></body></html>`;
 
-module.exports = { parseRoots, serverConfig, FolderRoots, allowedHost, createAuth, LOGIN_PAGE, inside };
+module.exports = { parseRoots, serverConfig, FolderRoots, allowedHost, createAuth, loadPage, LOGIN_PAGE, inside };
