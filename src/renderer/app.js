@@ -721,20 +721,26 @@ function thumbnail(item, container, { original = state.showOriginal, lazy = fals
   return image;
 }
 
+// The backend cancels the queued work of every photo left out of this report, so it names all thumbnails in shown views
+// and open dialogs. Finished ones count too: focus analysis may still be waiting for their previews.
+let reportedPhotos = '';
+const shownPhotos = () => [...new Set([...document.querySelectorAll('img[data-photo]:not([hidden] *, dialog:not([open]) *)')].map(image => image.dataset.photo))];
+function reportVisible(ids = shownPhotos()) {
+  if (!state.session) return;
+  reportedPhotos = ids.join();
+  void api.visible(state.session.id, ids).catch(() => {});
+}
 // Photos taken out of these lists never go back in, so their downloads end with them.
-const removedPhotos = new MutationObserver(records => {
+const photoLists = new MutationObserver(records => {
   for (const { removedNodes } of records) for (const node of removedNodes) {
     if (!node.isConnected) node.querySelectorAll?.('img').forEach(PhotoCullLoupe.stopLoading);
   }
+  // The grid and filmstrip report as they draw. Dialogs fill their list on opening and empty it on closing.
+  if (!records.some(({ target }) => target.closest('dialog'))) return;
+  const ids = shownPhotos();
+  if (ids.join() !== reportedPhotos) reportVisible(ids);
 });
-for (const id of ['grid-content', 'filmstrip', 'copy-photos', 'proposal-list', 'burst-changes', 'sheet-preview']) removedPhotos.observe($(id), { childList: true });
-// The backend cancels waiting previews of every photo not named here, so an open dialog's photos go first.
-let photosInView = [];
-function reportVisible(ids = photosInView) {
-  photosInView = ids;
-  const inDialog = [...document.querySelectorAll('dialog[open] img[data-photo]')].map(image => image.dataset.photo);
-  void api.visible(state.session.id, [...new Set([...inDialog, ...ids])].slice(0, 128)).catch(() => {});
-}
+for (const id of ['grid-content', 'filmstrip', 'copy-photos', 'proposal-list', 'burst-changes', 'sheet-preview']) photoLists.observe($(id), { childList: true });
 // The view on screen cancels previews only a hidden card waits for, so that card starts over when its view returns.
 function dropUnfinished(nodes) {
   for (const [id, node] of nodes) if (!node.querySelector('img').complete) { node.remove(); nodes.delete(id); }
@@ -750,7 +756,6 @@ function renderFilmstrip(items, index) {
   const strip = $('filmstrip'), previous = strip.querySelector('.current');
   items=stackItems(items);index=items.findIndex(i=>i.id===state.selected);
   const start = Math.max(0, index - 3), nearby = items.slice(start, Math.min(items.length, index + 5));
-  reportVisible(nearby.map(i => i.id));
   const nodes = nearby.map((item, i) => {
     let button = filmNodes.get(item.id);
     if (!button || button.dataset.revision !== String(state.previewRevision)) {
@@ -770,7 +775,7 @@ function renderFilmstrip(items, index) {
   if (changed) strip.replaceChildren(...nodes);
   if (changed || previous !== filmNodes.get(state.selected)) centerFilmstrip();
   const retained = new Set(nearby.map(item => item.id)); for (const id of filmNodes.keys()) if (!retained.has(id)) filmNodes.delete(id);
-
+  reportVisible();
 }
 
 function badgeRow(node, place) {
@@ -863,8 +868,8 @@ function renderGrid() {
     node.style.left = `${(i % columns) * width}px`; node.style.top = `${Math.floor(i / columns) * rowHeight}px`;
     node.style.width = `${width - 10}px`; node.style.height = `${rowHeight - 12}px`;
   }
-  reportVisible([...retained]);
   for (const [id, node] of gridNodes) { if (!retained.has(id)) { node.remove(); gridNodes.delete(id); } }
+  reportVisible();
 }
 
 let marquee = null, suppressGridClick = false, gridPointer = 'mouse';
@@ -1569,7 +1574,6 @@ function renderCopyPhotos() {
   $('copy-page').textContent = items.length ? `${formatCount(start + 1)}–${formatCount(Math.min(start + copyPageSize, items.length))} of ${formatCount(items.length)}` : '';
   $('copy-previous').disabled = start === 0;
   $('copy-next').disabled = start + copyPageSize >= items.length;
-  if ($('export-dialog').open) reportVisible();
 }
 $('copy-previous').onclick = () => { copyPage--; renderCopyPhotos(); };
 $('copy-next').onclick = () => { copyPage++; renderCopyPhotos(); };

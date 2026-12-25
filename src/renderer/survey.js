@@ -65,7 +65,7 @@
       this.hint.hidden = !this.pageNav.hidden;
       if (this.shortlist.length) return this.syncPage();
       const items=this.host.items(), available=new Set(items.map(item=>item.id));
-      if (!items.length) { this.root.hidden=true; return; }
+      if (!items.length) return this.sync(false);
       this.state.ids=this.state.ids.filter(id=>available.has(id));
       if(this.state.ids.length<2)this.state.ids=C.compareState(this.state.ids.length?this.state.ids:[items[0].id],items).ids;
       this.state.active=Math.min(this.state.active,Math.max(0,this.state.ids.length-1));
@@ -75,7 +75,7 @@
     syncPage() {
       const available = new Set(this.host.library().map(item => item.id));
       const ids = this.shortlist.filter(id => available.has(id));
-      if (!ids.length) { this.root.hidden = true; return; }
+      if (!ids.length) return this.sync(false);
       this.page = Math.min(this.page, Math.floor((ids.length - 1) / 4));
       const start = this.page * 4;
       this.state.ids = ids.slice(start, start + 4);
