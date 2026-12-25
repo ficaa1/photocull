@@ -130,6 +130,102 @@ test('preview pipeline orients JPEGs, reuses memory/disk, and invalidates edited
   ]);
 });
 
+// A camera JPEG: the photo with an MPF index (CIPA DC-007), then its smaller copies.
+function cameraJpeg(photo, previews, { little = true, gap = 700, trailing = 900, entry = {}, count } = {}) {
+  const exifEnd = 4 + photo.readUInt16BE(4), index = Buffer.alloc(34 + 16 * (previews.length + 1)), segment = Buffer.alloc(8 + index.length);
+  const u16 = (value, at) => little ? index.writeUInt16LE(value, at) : index.writeUInt16BE(value, at);
+  const u32 = (value, at) => little ? index.writeUInt32LE(value, at) : index.writeUInt32BE(value, at);
+  const photoEnd = photo.length + segment.length, images = [{ type: 0x20030000, size: photoEnd, offset: 0 }];
+  let end = photoEnd; const parts = [];
+  for (const { type = 0x010002, data } of previews) {
+    parts.push(Buffer.alloc(gap), data); images.push({ type, size: data.length, offset: end + gap - exifEnd - 8 }); end += gap + data.length;
+  }
+  Object.assign(images.at(-1), entry);
+  index.write(little ? 'II' : 'MM', 'latin1'); u16(42, 2); u32(8, 4); u16(2, 8);
+  u16(0xb001, 10); u16(4, 12); u32(1, 14); u32(images.length, 18);
+  u16(0xb002, 22); u16(7, 24); u32(count ?? images.length * 16, 26); u32(34, 30);
+  images.forEach(({ type, size, offset }, i) => { u32(type, 34 + i * 16); u32(size, 38 + i * 16); u32(offset, 42 + i * 16); });
+  segment.writeUInt16BE(0xffe2, 0); segment.writeUInt16BE(segment.length - 2, 2); segment.write('MPF\0', 4, 'latin1'); index.copy(segment, 8);
+  return Buffer.concat([photo.subarray(0, exifEnd), segment, photo.subarray(exifEnd), ...parts, Buffer.alloc(trailing)]);
+}
+
+test('JPEG thumbnails use the camera preview only while it still matches the photo', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-camera-preview-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const service = new PreviewService(path.join(root, 'cache')); t.after(() => service.close());
+  // The top half tells the photo (red) from its preview (green); the blue bottom half tells which way is up.
+  const picture = (width, height, top) => sharp({ create: { width, height, channels: 3, background: '#0000ff' } })
+    .composite([{ input: { create: { width, height: height / 2, channels: 3, background: top } }, left: 0, top: 0 }]);
+  const jpeg = async (image, { orientation = 1, colorSpace = 1 } = {}) => {
+    const bytes = await image.withExif({ IFD0: { Orientation: '1' }, IFD2: { ColorSpace: String(colorSpace) } }).jpeg().toBuffer();
+    bytes[bytes.indexOf(Buffer.from([0x12, 1, 3, 0, 1, 0, 0, 0])) + 8] = orientation; return bytes;
+  };
+  const photo = await jpeg(picture(1200, 800, '#ff0000')), turned = await jpeg(picture(1200, 800, '#ff0000'), { orientation: 6 });
+  const preview = await picture(600, 400, '#00ff00').jpeg().toBuffer(), small = await picture(240, 160, '#00ff00').jpeg().toBuffer();
+  const listed = [{ data: preview }], camera = cameraJpeg(photo, listed);
+  const at = async (bytes, x, y) => { const { data, info } = await sharp(bytes).raw().toBuffer({ resolveWithObject: true }); const p = (Math.floor(info.height * y) * info.width + Math.floor(info.width * x)) * 3; return ['red', 'green', 'blue'][[0, 1, 2].toSorted((a, b) => data[p + b] - data[p + a])[0]]; };
+  let id = 0;
+  const open = async bytes => { const file = path.join(root, `${++id}.jpg`); await fs.writeFile(file, bytes); return { id: String(id), path: file, fingerprint: 'one', raw: false }; };
+  const size = async bytes => { const { width, height } = await sharp(bytes).metadata(); return [width, height]; };
+
+  for (const [name, bytes] of Object.entries({
+    'little-endian index': camera,
+    'big-endian index': cameraJpeg(photo, listed, { little: false }),
+    'no padding': cameraJpeg(photo, listed, { gap: 0, trailing: 0 }),
+    'a smaller copy listed first': cameraJpeg(photo, [{ type: 0x010001, data: small }, ...listed]),
+    'half of the 1616 × 1080 Sony stores for 3:2': cameraJpeg(photo, [{ data: await picture(808, 540, '#00ff00').jpeg().toBuffer() }]),
+  })) {
+    const item = await open(bytes), thumb = await service.get(item, 'thumb');
+    assert.equal(await at(thumb, .5, .25), 'green', name); assert.equal(await at(thumb, .5, .75), 'blue', name);
+    assert.deepEqual(await size(thumb), [400, 267], name);
+    assert.equal(service.info(item, 'thumb').source, 'Original image');
+    for (const kind of ['preview', 'full']) assert.equal(await at(await service.get(item, kind), .5, .25), 'red', `${name}: ${kind} shows the photo`);
+    assert.deepEqual(await service.dimensions(item), { width: 1200, height: 800 });
+  }
+  // The preview's own orientation must not count: only the photo's does.
+  const upright = await service.get(await open(cameraJpeg(turned, [{ data: await jpeg(picture(600, 400, '#00ff00'), { orientation: 3 }) }])), 'thumb');
+  assert.deepEqual(await size(upright), [267, 400]);
+  assert.equal(await at(upright, .75, .5), 'green'); assert.equal(await at(upright, .25, .5), 'blue');
+
+  // An editor that copies the index but writes its own, shorter photo.
+  const exifEnd = 4 + photo.readUInt16BE(4), photoEnd = photo.length + 74, edited = await sharp(photo).keepExif().jpeg({ quality: 40, mozjpeg: true }).toBuffer();
+  const copied = Buffer.concat([camera.subarray(0, exifEnd + 74), edited.subarray(4 + edited.readUInt16BE(4))]);
+  assert.ok(copied.length < photoEnd);
+  const damaged = Buffer.from(preview); damaged.fill(0x55, preview.length - 300, preview.length - 2);
+  for (const [name, bytes] of Object.entries({
+    'no index': photo,
+    'an editor dropped the preview': copied,
+    'an editor moved the old preview': Buffer.concat([copied, camera.subarray(photoEnd)]),
+    'an editor kept the old preview in its place': Buffer.concat([copied, Buffer.alloc(photoEnd - copied.length), camera.subarray(photoEnd)]),
+    'cut off inside the preview': camera.subarray(0, camera.length - 1500),
+    'preview runs past the end of the file': cameraJpeg(photo, listed, { entry: { size: preview.length + 5000 } }),
+    'preview outside the file': cameraJpeg(photo, listed, { entry: { offset: 0xfffffff0 } }),
+    'preview starts inside the photo': cameraJpeg(photo, listed, { entry: { offset: photoEnd - 2 - preview.length - exifEnd - 8, size: 702 + 2 * preview.length } }),
+    'preview is not a JPEG': cameraJpeg(photo, [{ data: await picture(600, 400, '#00ff00').png().toBuffer() }]),
+    'preview larger than any camera writes': cameraJpeg(photo, listed, { entry: { size: 0xfffffff0 } }),
+    'more entries than the index can hold': cameraJpeg(photo, [{ type: 0x010001, data: small }], { count: 0xffffffff }),
+    'only a smaller copy': cameraJpeg(photo, [{ type: 0x010001, data: preview }]),
+    'preview below thumbnail size': cameraJpeg(photo, [{ data: small }]),
+    'preview with another shape': cameraJpeg(photo, [{ data: await picture(640, 360, '#00ff00').jpeg().toBuffer() }]),
+    'preview has damaged data': cameraJpeg(photo, [{ data: damaged }]),
+    'preview is cut short': cameraJpeg(photo, [{ data: preview.subarray(0, preview.length / 2) }]),
+    'Adobe RGB photo': cameraJpeg(await jpeg(picture(1200, 800, '#ff0000'), { colorSpace: 65535 }), listed),
+    'photo with a color profile': cameraJpeg(await jpeg(picture(1200, 800, '#ff0000').withIccProfile('p3')), listed),
+    'preview with a color profile': cameraJpeg(photo, [{ data: await picture(600, 400, '#00ff00').withIccProfile('p3').jpeg().toBuffer() }]),
+  })) {
+    const thumb = await service.get(await open(bytes), 'thumb');
+    assert.equal(await at(thumb, .5, .25), 'red', name); assert.deepEqual(await size(thumb), [400, 267], name);
+  }
+  // The file is replaced after its index was read.
+  const item = await open(camera), openFile = fs.open;
+  t.mock.method(fs, 'open', async (file, ...rest) => {
+    const handle = await openFile(file, ...rest);
+    if (file === item.path) { const read = handle.read.bind(handle); let first = true; handle.read = async (...args) => { if (!first) await fs.writeFile(item.path, edited); first = false; return read(...args); }; }
+    return handle;
+  });
+  assert.equal(await at(await service.get(item, 'thumb'), .5, .25), 'red', 'replaced while reading');
+});
+
 test('real camera RAW uses an embedded JPEG without touching source bytes', { skip: !process.env.PHOTOCULL_RAW_FIXTURE }, async t => {
   const { createHash } = require('node:crypto');
   const fixture = path.resolve(process.env.PHOTOCULL_RAW_FIXTURE);
