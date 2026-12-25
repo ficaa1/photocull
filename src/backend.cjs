@@ -29,6 +29,7 @@ const { gzipSync } = require('node:zlib');
 const { Library, photoPaths, inside } = require('./library.cjs');
 const { RecipeStore, planExport } = require('./develop.cjs');
 const { planTiffs, writableFolder } = require('./develop-plan.cjs');
+const { mapLimit } = require('./queue.cjs');
 const { PreviewService } = require('./previews.cjs');
 const { CullingService } = require('./culling.cjs');
 const { TransferService } = require('./transfer.cjs');
@@ -207,6 +208,25 @@ async function start() {
     }
     return answers;
   };
+  const allMetadata = answerMany('metadata');
+  // Reads several photos at once and answers for each one it started. A photo without a value needs ExifTool.
+  const firstMetadata = async (session, ids) => {
+    if (!Array.isArray(ids) || ids.length > 1000) throw new Error('Invalid photo selection.');
+    if (relocating) await relocating;
+    const answers = [], end = performance.now() + 100;
+    let bytes = 0;
+    await mapLimit(ids, 8, async id => {
+      if (answers.length && (bytes >= 64 * 1024 || performance.now() > end)) return;
+      library.get(session);
+      let timer;
+      const late = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      const value = await Promise.race([Promise.resolve().then(() => previews.firstMetadata(previewPhoto(library.item(session, id)))).catch(() => null), late]);
+      clearTimeout(timer);
+      const answer = value ? { id, value } : { id };
+      answers.push(answer); bytes += JSON.stringify(answer).length;
+    });
+    return answers;
+  };
   const methods = {
     'app-info': async () => ({ name: 'PhotoCull', version: require('../package.json').version, license: 'MIT',
       copyright: 'Copyright (C) 2026 Filip Biljic', notices: await fs.readFile(path.join(__dirname, '..', 'THIRD_PARTY_NOTICES.md'), 'utf8') }),
@@ -354,7 +374,7 @@ async function start() {
       return relocateFiles(session, ids, () => tether.movePhotos(action.shootId, session, ids, null, { direction, action }), { allowedRequests: 1 });
     },
     'metadata': (session, id, kind = 'preview') => previews.metadata(previewPhoto(library.item(session, id)), kind),
-    'metadata-many': answerMany('metadata'),
+    'metadata-many': (session, ids, first) => first ? firstMetadata(session, ids) : allMetadata(session, ids),
     // size: the photo's real oriented pixel size (or null), for loupe zoom percentages.
     'preview-status': async (session, id, kind = 'preview', original = false) => {
       const photo = library.item(session, id), item = original ? { ...photo, develop: null } : previewPhoto(photo);

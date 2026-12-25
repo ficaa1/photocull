@@ -12,6 +12,8 @@ const { DECODER_ID } = require('./raw-decoder.cjs');
 const { normalizeFocus, captureTime } = require('./renderer/culling.js');
 const displayPreview = require('./display-preview.cjs');
 const { orient } = displayPreview;
+const { readHeader, cameraKey } = require('./photo-header.cjs');
+const { randomUUID } = require('node:crypto');
 
 sharp.concurrency(1);
 sharp.cache({ memory: 48, files: 24, items: 64 });
@@ -25,6 +27,12 @@ const embeddedName = (key, tag) => `${key}.${tag}.embedded`;
 function touch(...files) {
   const now = new Date();
   for (const file of files) void fs.utimes(file, now, now).catch(() => {});
+}
+// A cached entry can always be read again, so it does not wait for the disk. One cut short by a crash is no longer JSON and is ignored.
+async function cacheWrite(file, data) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try { await fs.writeFile(temp, data, { flag: 'wx' }); await fs.rename(temp, file); }
+  catch (error) { await fs.rm(temp, { force: true }).catch(() => {}); throw error; }
 }
 function chooseCandidate(candidates, edge) {
   const sorted = candidates.toSorted((a, b) => Math.max(a.width, a.height) - Math.max(b.width, b.height));
@@ -402,18 +410,25 @@ class PreviewService {
     for (const kind of Object.keys(SIZES)) this.infoByKind.delete(`${item.id}:${kind}`);
     this.sourceInfo.delete(item.id);
   }
+  metadataFile(key) { return path.join(this.cacheDir, key + '.metadata-v6.json'); }
+  async savedMetadata(key) { try { return JSON.parse(await fs.readFile(this.metadataFile(key), 'utf8')); } catch { return null; } }
+  // What is known without ExifTool: the saved details, or provisional ones from the photo's own header. Null when only ExifTool can tell.
+  async firstMetadata(item) {
+    const saved = await this.savedMetadata(this.baseKey(item));
+    return saved ? { ...saved, ...this.info(item) } : readHeader(item.path);
+  }
   metadata(item, kind = 'preview') {
     const key = this.baseKey(item);
     if (!this.metadataJobs.has(key)) {
       const job = (async () => {
-        const file=path.join(this.cacheDir,key+'.metadata-v6.json');
-        try { return JSON.parse(await fs.readFile(file,'utf8')); } catch {}
+        const saved = await this.savedMetadata(key);
+        if (saved) return saved;
         const tags=await this.exif.readRaw(item.path, { readArgs: ['-fast', '-MIMEType', '-Error', '-Warning', '-Make', '-Model', '-SerialNumber', '-InternalSerialNumber', '-LensModel', '-LensID', '-FocalLength#', '-FocalLengthIn35mmFormat#', '-FocalLength35efl#', '-XMP-dc:Title', '-XMP-dc:Description', '-XMP-dc:Creator', '-XMP-dc:Rights', '-XMP-dc:Subject',
           '-IPTC:ObjectName', '-IPTC:Caption-Abstract', '-IPTC:By-line', '-IPTC:CopyrightNotice', '-IPTC:Keywords', '-Artist', '-ImageDescription', '-Copyright', '-FNumber', '-ExposureTime', '-ISO', '-Flash', '-FlashExposureComp', '-DateTimeOriginal', '-SubSecTimeOriginal', '-OffsetTimeOriginal', '-ImageWidth', '-ImageHeight', '-ExifImageWidth', '-ExifImageHeight', '-Orientation#', '-DefaultCropOrigin', '-DefaultCropSize', '-FocusLocation', '-FocusLocation2', '-FocusFrameSize#', '-FocalPlaneAFPoint*', '-AFPointsUsed', '-AFCoordinatesAvailable#', '-AFImageWidth', '-AFImageHeight', '-AFAreaXPosition*', '-AFAreaYPosition*', '-AFAreaWidth*', '-AFAreaHeight*', '-AFPointsInFocus', '-FocusPixel', '-AFPointSelected#', '-AFPointPosition#'] });
         const failure = tags.errors?.[0] || tags.warnings?.find(message => !/^\[minor\]/i.test(message));
         if (failure || !tags.MIMEType?.startsWith('image/')) throw new Error(failure || 'Could not read image metadata.');
         const focal = Number(tags.FocalLength);
-        const data={index:fromExif(tags),camera:[tags.Make,tags.Model].filter(Boolean).join(' '),cameraKey:[tags.Make,tags.Model,tags.SerialNumber || tags.InternalSerialNumber].filter(Boolean).join(':'),lens:tags.LensModel || (typeof tags.LensID === 'string' ? tags.LensID : ''),
+        const data={index:fromExif(tags),camera:[tags.Make,tags.Model].filter(Boolean).join(' '),cameraKey:cameraKey(tags),lens:tags.LensModel || (typeof tags.LensID === 'string' ? tags.LensID : ''),
           focalLength:Number.isFinite(focal) && focal > 0 ? `${Math.round(focal * 10) / 10} mm` : String(tags.FocalLength || ''),aperture:tags.FNumber ? `f/${tags.FNumber}` : '',shutter:String(tags.ExposureTime || ''),iso:tags.ISO || '',
           focalLength35mm: Number(tags.FocalLengthIn35mmFormat) || Number(tags.FocalLength35efl) || null,
           flash:String(tags.Flash || ''),
@@ -422,7 +437,7 @@ class PreviewService {
           captured:String(tags.DateTimeOriginal || ''),captureTime:captureTime(tags.DateTimeOriginal,tags.SubSecTimeOriginal),subsec:String(tags.SubSecTimeOriginal || ''),focus:normalizeFocus(tags),
           width:Number(tags.ExifImageWidth || tags.ImageWidth) || null,height:Number(tags.ExifImageHeight || tags.ImageHeight) || null,orientation:Number(tags.Orientation) || 1,
           source:item.raw ? 'Finding RAW preview' : 'Original image'};
-        await fs.mkdir(this.cacheDir,{recursive:true});await atomicWrite(file,JSON.stringify(data));return data;
+        await fs.mkdir(this.cacheDir,{recursive:true});await cacheWrite(this.metadataFile(key),JSON.stringify(data));return data;
       })();
       this.metadataJobs.set(key, job); job.catch(() => this.metadataJobs.delete(key));
       if (this.metadataJobs.size > 200) this.metadataJobs.delete(this.metadataJobs.keys().next().value);

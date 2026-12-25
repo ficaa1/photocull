@@ -685,9 +685,9 @@ async function loadMetadata(item) {
   try {
     const metadata = await api.metadata(sessionId,imageId,loupe.kind());
     if (state.session?.id === sessionId) {
-      const newlyIndexed = metadata.index && !culling.metadata.get(imageId)?.index;
+      const reindexed = JSON.stringify(culling.metadata.get(imageId)?.index) !== JSON.stringify(metadata.index);
       culling.metadata.set(imageId, metadata);
-      if (newlyIndexed && (state.query || Object.keys(state.metadataFilters).length || !filterPanel.hidden)) render();
+      if (reindexed && (state.query || Object.keys(state.metadataFilters).length || !filterPanel.hidden)) render();
       if (state.selected === imageId) renderIptc();
     }
     if (state.selected !== imageId || state.session.id !== sessionId || state.generation !== generation) return;
@@ -707,6 +707,8 @@ async function loadMetadata(item) {
 function thumbnail(item, container, { original = state.showOriginal, lazy = false } = {}) {
   const image = document.createElement('img');
   image.alt = ''; image.decoding = 'async';
+  // The browser loads only a few images at a time, and the photo on the stage goes first.
+  image.fetchPriority = 'low';
   image.onerror = () => {
     const note = document.createElement('span');
     note.className = 'thumbnail-error'; note.textContent = 'Preview unavailable';
@@ -1291,7 +1293,7 @@ function renderIndexStatus() {
   const run = metadataIndex;
   const active = !filterPanel.hidden || state.query || Object.keys(state.metadataFilters).length;
   status.hidden = !active || !run || run.session !== state.session || run.done && !run.failures;
-  if (!status.hidden) status.textContent = run.done ? `Metadata unavailable for ${quantity(run.failures, 'photo')}` : `Indexing metadata (${formatCount(run.processed)}/${formatCount(run.total)})…`;
+  if (!status.hidden) status.textContent = run.done ? `Metadata unavailable for ${quantity(run.failures, 'photo')}` : run.checked === run.total || run.processed < run.total ? `Indexing metadata (${formatCount(run.processed)}/${formatCount(run.total)})…` : `Checking metadata (${formatCount(run.checked)}/${formatCount(run.total)})…`;
 }
 function renderMetadataFilters() {
   renderIndexStatus();
@@ -2593,9 +2595,11 @@ const verifyLabel=workspaceNode('label',null,{class:'toggle-row'});verifyLabel.i
 
 $('copy-verify').onchange=()=>saveCopyDefaults();
 
+// Provisional details cover search, filters and bursts only, until ExifTool has read the photo.
+function fullMetadata(id) { const known = culling.metadata.get(id); return known && !known.provisional ? known : null; }
 async function cullingMetadata(id,session=state.session?.id) {
   if(!session)return null;
-  if(culling.metadata.has(id))return culling.metadata.get(id);
+  if(fullMetadata(id))return fullMetadata(id);
   if(culling.jobs.has(id))return culling.jobs.get(id);
   const job=api.metadata(session,id,'preview').then(metadata=>{if(state.session?.id===session && culling.jobs.get(id)===job){culling.metadata.set(id,metadata);if(state.selected===id)applyFocus();}return metadata;}).finally(()=>{if(culling.jobs.get(id)===job)culling.jobs.delete(id);});
   culling.jobs.set(id,job);return job;
@@ -2620,7 +2624,7 @@ async function zoomFocus() {
   else {if(!photoStage())setMode('review');loupe.view.set({mode:'ratio',percent:100},{centerOn:focus,animate:true});}
 }
 function regroupBursts() {
-  const groups = new Map();
+  const groups = new Map(), open = new Set(culling.bursts.filter(burst => culling.expanded.has(burst.id)).flatMap(burst => burst.ids));
   for (const item of state.session?.items || []) {
     if (item.trashed) continue;
     const folder = item.tetherFolder;
@@ -2629,6 +2633,8 @@ function regroupBursts() {
   }
   culling.bursts = [...groups.values()].flatMap(items => PhotoCullCulling.groupBursts(items, state.settings.burstGap || 1));
   culling.byId.clear();for(const burst of culling.bursts)for(const id of burst.ids)culling.byId.set(id,burst);
+  // Photos the user opened stay open when a correction divides their burst.
+  for (const burst of culling.bursts) if (burst.ids.some(id => open.has(id))) culling.expanded.add(burst.id);
 }
 function stackItems(items) {
   if (!culling.byId.size) return items;
@@ -2704,22 +2710,35 @@ async function indexPhotos({ ids, size = photosPerRequest, request, current, rec
 }
 function indexSessionMetadata(session, items) {
   if (metadataIndex?.session === session && (!metadataIndex.done || !metadataIndex.failures)) return metadataIndex.job;
-  const ids = items.map(item => item.id).filter(id => !culling.metadata.has(id));
-  const run = { session, total: items.length, processed: items.length - ids.length, failures: 0, done: false };
+  const ids = items.map(item => item.id).filter(id => !fullMetadata(id));
+  const run = { session, total: items.length, processed: items.length - ids.length, checked: items.length - ids.length, failures: 0, done: false };
   metadataIndex = run;
   const refresh = () => {
     regroupBursts(); render();
-    if (culling.running) setAnalysis(`Metadata ${formatCount(run.processed)}/${formatCount(run.total)}`, 'running');
+    if (culling.running) setAnalysis(run.checked === run.total || run.processed < run.total ? `Metadata ${formatCount(run.processed)}/${formatCount(run.total)}` : `Checking metadata ${formatCount(run.checked)}/${formatCount(run.total)}`, 'running');
   };
+  const current = () => state.session === session && metadataIndex === run;
+  const learn = (id, metadata) => { culling.metadata.set(id, metadata); if (state.selected === id) applyFocus(); };
   run.job = (async () => {
     if (!ids.length) refresh();
-    // The first photo goes alone, so the first result does not wait for others.
-    await indexPhotos({ ids, size: 1, refresh, request: (some, patience) => api.metadataMany(session.id, some, patience), current: () => state.session === session && metadataIndex === run,
-      receive: row => {
+    // The photos' own headers fill in search, filters and bursts at once. ExifTool then reads every photo and settles each value.
+    await indexPhotos({ ids, refresh, current, request: (some, patience) => api.metadataMany(session.id, some, patience, true),
+      receive: ({ id, value }) => {
+        if (!value) return;
         run.processed++;
-        if (culling.metadata.has(row.id)) return;
-        if ('error' in row) run.failures++;
-        else { culling.metadata.set(row.id, row.value); if (state.selected === row.id) applyFocus(); }
+        if (!value.provisional) run.checked++;
+        if (!culling.metadata.has(id)) learn(id, value);
+      } });
+    const unread = ids.filter(id => !fullMetadata(id)), known = new Set(unread.filter(id => culling.metadata.has(id)));
+    run.checked = run.total - unread.length; run.processed = run.checked + known.size;
+    // The first photo goes alone, so the first result does not wait for others.
+    await indexPhotos({ ids: [...unread.filter(id => !known.has(id)), ...known], size: 1, refresh, current, request: (some, patience) => api.metadataMany(session.id, some, patience),
+      receive: row => {
+        run.checked++;
+        if (!known.has(row.id)) run.processed++;
+        if (fullMetadata(row.id)) return;
+        if ('error' in row) { run.failures++; culling.metadata.delete(row.id); }
+        else learn(row.id, row.value);
       } });
     run.done = true;
     if (metadataIndex === run) renderIndexStatus();

@@ -173,11 +173,13 @@ test('one request answers for many photos, names each failure and leaves the res
   const call = async (...request) => (await post(...request)).json();
   const { value: session } = await call('scan', folder, false);
   const ids = [...session.items.map(item => item.id), 'deleted'];
-  const askAll = async method => {
+  const askAll = async (method, ...options) => {
     const replies = [];
-    for (let left = ids; left.length; left = left.slice(replies.at(-1).length)) replies.push((await call(method, session.id, left)).value);
+    for (let left = ids; left.length; left = left.slice(replies.at(-1).length)) replies.push((await call(method, session.id, left, ...options)).value);
     return replies;
   };
+  const inOrder = replies => replies.flat().sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+  const headers = inOrder(await askAll('metadata-many', true));
   assert.ok((await askAll('metadata-many'))[0].length < 13, 'the first reply does not wait for all the photos it could hold');
   // Preparation adds each photo's preview type to its metadata.
   while ((await call('prepare-status')).value[0].state !== 'done') await new Promise(resolve => setTimeout(resolve, 50));
@@ -185,6 +187,9 @@ test('one request answers for many photos, names each failure and leaves the res
   assert.equal((await post('metadata-many', session.id, long)).headers.get('content-encoding'), 'gzip', 'index replies leave a slow link to the photos');
   const indexed = await askAll('metadata-many');
   for (const reply of indexed) assert.ok(JSON.stringify(reply).length < 110 * 1024, 'long captions are spread over replies');
+  const settled = indexed.flat();
+  assert.deepEqual(headers.map(answer => [answer.id, answer.value?.index]), settled.map(answer => [answer.id, answer.value?.index]), 'headers alone give what ExifTool confirms, and nothing for a photo it cannot read');
+  assert.deepEqual(inOrder(await askAll('metadata-many', true)), settled.map(({ id, value }) => value ? { id, value } : { id }), 'saved details are not provisional');
   for (const [many, single] of [[indexed, 'metadata'], [await askAll('sharpness-many'), 'sharpness']]) {
     assert.deepEqual(many.flat().map(answer => answer.id), ids);
     for (const { id, ...answer } of many.flat()) {

@@ -39,14 +39,15 @@ async function main() {
     page.on('pageerror', e => errors.push(e.message));
     await page.locator('#empty-open').waitFor();
     await page.screenshot({ path: path.join(screenshots, 'photocull-empty.png') });
-    let releaseMetadata;
-    const hold = new Promise(resolve => { releaseMetadata = resolve; });
-    let indexRequests = 0, outage = 0;
+    let releaseMetadata, releaseExifTool;
+    const hold = new Promise(resolve => { releaseMetadata = resolve; }), holdExifTool = new Promise(resolve => { releaseExifTool = resolve; });
+    let indexRequests = 0;
+    const outages = { true: 0, false: 0 };
     await page.route('**/rpc*', async route => {
-      const method = route.request().postDataJSON()?.method;
-      if (method?.startsWith('metadata')) await hold;
+      const { method, params } = route.request().postDataJSON() || {}, headers = method === 'metadata-many' && params[2] === true;
+      if (method?.startsWith('metadata')) await (headers ? hold : holdExifTool);
       if (method === 'metadata-many') indexRequests++;
-      if (method === 'metadata-many' && outage < 2) await (outage++ ? route.fulfill({ status: 502, json: { message: 'Bad gateway' } }) : route.abort('connectionreset'));
+      if (method === 'metadata-many' && outages[headers] < 2) await (outages[headers]++ ? route.fulfill({ status: 502, json: { message: 'Bad gateway' } }) : route.abort('connectionreset'));
       else await route.continue();
     });
     await page.evaluate(folder => window.loadTestFolder(folder), photos);
@@ -58,7 +59,10 @@ async function main() {
     try {
       assert.equal(await page.locator('#view-count').textContent(), '0', 'unknown keywords cannot satisfy a negated query');
       assert.match(await page.locator('#metadata-index-status').textContent(), /Indexing metadata/);
-    } finally { releaseMetadata(); }
+      releaseMetadata();
+      await page.waitForFunction(() => document.querySelector('#view-count').textContent === '35');
+      assert.match(await page.locator('#metadata-index-status').textContent(), /^Indexing metadata \(36\//, 'headers answer the search, and photos only ExifTool can judge stay counted as open');
+    } finally { releaseMetadata(); releaseExifTool(); }
     await page.waitForFunction(() => {
       const status = document.querySelector('#metadata-index-status');
       return status.hidden || status.textContent.startsWith('Metadata unavailable');
