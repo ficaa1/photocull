@@ -718,8 +718,6 @@ async function loadMetadata(item) {
 function thumbnail(item, container, { original = state.showOriginal, lazy = false } = {}) {
   const image = document.createElement('img');
   image.alt = ''; image.decoding = 'async';
-  // The browser loads only a few images at a time, and the photo on the stage goes first.
-  image.fetchPriority = 'low';
   image.onerror = () => {
     const note = document.createElement('span');
     note.className = 'thumbnail-error'; note.textContent = 'Preview unavailable';
@@ -727,6 +725,8 @@ function thumbnail(item, container, { original = state.showOriginal, lazy = fals
     const card = container.closest('button');
     if (card) card.setAttribute('aria-description', [thumbStatus(item), note.textContent].filter(Boolean).join(' · '));
   };
+  // The browser loads only a few images at a time, and the photo on the stage goes first.
+  image.fetchPriority = 'low';
   if (lazy) image.loading = 'lazy';
   image.src = imageUrl(item, 'thumb', false, original);
   return image;
