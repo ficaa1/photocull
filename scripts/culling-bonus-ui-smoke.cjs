@@ -66,6 +66,16 @@ async function main() {
     assert.equal(await page.evaluate(()=>state.mode), 'review');
     assert.equal(await page.evaluate(()=>selection().length), 1);
     checks.push('Compare burst opens just the current stack without expanding it or selecting it for batch decisions');
+    assert.deepEqual(await page.evaluate(() => {
+      const items = state.session.items, saved = new Map(culling.metadata), opened = () => items.map(item => culling.expanded.has(culling.byId.get(item.id).id));
+      toggleBurst(culling.byId.get(items[0].id));
+      for (const { id } of items.slice(3)) culling.metadata.set(id, { ...saved.get(id), cameraKey: 'Sony:other' });
+      regroupBursts();
+      const result = { bursts: culling.bursts.map(burst => burst.ids.length), opened: opened() };
+      for (const [id, metadata] of saved) culling.metadata.set(id, metadata);
+      culling.expanded.clear(); regroupBursts(); render();
+      return result;
+    }), { bursts: [3, 3], opened: Array(6).fill(true) }, 'an opened burst stays open when it divides');
     await page.evaluate(async () => {syncSettings(await api.settings({burstGap:1})); render();});
     await page.locator('#search').fill('frame-2 OR frame-3 OR frame-4');
     await page.locator('#burst-context').click();

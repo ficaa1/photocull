@@ -51,11 +51,16 @@
     const ms=Date.UTC(...[Number(m[1]),Number(m[2])-1,...m.slice(3,7).map(Number)]);
     return Number.isFinite(ms) ? ms+Number('0.'+(fraction.match(/^\d+/)?.[0] || '0'))*1000 : null;
   }
+  // Details from a photo's header can lack the serial number, which must not split a burst until it is known.
+  function sameCamera(a, b) {
+    if (a.cameraKey === b.cameraKey) return true;
+    return !!(a.provisional || b.provisional) && (a.cameraKey.startsWith(b.cameraKey + ':') || b.cameraKey.startsWith(a.cameraKey + ':'));
+  }
   function groupBursts(items,gap=1) {
     const groups=[]; let group=[];
     for (const item of items) {
       const previous=group.at(-1),dt=previous && item.captureTime-previous.captureTime;
-      if (!previous || !Number.isFinite(item.captureTime) || !Number.isFinite(previous.captureTime) || !item.cameraKey || item.cameraKey!==previous.cameraKey || dt<0 || dt>gap*1000) { if(group.length>1)groups.push(group);group=[]; }
+      if (!previous || !Number.isFinite(item.captureTime) || !Number.isFinite(previous.captureTime) || !item.cameraKey || !previous.cameraKey || !sameCamera(item,previous) || dt<0 || dt>gap*1000) { if(group.length>1)groups.push(group);group=[]; }
       group.push(item);
     }
     if(group.length>1)groups.push(group);
