@@ -11,6 +11,7 @@ const { RawRenderCache } = require('./raw-cache.cjs');
 const { DECODER_ID } = require('./raw-decoder.cjs');
 const { normalizeFocus, captureTime } = require('./renderer/culling.js');
 const displayPreview = require('./display-preview.cjs');
+const { cameraPreview } = require('./camera-preview.cjs');
 const { orient } = displayPreview;
 
 sharp.concurrency(1);
@@ -356,7 +357,10 @@ class PreviewService {
         try {
           data = await this.passThrough(kind, selected);
           shared = item.raw && !!data;
-          if (!data) data = await displayPreview.encodeDisplayPreview(selected.file, { edge: SIZES[kind], quality: kind === 'thumb' ? 76 : 91, orientation: selected.info.orientation });
+          const encode = (source, options) => displayPreview.encodeDisplayPreview(source, { edge: SIZES[kind], quality: kind === 'thumb' ? 76 : 91, ...options });
+          const camera = kind === 'thumb' && selected.info.type === 'original' ? await cameraPreview(selected.file, SIZES.thumb) : null;
+          if (camera) data = await encode(camera.data, { orientation: camera.orientation, failOn: 'warning' }).catch(() => null);
+          if (!data) data = await encode(selected.file, { orientation: selected.info.orientation });
         }
         catch (error) {
           if (!item.raw || TRANSIENT.has(error.code)) throw error;
