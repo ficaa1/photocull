@@ -142,7 +142,7 @@ async function checkLargeGrid(page, folder, otherFolder) {
     return { cards: cards().length, missing: cards().filter(card => !card.querySelector('img').naturalWidth && !card.title.startsWith('zzz-')).map(card => card.title) };
   });
   // As in the desktop app, commands do not wait for the browser's image connections.
-  const command = async route => route.fulfill({ response: await route.fetch() }).catch(() => {});
+  const command = async route => { try { await route.fulfill({ response: await route.fetch() }); } catch { /* The page has closed. */ } };
   page.on('response', replied); await page.route('**/rpc*', command);
   try {
     await page.setViewportSize({ width: 2560, height: 1600 });
