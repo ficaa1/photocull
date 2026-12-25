@@ -303,31 +303,33 @@ function metadataRow(item, index = culling.metadata.get(item.id)?.index) {
   return row;
 }
 let compiledQuery, compiledFilters, matchMetadata;
-function matchesMetadata(item) {
+function matchesMetadata(item, keeps = onScreen) {
   if (compiledQuery !== state.query || compiledFilters !== state.metadataFilters) {
     compiledQuery = state.query; compiledFilters = state.metadataFilters;
     matchMetadata = state.query || Object.keys(compiledFilters).length ? PhotoCullMetadata.compile(state.query, compiledFilters) : null;
   }
   if (!matchMetadata) return true;
   if (matchMetadata(metadataRow(item))) { matched.details.set(item.id, culling.metadata.get(item.id)?.index); return true; }
-  return inHand(item.id) && matched.details.has(item.id) && matchMetadata(metadataRow(item, matched.details.get(item.id)));
+  return keeps(item.id) && matched.details.has(item.id) && matchMetadata(metadataRow(item, matched.details.get(item.id)));
 }
-// The details each photo in the view matched with. When they are corrected, a photo the user has in hand keeps its place by the old ones.
-let matched = { view: '', details: new Map() };
-function inHand(id) { return state.selected === id || state.marked.has(id) || state.mode === 'compare' && !!survey?.state.ids.includes(id); }
+// The details each photo in the view matched with. When they are corrected, a photo keeps its place by the old ones while the user has it in hand.
+// Only a new drawing of the view lets the others go, so between two of them every action works on the photos on screen.
+let matched = { view: '', details: new Map() }, drawn = new Set();
+function onScreen(id) { return drawn.has(id); }
+function inHand(id) { return state.selected === id || state.marked.has(id) || state.mode === 'compare' && !!survey && [...survey.state.ids, ...survey.shortlist].includes(id); }
 function viewedItems() {
   const items = state.session?.items ?? [], folder = tether?.viewedFolder();
   return folder ? items.filter(item => item.tetherFolder === folder) : items;
 }
-function matchesView(item) {
+function matchesView(item, keeps) {
   const match = state.filter === 'trash' ? item.trashed : !item.trashed && (state.filter === 'all' || state.filter === 'unreviewed' && !reviewed(item) ||
     state.filter === 'external' && item.externalEdit || state.filter === 'rated' && item.rating > 0 || item.flag === state.filter);
-  return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item);
+  return match && (!state.colorFilter || colorOf(item) === state.colorFilter) && matchesMetadata(item, keeps);
 }
-function filtered() {
+function filtered(keeps) {
   const view = viewKey();
   if (matched.view !== view) matched = { view, details: new Map() };
-  return viewedItems().filter(matchesView);
+  return viewedItems().filter(item => matchesView(item, keeps));
 }
 function imageUrl(item, kind = 'thumb', prefetch = false, original = state.showOriginal) {
   return api.imageUrl(state.session.id, item.id, kind, `&d=${item.developRevision || 0}&edit=${item.externalEdit ? 1 : 0}&v=${state.previewRevision}${original ? '&original=1' : ''}${item.contentRev ? `&cr=${item.contentRev}` : ''}${prefetch ? '&prefetch=1' : ''}`);
@@ -482,11 +484,11 @@ function render(reset = false) {
   $('original-toggle').textContent = state.showOriginal ? 'Show External edits (\\)' : 'Show originals (\\)';
   $('original-toggle').setAttribute('aria-pressed',String(state.showOriginal));
   // Navigation and preview preparation share the photo order until the next full render.
-  const items = filtered();
+  const items = filtered(inHand);
   displayedItems = items;
   $('start-slideshow').disabled = state.busy || state.deleting || !items.length;
   const visible = new Set(items.map(i => i.id)), hadMarked = state.marked.size > 0;
-  for (const id of matched.details.keys()) if (!visible.has(id)) matched.details.delete(id);
+  drawn = visible;
   state.marked = new Set([...state.marked].filter(id => visible.has(id)));
   if (!visible.has(state.selected)) state.selected = state.marked.values().next().value ?? items[0]?.id ?? null;
   if (hadMarked && state.selected) state.marked.add(state.selected);
@@ -883,7 +885,7 @@ function updateMarquee() {
   const y = Math.max(0, Math.min(viewport.clientHeight, drag.clientY - bounds.top)) + viewport.scrollTop;
   const left = Math.min(drag.startX, x), top = Math.min(drag.startY, y), right = Math.max(drag.startX, x), bottom = Math.max(drag.startY, y);
   Object.assign(drag.node.style, { left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px` });
-  const { columns, width, rowHeight } = gridLayout(), items = stackItems(filtered()), marked = new Set(drag.base);
+  const { columns, width, rowHeight } = gridLayout(), items = stackItems(displayedItems), marked = new Set(drag.base);
   let current = null;
   // Hit-test layout coordinates: most of the intersecting cards may not be mounted.
   const first = Math.max(0, Math.floor(top / rowHeight)) * columns;
@@ -936,7 +938,7 @@ function select(id, event = {}) {
   tether?.navigated();
   const wasMulti = state.marked.size > 1;
   if (event.shiftKey) {
-    const items = state.mode==='grid' ? stackItems(filtered()) : filtered(), anchor = items.findIndex(i => i.id === state.anchor), index = items.findIndex(i => i.id === id);
+    const items = state.mode==='grid' ? stackItems(displayedItems) : displayedItems, anchor = items.findIndex(i => i.id === state.anchor), index = items.findIndex(i => i.id === id);
     const start = anchor < 0 ? index : anchor;
     state.marked = new Set(items.slice(Math.min(start, index), Math.max(start, index) + 1).map(i => i.id));
     state.selected = id;

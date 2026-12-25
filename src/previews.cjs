@@ -12,7 +12,7 @@ const { DECODER_ID } = require('./raw-decoder.cjs');
 const { normalizeFocus, captureTime } = require('./renderer/culling.js');
 const displayPreview = require('./display-preview.cjs');
 const { orient } = displayPreview;
-const { readHeader, cameraKey } = require('./photo-header.cjs');
+const { HeaderReader, cameraKey } = require('./photo-header.cjs');
 const { randomUUID } = require('node:crypto');
 
 sharp.concurrency(1);
@@ -43,6 +43,7 @@ class PreviewService {
     rendering = 'missing', onState = () => {}, render, renderTimeoutMs = 45000, exif } = {}) {
     this.cacheDir = cacheDir; this.maxDiskBytes = maxDiskBytes; this.maxMemoryBytes = maxMemoryBytes;
     this.memory = new Map(); this.memoryBytes = 0;
+    this.headers = new HeaderReader();
     this.queue = new PriorityQueue(3); this.sources = new PriorityQueue(2);
     this.exif = exif || new ExifTool({ maxProcs: 2, taskTimeoutMillis: 15000 });
     this.suspendedHandoffs = new Set(); this.editorName = null; this.sourceInfo = new Map(); this.infoByKind = new Map(); this.states = new Map(); this.metadataJobs = new Map();
@@ -412,10 +413,11 @@ class PreviewService {
   }
   metadataFile(key) { return path.join(this.cacheDir, key + '.metadata-v6.json'); }
   async savedMetadata(key) { try { return JSON.parse(await fs.readFile(this.metadataFile(key), 'utf8')); } catch { return null; } }
-  // What is known without ExifTool: the saved details, or provisional ones from the photo's own header. Null when only ExifTool can tell.
-  async firstMetadata(item, tooLate) {
-    const saved = await this.savedMetadata(this.baseKey(item));
-    return saved ? { ...saved, ...this.info(item) } : readHeader(item.path, tooLate);
+  // What is known without ExifTool: the saved details, or provisional ones from the photo's own header. No value when only ExifTool can tell.
+  async firstMetadata(folder, items) {
+    const byId = new Map(items.map(item => [item.id, item]));
+    const answers = await this.headers.read(folder, items.map(item => item.path ? { id: item.id, file: item.path, saved: this.metadataFile(this.baseKey(item)) } : { id: item.id }));
+    return answers.map(({ id, value }) => !value ? { id } : { id, value: value.provisional ? value : { ...value, ...this.info(byId.get(id)) } });
   }
   metadata(item, kind = 'preview') {
     const key = this.baseKey(item);
@@ -482,7 +484,7 @@ class PreviewService {
     }
   }
   async close() {
-    this.closed = true; this.queue.cancelWhere(() => true);
+    this.closed = true; this.headers.close(); this.queue.cancelWhere(() => true);
     await this.renders.close();
     await Promise.allSettled([this.queue.idle(), this.sources.idle(), ...this.metadataJobs.values()]);
     await this.exif.end();

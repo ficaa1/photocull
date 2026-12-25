@@ -105,6 +105,21 @@ async function main() {
     assert.equal(await viewCount.textContent(), '0', 'a new search uses them for every photo');
 
     await reopen();
+    await page.locator('#search').fill('iso:100 OR DSC_000');
+    await card('DSC_0010').click();
+    await settle();
+    // A plain click draws nothing new, so the corrected photo is still on screen and actions count it.
+    await card('DSC_0007').click(); await card('DSC_0010').click({ modifiers: ['Shift'] });
+    assert.deepEqual(await page.evaluate(() => selection().map(item => item.name)), ['DSC_0007.jpg', 'DSC_0008.jpg', 'DSC_0009.jpg', 'DSC_0010.jpg'], 'a range takes in every photo on screen');
+    await card('DSC_0010').click(); await page.keyboard.press('x');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1' && !state.pendingSaves);
+    await card('DSC_0008').click({ modifiers: ['Control'] }); await card('DSC_0009').click();
+    assert.equal(await card('DSC_0010').count(), 0, 'it leaves with the next drawing');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '0');
+    assert.equal(await page.evaluate(() => photo().name), 'DSC_0010.jpg', 'undo goes back to it');
+
+    await reopen();
     await card('DSC_0012').click(); await page.keyboard.press('c');
     await settle();
     assert.deepEqual(await page.locator('.compare-photo img').evaluateAll(images => images.map(image => image.alt)), ['DSC_0012.jpg', 'DSC_0014.jpg'], 'compared photos stay side by side');

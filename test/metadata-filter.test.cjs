@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { closeSync, constants, openSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
@@ -63,6 +65,7 @@ test('a photo header gives the details ExifTool settles on, or none at all', { t
   const left = { artists: { ...camera, Artist: 'Ana; Bo' }, iptc: { ...camera, 'IPTC:Keywords': ['dance'] }, padded: { ...camera, 'XMP-dc:Title': ' title ' }, 'xmp-date': { ...camera, DateTimeOriginal: null, 'XMP-photoshop:DateCreated': '2026:01:02 03:04:05' },
     'thumbnail': { ...camera, Artist: null, 'IFD1:Artist': 'Ana' }, 'other.arw': { ...camera, Make: 'OTHER' } };
   const item = name => ({ id: name, path: path.join(root, name.endsWith('.arw') ? name : name + '.jpg'), fingerprint: '1' });
+  const folder = {}, fromHeader = async item => (await service.firstMetadata(folder, [item]))[0].value ?? null;
   await Promise.all(Object.entries({ ...answered, ...left }).flatMap(([name, tags]) => ['II', 'MM'].map(async order => {
     const photo = item(`${order}-${name}`), raw = name.endsWith('.arw');
     await fs.writeFile(photo.path, raw ? tiff : jpeg);
@@ -73,31 +76,42 @@ test('a photo header gives the details ExifTool settles on, or none at all', { t
     await service.exif.write(raw ? photo.path + '.tif' : photo.path, known, ['-overwrite_original', '-exifbyteorder=' + order]);
     if (raw) await fs.rename(photo.path + '.tif', photo.path);
   })));
-  const { index, captureTime, cameraKey, provisional } = await service.firstMetadata(item('II-full'));
+  const { index, captureTime, cameraKey, provisional } = await fromHeader(item('II-full'));
   assert.deepEqual({ index, captureTime, cameraKey, provisional }, { provisional: true, captureTime: Date.UTC(2026, 10, 3, 18, 5, 0, 250), cameraKey: 'SONY:ILCE-7CM2:0042',
     index: { camera: 'ILCE-7CM2', lens: 'FE 35mm F1.8', iso: 640, focal: 35, f: 1.8, shutter: 0.004, orient: 'portrait', date: '2026-11-03',
       embedded: { title: 'Čas & <more>', caption: '', creator: 'Ana', copyright: '© Ana', keywords: ['dance'] } } });
   for (const name of Object.keys(answered).flatMap(name => ['II-' + name, 'MM-' + name])) {
-    const first = await service.firstMetadata(item(name)), full = await service.metadata(item(name));
+    const first = await fromHeader(item(name)), full = await service.metadata(item(name));
     assert.ok(first?.provisional, name + ' is answered from its header');
     assert.deepEqual([first.index, first.captureTime, first.cameraKey], [full.index, full.captureTime, full.cameraKey], name);
   }
-  for (const name of Object.keys(left).flatMap(name => ['II-' + name, 'MM-' + name])) assert.equal(await service.firstMetadata(item(name)), null, name + ' is left to ExifTool');
+  for (const name of Object.keys(left).flatMap(name => ['II-' + name, 'MM-' + name])) assert.equal(await fromHeader(item(name)), null, name + ' is left to ExifTool');
   const good = await fs.readFile(item('II-full').path), damaged = { empty: Buffer.alloc(0), text: Buffer.from('not a photo'), cut: good.subarray(0, 300), garbage: Buffer.concat([Buffer.from('garbage'), good]), 'bad-offset': Buffer.from(good) };
   // Software, which the reader itself does not use.
   damaged['bad-offset'].writeUInt32LE(0x7fffffff, good.indexOf(Buffer.from([0x31, 0x01, 0x02, 0x00])) + 8);
-  for (const [name, bytes] of Object.entries(damaged)) { await fs.writeFile(item(name).path, bytes); assert.equal(await service.firstMetadata(item(name)), null, name + ' is left to ExifTool'); }
+  for (const [name, bytes] of Object.entries(damaged)) { await fs.writeFile(item(name).path, bytes); assert.equal(await fromHeader(item(name)), null, name + ' is left to ExifTool'); }
 
   if (process.platform === 'linux') {
     const open = await Promise.all((await fs.readdir('/proc/self/fd')).map(fd => fs.readlink('/proc/self/fd/' + fd).catch(() => '')));
     assert.deepEqual(open.filter(file => file.endsWith('.jpg') || file.endsWith('.arw')), [], 'every photo is closed again');
   }
 
+  if (process.platform !== 'win32') {
+    // Opening a pipe for reading waits for a writer, so these keep all of Node's file threads busy, as image work does.
+    const pipes = Array.from({ length: 8 }, (_, i) => path.join(root, 'pipe-' + i));
+    for (const pipe of pipes) execFileSync('mkfifo', [pipe]);
+    await fs.copyFile(item('II-full').path, item('unread').path);
+    const busy = pipes.map(pipe => fs.open(pipe).then(handle => handle.close()));
+    try { assert.ok((await fromHeader(item('unread')))?.provisional, 'a busy computer is not taken for a slow drive'); }
+    finally { for (const pipe of pipes) for (let done = false; !done;) { try { closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK)); done = true; } catch { await new Promise(resolve => setTimeout(resolve, 5)); } } }
+    await Promise.all(busy);
+  }
+
   const saved = path.join(root, 'cache', service.baseKey(item('II-full')) + '.metadata-v6.json'), entry = await fs.readFile(saved);
   for (const broken of [Buffer.alloc(0), Buffer.alloc(entry.length), entry.subarray(0, -1)]) {
     await fs.writeFile(saved, broken); service.metadataJobs.clear();
     const old = saved + '.old'; await fs.rm(old, { force: true }); await fs.link(saved, old);
-    assert.equal((await service.firstMetadata(item('II-full'))).provisional, true, 'an entry cut short by a crash is not used');
+    assert.equal((await fromHeader(item('II-full'))).provisional, true, 'an entry cut short by a crash is not used');
     await service.metadata(item('II-full'));
     assert.deepEqual(await fs.readFile(saved), entry, 'and is replaced');
     assert.deepEqual(await fs.readFile(old), Buffer.from(broken), 'by another file, so no reader ever finds half an entry');
