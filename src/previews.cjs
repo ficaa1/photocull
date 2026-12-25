@@ -91,8 +91,10 @@ class PreviewService {
     if (value === 'off') this.renders.queue.cancelWhere(() => true);
   }
   focus(items) {
-    this.focusIds = new Set(items.map(i => i.id));
+    this.focusIds = new Set(items.map(i => i.id)); this.onScreen = items[0]?.id;
     const keep = new Set([...this.presenting.keys(), ...this.focusIds]);
+    // A browser keeps the look-ahead request of a photo it has reached, so nothing else says that it is urgent now.
+    this.queue.raise(job => job.key.split(':')[1] === this.onScreen, 100);
     this.queue.cancelWhere(job => !job.key.startsWith('thumb:') && !keep.has(job.key.split(':')[1]));
     this.renders.cancelObsolete(new Set([...keep, ...this.visibleIds]));
   }
@@ -334,18 +336,18 @@ class PreviewService {
   }
   // Screen sizes come from the finished 2560 px preview, which settles color, orientation, the RAW source and errors.
   async scaled(item, kind, priority) {
-    const stored = await this.stored(item, kind); if (stored) return stored;
+    const stored = await this.stored(item, kind); if (stored && await sharp(stored).metadata().catch(() => null)) return stored;
     const key = this.key(item, kind), revision = this.revision, itemRevision = this.itemRevisions.get(item.id) || 0;
     const current = () => revision === this.revision && itemRevision === (this.itemRevisions.get(item.id) || 0);
     // Waiting inside a queue job could fill every slot with jobs that wait for each other.
     const preview = await this.get(item, 'preview', priority), info = this.memory.get(this.key(item, 'preview'))?.info;
-    return this.queue.add(`${kind}:${item.schedulingId || item.id}:${key}`, priority, async () => {
+    return this.queue.add(`${kind}:${item.schedulingId || item.id}:${key}`, item.id === this.onScreen ? 100 : priority, async () => {
       const { width, height } = await sharp(preview).metadata();
       if (Math.max(width, height) <= SIZES[kind]) return preview;
       const data = await displayPreview.encodeDisplayPreview(preview, { edge: SIZES[kind], quality: 80 });
       if (current() && info) {
         const file = path.join(this.cacheDir, key + '.jpg');
-        await atomicWrite(file, data); await atomicWrite(file + '.json', JSON.stringify(info));
+        try { await atomicWrite(file, data); await atomicWrite(file + '.json', JSON.stringify(info)); } catch { /* Not kept, but still shown. */ }
         this.remember(key, data, info); this.setInfo(item, kind, info);
       }
       this.stats.generated++; void this.prune().catch(() => {}); return data;

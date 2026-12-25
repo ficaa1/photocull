@@ -26,6 +26,7 @@
   const AHEAD = 5, BEHIND = 1;
   const RAPID_MS = 250, SETTLE_MS = 120;
   const PREFETCH_LIMIT = 2;
+  const STALL_MS = 15000;
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const longEdge = size => size ? Math.max(size.width || 0, size.height || 0) : 0;
   const cropSettings = settings => settings?.crop ? { crop: settings.crop, orientation: settings.orientation } : null;
@@ -92,6 +93,8 @@
       this.limit = limit; this.onLoad = onLoad; this.createImage = createImage;
       this.queue = []; this.active = new Map();
     }
+    // Lets running downloads finish and starts no others.
+    hold() { this.queue = []; }
     // Hands over a download that is under way.
     take(key) { const image = this.active.get(key); this.active.delete(key); return image; }
     set(jobs) {
@@ -180,14 +183,15 @@
         return;
       }
       const want = this.want(), stamp = `${ctx.session.id}:${item.id}:${want}:${ctx.revision}`;
-      if (target.dataset.stamp === stamp && (target.dataset.complete || Number(target.dataset.generation) === this.generation)) { this.renderControls(); this.renderNavigator(); return; }
+      const settled = target.dataset.complete ? this.choose(item).adequate : Number(target.dataset.generation) === this.generation;
+      if (target.dataset.stamp === stamp && settled) { this.renderControls(); this.renderNavigator(); return; }
       const generation = ++this.generation;
       target.dataset.generation = generation; target.dataset.stamp = stamp; delete target.dataset.complete;
       clearTimeout(this.timer);
       target.alt = item.name;
       this.el.error.hidden = true; this.el.retry.hidden = true;
       if (changed) this.el.previewSource.textContent = item.raw ? 'Finding RAW preview…' : 'Original image';
-      const choice = chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want());
+      const choice = this.choose(item);
       if (choice.show) this.display(item, choice.show);
       else if (changed) { target.removeAttribute('src'); this.view.setVisible(false); }
       this.renderControls(); this.renderNavigator();
@@ -197,9 +201,9 @@
       if (!choice.show && !this.has(item.id, 'thumb')) this.load(item, 'thumb');
       const fetch = () => {
         if (generation !== this.generation || target.dataset.complete) return;
-        this.load(item, want);
-        // Zooming into a screen size: the 2560 px preview brings detail long before the full image.
-        if (this.shown?.kind in SCREEN_SIZES && KIND_RANK[want] > KIND_RANK.preview) this.load(item, 'preview');
+        // On a slow link the 2560 px preview brings detail long before the full image, so it goes first.
+        const previewFirst = this.handheld && KIND_RANK[want] > KIND_RANK.preview && !this.hasAtLeast(item.id, 'preview');
+        this.load(item, previewFirst ? 'preview' : want);
       };
       // Held arrow keys: show what is cached at once, but only start
       // generating this photo's preview once it has stayed for SETTLE_MS.
@@ -216,21 +220,32 @@
       const ahead = this.remote && this.prefetcher.take(key), image = ahead || this.createImage();
       const job = { key, id: item.id, image, tentative: probe || !!ahead, wanted: !probe };
       const url = ahead ? ahead.getAttribute('src') : this.imageUrl(item, kind, extra);
+      const settle = () => { this.inflight.delete(job); clearTimeout(job.timer); };
+      const thenFull = () => { if (this.handheld && kind === 'preview' && this.item?.id === item.id && !this.el.image.dataset.complete && KIND_RANK[this.want()] > KIND_RANK.preview) this.load(item, this.want()); };
       this.inflight.add(job);
       image.onload = async () => {
-        this.inflight.delete(job);
+        settle();
         // Decode before swapping so a large image never flashes blank.
         if (job.wanted && this.item?.id === item.id && image.decode) { try { await image.decode(); } catch { /* Shown undecoded. */ } }
         if(this.context().revision!==revision || this.context().session?.id!==session)return;
         this.store(item.id, { kind, url, width: image.naturalWidth, height: image.naturalHeight });
         this.offer(item);
+        // A thumbnail can reveal a shape that needs another size.
+        if (this.item?.id === item.id && !this.el.image.dataset.complete) this.refresh();
+        thenFull();
       };
       image.onerror = () => {
-        this.inflight.delete(job);
-        if (job.tentative) { if (job.wanted) this.load(item, kind); return; }
+        settle(); thenFull();
         if (kind === 'thumb' || this.item?.id !== item.id || this.el.image.dataset.complete || this.want() !== kind) return;
-        this.failed(item);
+        if (!job.tentative) this.failed(item);
+        else if (job.wanted) this.load(item, kind);
       };
+      // A connection can die without an error. Larger images may just be slow, and a preview stands in for them.
+      if (job.tentative && KIND_RANK[kind] <= KIND_RANK.preview) job.timer = setTimeout(() => {
+        if (!job.wanted || !this.inflight.delete(job)) return;
+        image.onload = image.onerror = null; image.removeAttribute?.('src');
+        this.load(item, kind);
+      }, STALL_MS);
       if (!ahead) image.src = url;
     }
     // Stops loading photos that are no longer shown (prefetching continues separately).
@@ -297,10 +312,11 @@
     showsDeveloped(id) { return this.item?.id === id && this.shown?.info?.type === 'developed'; }
     hasAtLeast(id, kind) { return this.repList(id).some(rep => KIND_RANK[rep.kind] >= KIND_RANK[kind]); }
     repList(id) { return [...(this.reps.get(id)?.values() ?? [])]; }
+    choose(item) { return chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want()); }
     offer(item) {
       if (this.item?.id !== item.id || this.speedFrame) return;
       this.updateSource();
-      const choice = chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want());
+      const choice = this.choose(item);
       if (choice.show && choice.show !== this.shown) this.display(item, choice.show);
       if (choice.adequate && !this.el.image.dataset.complete) this.complete(item);
     }
@@ -407,15 +423,15 @@
     prepare(ctx, item) {
       const items = ctx.items || [], index = items.findIndex(i => i.id === item.id);
       if (index < 0 || ctx.mode !== 'review') { this.prefetcher.set([]); return; }
+      // Zoom carries over to the next photo, but larger neighbors must not slow down the image being zoomed.
+      if (this.handheld && this.zoomed && !this.el.image.dataset.complete) { this.prefetcher.hold(); return; }
       const order = prepareAhead(items.length, index, this.direction).map(i => items[i]);
       const jobs = [];
       if (KIND_RANK[this.want()] > KIND_RANK.preview && this.el.image.dataset.complete && order[0]) {
         jobs.push({ item: order[0], kind: order[0].raw ? 'large' : 'full' });
       }
       if (this.handheld) this.requestDims(ctx, item, order.map(i => i.id));
-      // Zoom carries over to the next photo, but larger neighbors must not slow down the image being zoomed.
-      const zoomed = this.zoomed && this.el.image.dataset.complete;
-      for (const neighbor of order) jobs.push({ item: neighbor, kind: zoomed ? 'preview' : this.fitKind(neighbor) });
+      for (const neighbor of order) jobs.push({ item: neighbor, kind: this.zoomed ? 'preview' : this.fitKind(neighbor) });
       this.prefetcher.set(jobs.filter(job => !this.hasAtLeast(job.item.id, job.kind))
         .map((job, rank) => ({ ...job, key: `${job.item.id}:${job.kind}`, url: this.imageUrl(job.item, job.kind, `&prefetch=${rank + 1}`) })));
       const keep = new Set([item.id, ...order.map(i => i.id)]);
@@ -571,7 +587,7 @@
     clear() { this.generation++; this.el.image.dataset.stamp = ''; this.renderNavigator(); }
   }
 
-  const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, PREVIEW_EDGE, SCREEN_SIZES, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
+  const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, STALL_MS, PREVIEW_EDGE, SCREEN_SIZES, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
     formatPercent, keyAction, Prefetcher, Loupe, create: options => new Loupe(options) };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoCullLoupe = api;
