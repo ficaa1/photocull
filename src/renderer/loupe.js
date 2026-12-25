@@ -10,16 +10,19 @@
 //     pointer; two-finger scroll pans.
 //   - A navigator mini-map; zoom level and position carry over to the next photo.
 // It also decides which representation to load: the thumbnail (400 px), the
-// fit preview (2560 px) or the full-size image. Anything already loaded that is
-// at least as large as the drawn size is reused (scaled down, never up), the
-// best available one stands in while a larger one loads, fit previews are
-// prepared ahead in the direction of travel, and while arrow keys are held the
-// expensive request for each passing photo waits until it has been shown
-// briefly.
+// fit preview (2560 px, or a screen size on a phone or tablet) or the
+// full-size image. Anything already loaded that is at least as large as the
+// drawn size is reused (scaled down, never up), the best available one stands
+// in while a larger one loads, fit previews are prepared ahead in the direction
+// of travel, and while arrow keys are held the expensive request for each
+// passing photo waits until it has been shown briefly.
 (function (root) {
   const View = typeof module !== 'undefined' && module.exports ? require('./image-view.js') : root.PhotoCullView;
-  const KIND_RANK = { thumb: 0, preview: 1, large: 2, full: 3 };
+  // 1440 px covers a landscape photo on a phone; 2048 px a portrait photo on a tall phone, and most tablets.
+  const SCREEN_SIZES = { preview1440: 1440, preview2048: 2048 };
   const PREVIEW_EDGE = 2560;
+  const KIND_RANK = Object.fromEntries(['thumb', ...Object.keys(SCREEN_SIZES), 'preview', 'large', 'full'].map((kind, rank) => [kind, rank]));
+  const TYPICAL_PHOTO = { width: 6000, height: 4000 };
   const AHEAD = 5, BEHIND = 1;
   const RAPID_MS = 250, SETTLE_MS = 120;
   const PREFETCH_LIMIT = 2;
@@ -42,8 +45,10 @@
   // tapped quickly.
   const isRapid = (now, lastChange, rapidMs = RAPID_MS) => now - lastChange < rapidMs;
   // Large displays and look-ahead can use the best camera JPEG without developing a RAW for zoom.
-  function neededKind(edge, item, mode) {
-    if (edge <= PREVIEW_EDGE) return 'preview';
+  // handheld: a phone or tablet on a network, where the smallest size that fills the screen arrives soonest.
+  // A chosen ratio skips those, or a pinch would download every size it passes.
+  function neededKind(edge, item, mode, handheld = false) {
+    if (edge <= PREVIEW_EDGE) return handheld && mode !== 'ratio' && Object.keys(SCREEN_SIZES).find(kind => edge <= SCREEN_SIZES[kind]) || 'preview';
     return item?.raw && mode !== 'ratio' ? 'large' : 'full';
   }
   // Picks what to draw for `needed` device pixels on the long edge, where
@@ -87,6 +92,8 @@
       this.limit = limit; this.onLoad = onLoad; this.createImage = createImage;
       this.queue = []; this.active = new Map();
     }
+    // Hands over a download that is under way.
+    take(key) { const image = this.active.get(key); this.active.delete(key); return image; }
     set(jobs) {
       const wanted = new Set(jobs.map(job => job.key));
       for (const [key, image] of this.active) {
@@ -135,6 +142,8 @@
       this.bindControls(); this.bindNavigator();
     }
     get zoomed() { return this.view.zoomed; }
+    get remote() { return !!this.api.server; }
+    get handheld() { return this.remote && matchMedia('(pointer: coarse)').matches; }
     // The representation kind the inspector should describe.
     kind() { return this.shown && this.shown.kind !== 'thumb' ? this.shown.kind : this.want(); }
 
@@ -186,7 +195,12 @@
       this.el.loading.hidden = false;
       this.el.loading.textContent = want === 'full' ? 'Loading full image…' : 'Loading preview…';
       if (!choice.show && !this.has(item.id, 'thumb')) this.load(item, 'thumb');
-      const fetch = () => { if (generation === this.generation && !target.dataset.complete) this.load(item, want); };
+      const fetch = () => {
+        if (generation !== this.generation || target.dataset.complete) return;
+        this.load(item, want);
+        // Zooming into a screen size: the 2560 px preview brings detail long before the full image.
+        if (this.shown?.kind in SCREEN_SIZES && KIND_RANK[want] > KIND_RANK.preview) this.load(item, 'preview');
+      };
       // Held arrow keys: show what is cached at once, but only start
       // generating this photo's preview once it has stayed for SETTLE_MS.
       if (changed && this.rapid && performance.now() - this.lastChange < RAPID_MS) { this.load(item, want, '&cached=1', true); this.timer = setTimeout(fetch, SETTLE_MS); }
@@ -194,27 +208,30 @@
       this.prepare(ctx, item);
     }
     refresh() { if (this.item && this.context().mode === 'review') { this.show(this.item); this.offer(this.item); } }
+    // Across a network, a look-ahead or cached-only download already under way is kept; if it fails, the photo is asked for again.
     load(item, kind, extra = '', probe = false) {
-      const key = `${item.id}:${kind}${probe ? ':probe' : ''}`;
-      for (const job of this.inflight) if (job.key === key) return;
+      const key = `${item.id}:${kind}${probe && !this.remote ? ':probe' : ''}`;
+      for (const job of this.inflight) if (job.key === key) { job.wanted ||= !probe; return; }
       const revision=this.context().revision, session=this.context().session?.id;
-      const image = this.createImage(), job = { key, id: item.id, image };
-      const url = this.imageUrl(item, kind, extra);
+      const ahead = this.remote && this.prefetcher.take(key), image = ahead || this.createImage();
+      const job = { key, id: item.id, image, tentative: probe || !!ahead, wanted: !probe };
+      const url = ahead ? ahead.getAttribute('src') : this.imageUrl(item, kind, extra);
       this.inflight.add(job);
       image.onload = async () => {
         this.inflight.delete(job);
         // Decode before swapping so a large image never flashes blank.
-        if (!probe && this.item?.id === item.id && image.decode) { try { await image.decode(); } catch { /* Shown undecoded. */ } }
+        if (job.wanted && this.item?.id === item.id && image.decode) { try { await image.decode(); } catch { /* Shown undecoded. */ } }
         if(this.context().revision!==revision || this.context().session?.id!==session)return;
         this.store(item.id, { kind, url, width: image.naturalWidth, height: image.naturalHeight });
         this.offer(item);
       };
       image.onerror = () => {
         this.inflight.delete(job);
-        if (probe || kind === 'thumb' || this.item?.id !== item.id || this.el.image.dataset.complete || this.want() !== kind) return;
+        if (job.tentative) { if (job.wanted) this.load(item, kind); return; }
+        if (kind === 'thumb' || this.item?.id !== item.id || this.el.image.dataset.complete || this.want() !== kind) return;
         this.failed(item);
       };
-      image.src = url;
+      if (!ahead) image.src = url;
     }
     // Stops loading photos that are no longer shown (prefetching continues separately).
     abandon(id) {
@@ -346,16 +363,18 @@
     // Real photo size from the backend (preview-status reports it), for this
     // photo and the next one, unless a loaded full-size image is larger (some
     // RAW renders include a few extra edge pixels).
-    requestDims(ctx, item) {
+    requestDims(ctx, item, ids = [item.id, this.ahead[0]]) {
       const session = ctx.session.id;
-      for (const id of [item.id, this.ahead[0]]) {
+      for (const id of ids) {
         if (!id || this.dims.has(id) || this.dimRequests.has(id)) continue;
+        if (this.handheld && id !== item.id && this.dimRequests.size >= PREFETCH_LIMIT) break;
         this.dimRequests.add(id);
         this.api.previewStatus(session, id, 'preview', !!ctx.original).then(status => {
           this.dimRequests.delete(id);
           if (this.context().session?.id !== session || this.context().revision !== ctx.revision) return;
           this.dims.set(id, status?.size?.width && status.size.height ? status.size : null);
           if (this.item?.id === id) this.refresh();
+          else if (this.handheld && this.item) this.prepare(this.context(), this.item);
         }, () => this.dimRequests.delete(id));
       }
     }
@@ -371,7 +390,18 @@
     sourceEdge(item) { const source = this.sourceFor(item); return source?.exact ? longEdge(source.size) : 0; }
     updateSource() { const source = this.item && this.sourceFor(this.item); this.view.setSource(source?.size ?? null, source?.exact ?? false); }
     neededEdge() { return longEdge(this.view.box()) * this.view.dpr(); }
-    want() { return !this.view.source && this.view.zoomed ? 'full' : neededKind(this.neededEdge(), this.item, this.view.zoom.mode); }
+    want() {
+      if (!this.view.source && this.view.zoomed) return 'full';
+      if (!this.view.source && this.handheld) return this.fitKind(this.item);
+      return neededKind(this.neededEdge(), this.item, this.view.zoom.mode, this.handheld);
+    }
+    // The preview for a photo that is not drawn yet, at Fit.
+    fitKind(item) {
+      if (!this.handheld) return 'preview';
+      const known = this.dims.get(item?.id), size = known || TYPICAL_PHOTO, dpr = this.view.dpr();
+      const edge = longEdge(size) * View.fitScale(size, this.view.size(), dpr, !!known) * dpr;
+      return neededKind(Math.min(edge, PREVIEW_EDGE), item, 'fit', true);
+    }
 
     // Prepares fit-size previews ahead in the direction of travel, at low priority.
     prepare(ctx, item) {
@@ -379,10 +409,13 @@
       if (index < 0 || ctx.mode !== 'review') { this.prefetcher.set([]); return; }
       const order = prepareAhead(items.length, index, this.direction).map(i => items[i]);
       const jobs = [];
-      if (this.want() !== 'preview' && this.el.image.dataset.complete && order[0]) {
+      if (KIND_RANK[this.want()] > KIND_RANK.preview && this.el.image.dataset.complete && order[0]) {
         jobs.push({ item: order[0], kind: order[0].raw ? 'large' : 'full' });
       }
-      for (const neighbor of order) jobs.push({ item: neighbor, kind: 'preview' });
+      if (this.handheld) this.requestDims(ctx, item, order.map(i => i.id));
+      // Zoom carries over to the next photo, but larger neighbors must not slow down the image being zoomed.
+      const zoomed = this.zoomed && this.el.image.dataset.complete;
+      for (const neighbor of order) jobs.push({ item: neighbor, kind: zoomed ? 'preview' : this.fitKind(neighbor) });
       this.prefetcher.set(jobs.filter(job => !this.hasAtLeast(job.item.id, job.kind))
         .map((job, rank) => ({ ...job, key: `${job.item.id}:${job.kind}`, url: this.imageUrl(job.item, job.kind, `&prefetch=${rank + 1}`) })));
       const keep = new Set([item.id, ...order.map(i => i.id)]);
@@ -538,7 +571,7 @@
     clear() { this.generation++; this.el.image.dataset.stamp = ''; this.renderNavigator(); }
   }
 
-  const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, PREVIEW_EDGE, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
+  const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, PREVIEW_EDGE, SCREEN_SIZES, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
     formatPercent, keyAction, Prefetcher, Loupe, create: options => new Loupe(options) };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoCullLoupe = api;

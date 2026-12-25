@@ -21,6 +21,9 @@ test('held arrow keys: a photo left within 0.25 s defers expensive work by 0.12 
 test('representations are scaled down, never up, and the best one stands in', () => {
   const thumb = { kind: 'thumb', width: 400, height: 267 }, preview = { kind: 'preview', width: 2560, height: 1707 }, full = { kind: 'full', width: 7008, height: 4672 };
   assert.equal(L.neededKind(1800), 'preview'); assert.equal(L.neededKind(2561), 'full');
+  // A phone or tablet on a network: the smallest size that still has a pixel for every device pixel.
+  for (const [edge, kind] of [[1146, 'preview1440'], [1440, 'preview1440'], [1441, 'preview2048'], [2048, 'preview2048'], [2049, 'preview'], [2560, 'preview'], [2561, 'full']]) assert.equal(L.neededKind(edge, null, 'fit', true), kind, `${edge} px`);
+  assert.equal(L.neededKind(1300, null, 'ratio', true), 'preview', 'pinching does not collect every size on the way');
   // Fit (1800 device px): the preview is enough; a loaded full-size image is reused rather than replaced.
   assert.deepEqual(L.chooseRepresentation([thumb, preview], 1800, 7008), { show: preview, adequate: true });
   assert.deepEqual(L.chooseRepresentation([thumb, preview, full], 1800, 7008, full), { show: full, adequate: true });
@@ -88,6 +91,67 @@ test('prefetches run in order, at most two at once, and obsolete ones are abando
   assert.equal(images[3].src, '/e');
   images[2].onerror(); images[3].onload();
   assert.deepEqual(loaded, ['a', 'e']); assert.equal(prefetcher.active.size, 0);
+});
+
+// A 390 x 525 px stage at 3x, the photo area of an upright phone, with every image request recorded.
+function review(t, { server = {}, touch = true, shapes }) {
+  const requests = [], flush = () => new Promise(resolve => setImmediate(resolve));
+  const node = () => ({ dataset: {}, style: {}, hidden: false, children: [], clientWidth: 390, clientHeight: 525, attributes: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false }, addEventListener() {}, append() {}, replaceChildren() {}, blur() {},
+    getAttribute(name) { return this.attributes[name] ?? null; }, setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; },
+    set src(value) { this.attributes.src = value; }, get src() { return this.attributes.src; } });
+  const globals = { document: { createElement: node }, ResizeObserver: class { observe() {} disconnect() {} }, devicePixelRatio: 3, matchMedia: query => ({ matches: query.includes('coarse') ? touch : true }) };
+  for (const [name, value] of Object.entries(globals)) { const had = Object.getOwnPropertyDescriptor(globalThis, name); Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }); t.after(() => had ? Object.defineProperty(globalThis, name, had) : delete globalThis[name]); }
+  const createImage = () => { const image = node(); return Object.defineProperty(image, 'src', { set(url) { image.attributes.src = url; const [, id, kind] = url.split(/[/?]/); requests.push({ id, kind, image }); } }); };
+  const names = ['viewport', 'image', 'loading', 'error', 'retry', 'previewSource', 'previewStatus', 'cameraBadge', 'zoomFit', 'zoomFill', 'zoomPercent', 'zoomLevel'];
+  const items = Object.keys(shapes).map(id => ({ id, name: id })), context = { session: { id: 's' }, items, mode: 'review', revision: 0 };
+  const loupe = L.create({ api: { server, previewStatus: async (session, id) => ({ size: shapes[id] }) }, elements: Object.fromEntries(names.map(name => [name, node()])),
+    imageUrl: (item, kind, extra = '') => `/${item.id}/${kind}?${extra}`, context: () => context, createImage });
+  t.after(() => { loupe.prefetcher.set([]); clearTimeout(loupe.timer); });
+  return { loupe, requests, turn(width, height) { Object.assign(loupe.view.viewport, { clientWidth: width, clientHeight: height }); loupe.refresh(); }, sizes: id => requests.filter(r => r.id === id && r.kind !== 'thumb').map(r => r.kind),
+    async go(id, now) { const index = items.findIndex(item => item.id === id); loupe.select(items, index, now); loupe.show(items[index]); await flush(); },
+    async arrive(id, kind) { const { image } = requests.findLast(r => r.id === id && r.kind === kind), size = shapes[id], edge = L.SCREEN_SIZES[kind] || (kind === 'full' ? 6000 : 2560), scale = edge / Math.max(size.width, size.height);
+      image.naturalWidth = size.width * scale; image.naturalHeight = size.height * scale; image.onload(); await flush(); },
+    async fail(id, kind) { requests.findLast(r => r.id === id && r.kind === kind).image.onerror(); await flush(); } };
+}
+const landscape = { width: 6000, height: 4000 }, portrait = { width: 4000, height: 6000 };
+
+test('a phone on a server loads each photo at the size its shape needs, now and ahead', async t => {
+  const phone = review(t, { shapes: { a: landscape, b: portrait, c: landscape } });
+  await phone.go('a'); await phone.arrive('a', 'preview1440');
+  assert.deepEqual([phone.sizes('a'), phone.sizes('b').at(-1), phone.sizes('c')], [['preview1440'], 'preview2048', ['preview1440']]);
+  // Turned on its side the photo is drawn larger: the first image stays up until a larger one arrives.
+  phone.turn(844, 390); assert.deepEqual(phone.sizes('a'), ['preview1440', 'preview2048']); assert.equal(phone.loupe.el.image.dataset.complete, undefined);
+  assert.equal(phone.loupe.shown.kind, 'preview1440');
+  await phone.arrive('a', 'preview2048'); assert.equal(phone.loupe.shown.kind, 'preview2048'); phone.turn(390, 525);
+  // Zooming asks for the full image, with the 2560 px preview standing in until it arrives.
+  phone.loupe.toggle(null);
+  assert.deepEqual(phone.sizes('a').slice(2), ['full', 'preview']);
+  await phone.arrive('a', 'preview'); assert.equal(phone.loupe.shown.kind, 'preview');
+  for (const id of ['b', 'c']) assert.ok(!phone.sizes(id).includes('preview'), 'neighbors do not compete with the zoomed photo');
+  await phone.arrive('a', 'full'); assert.equal(phone.loupe.shown.kind, 'full');
+  assert.deepEqual([phone.sizes('b').at(-2), phone.sizes('b').at(-1)], ['full', 'preview'], 'zoom carries over, so the next photo is made ready for it');
+});
+
+test('the desktop app and a computer on a server keep the 2560 px preview', async t => {
+  for (const where of [{ server: null }, { touch: false }]) {
+    const desk = review(t, { ...where, shapes: { a: landscape, b: portrait } });
+    await desk.go('a'); await desk.arrive('a', 'preview');
+    assert.deepEqual([desk.sizes('a'), desk.sizes('b')], [['preview'], ['preview']], JSON.stringify(where));
+  }
+});
+
+test('over a network, reaching a photo keeps its unfinished look-ahead download', async t => {
+  const phone = review(t, { shapes: { a: landscape, b: landscape, c: landscape } });
+  await phone.go('a', 0); await phone.arrive('a', 'preview1440');
+  await phone.go('b', 1000);
+  assert.deepEqual(phone.sizes('b'), ['preview1440'], 'not started again');
+  await phone.arrive('b', 'preview1440');
+  assert.equal(phone.loupe.el.image.dataset.complete, 'yes');
+  // One that fails is asked for again, and only that failure is reported.
+  await phone.go('c', 2000); await phone.fail('c', 'preview1440');
+  assert.deepEqual(phone.sizes('c'), ['preview1440', 'preview1440']); assert.equal(phone.loupe.el.retry.hidden, true);
+  await phone.fail('c', 'preview1440'); assert.equal(phone.loupe.el.retry.hidden, false);
 });
 
 test('zoom levels are labelled compactly', () => {

@@ -202,6 +202,22 @@ test('loupe support: real oriented sizes, cached-only peeks and untouched full-s
   const fresh = new PreviewService(path.join(root, 'cache')); t.after(() => fresh.close());
   assert.deepEqual(await fresh.peek(upright, 'preview'), generated, 'peek reads the disk cache');
   assert.equal(fresh.status(upright, 'preview').info.type, 'original');
+  // Screen sizes come from the 2560 px preview: also for a cache made before they existed, and never by enlarging.
+  assert.equal(await fresh.peek(rotated, 'preview1440'), null);
+  await fs.rename(upright.path, upright.path + '.away');
+  const screen = await fresh.peek(upright, 'preview1440'), screenMeta = await sharp(screen).metadata();
+  assert.deepEqual([screenMeta.width, screenMeta.height, screenMeta.hasProfile], [1440, 960, true]);
+  assert.ok(screen.length < generated.length);
+  assert.ok(generated.equals(await fresh.get(upright, 'preview2048')), 'an 1800 px photo is not enlarged to 2048');
+  await fs.rename(upright.path + '.away', upright.path);
+  assert.ok(screen.equals(await previews.get(upright, 'preview1440'))); assert.equal(previews.stats.generated, 1, 'read back from disk');
+  // More of them at once than there are image jobs, with no preview made yet.
+  const cold = new PreviewService(path.join(root, 'cold')); t.after(() => cold.close());
+  const turnedScreens = await Promise.all(Array.from({ length: 5 }, (_, i) => cold.get({ ...rotated, id: `copy-${i}`, fileId: `copy-${i}` }, 'preview1440')));
+  for (const data of turnedScreens) { const { width, height, orientation = 1 } = await sharp(data).metadata(); assert.deepEqual([width, height, orientation], [960, 1440, 1]); }
+  const saved = previews.key(upright, 'preview1440'); await previews.retry(upright);
+  await assert.rejects(fs.access(path.join(root, 'cache', saved + '.jpg')), 'Retry preview forgets screen sizes too');
+  assert.equal(await previews.peek(upright, 'preview1440'), null);
   // An upright JPEG is served byte for byte at full size; a rotated one is re-encoded upright.
   assert.deepEqual(await previews.get(upright, 'full'), await fs.readFile(upright.path));
   const turned = await sharp(await previews.get(rotated, 'full')).metadata();
