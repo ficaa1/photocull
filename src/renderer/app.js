@@ -451,7 +451,7 @@ function receiveDevices(snapshot) {
 }
 api.onDevices(receiveDevices);
 api.onSidecarWarning(warning => { if (state.session?.id === warning.session) toast(warning.message); });
-void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
+if (!api.server) void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
 
 function renderCounts() {
   const counts = { all: 0, unreviewed: 0, pick: 0, reject: 0, rated: 0, external: 0, trash: 0 };
