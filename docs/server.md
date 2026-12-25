@@ -44,7 +44,7 @@ Volumes:
 
 ### Preview cache size
 
-For RAW + JPEG pairs the cache keeps a copy of each camera JPEG beside the small display previews, so the full-resolution view is read from the cache rather than the library. Expect about 6.5 MB per photo, so 10 GB keeps roughly the 1,500 most recently prepared photos ready. A photo that has been evicted is prepared again when it is next shown.
+For RAW + JPEG pairs the cache keeps a copy of each camera JPEG beside the small display previews, so the full-resolution view is read from the cache rather than the library. Expect about 6.5 MB per photo, so 10 GB keeps roughly the 1,500 most recently prepared photos ready. Phones and tablets load a smaller preview that fits their screen, made from the display preview when first needed; it adds about 0.15 to 0.45 MB for each photo viewed that way. A photo that has been evicted is prepared again when it is next shown.
 
 ## Server trash
 

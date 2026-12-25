@@ -36,6 +36,10 @@ class PriorityQueue {
     }
   }
 
+  raise(predicate, priority) {
+    for (const job of this.pending) if (predicate(job)) job.priority = Math.max(job.priority, priority);
+  }
+
   cancelWhere(predicate) {
     const canceled = this.pending.filter(predicate);
     this.pending = this.pending.filter(job => !predicate(job));

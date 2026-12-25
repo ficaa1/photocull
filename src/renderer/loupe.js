@@ -10,19 +10,23 @@
 //     pointer; two-finger scroll pans.
 //   - A navigator mini-map; zoom level and position carry over to the next photo.
 // It also decides which representation to load: the thumbnail (400 px), the
-// fit preview (2560 px) or the full-size image. Anything already loaded that is
-// at least as large as the drawn size is reused (scaled down, never up), the
-// best available one stands in while a larger one loads, fit previews are
-// prepared ahead in the direction of travel, and while arrow keys are held the
-// expensive request for each passing photo waits until it has been shown
-// briefly.
+// fit preview (2560 px, or a screen size on a phone or tablet) or the
+// full-size image. Anything already loaded that is at least as large as the
+// drawn size is reused (scaled down, never up), the best available one stands
+// in while a larger one loads, fit previews are prepared ahead in the direction
+// of travel, and while arrow keys are held the expensive request for each
+// passing photo waits until it has been shown briefly.
 (function (root) {
   const View = typeof module !== 'undefined' && module.exports ? require('./image-view.js') : root.PhotoCullView;
-  const KIND_RANK = { thumb: 0, preview: 1, large: 2, full: 3 };
+  // 1440 px covers a landscape photo on a phone; 2048 px a portrait photo on a tall phone, and most tablets.
+  const SCREEN_SIZES = { preview1440: 1440, preview2048: 2048 };
   const PREVIEW_EDGE = 2560;
+  const KIND_RANK = Object.fromEntries(['thumb', ...Object.keys(SCREEN_SIZES), 'preview', 'large', 'full'].map((kind, rank) => [kind, rank]));
+  const TYPICAL_PHOTO = { width: 6000, height: 4000 };
   const AHEAD = 5, BEHIND = 1;
   const RAPID_MS = 250, SETTLE_MS = 120;
   const PREFETCH_LIMIT = 2;
+  const STALL_MS = 30000;
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const longEdge = size => size ? Math.max(size.width || 0, size.height || 0) : 0;
   const cropSettings = settings => settings?.crop ? { crop: settings.crop, orientation: settings.orientation } : null;
@@ -42,8 +46,10 @@
   // tapped quickly.
   const isRapid = (now, lastChange, rapidMs = RAPID_MS) => now - lastChange < rapidMs;
   // Large displays and look-ahead can use the best camera JPEG without developing a RAW for zoom.
-  function neededKind(edge, item, mode) {
-    if (edge <= PREVIEW_EDGE) return 'preview';
+  // handheld: a phone or tablet on a network, where the smallest size that fills the screen arrives soonest.
+  // A chosen ratio skips those, or a pinch would download every size it passes.
+  function neededKind(edge, item, mode, handheld = false) {
+    if (edge <= PREVIEW_EDGE) return handheld && mode !== 'ratio' && Object.keys(SCREEN_SIZES).find(kind => edge <= SCREEN_SIZES[kind]) || 'preview';
     return item?.raw && mode !== 'ratio' ? 'large' : 'full';
   }
   // Picks what to draw for `needed` device pixels on the long edge, where
@@ -87,6 +93,10 @@
       this.limit = limit; this.onLoad = onLoad; this.createImage = createImage;
       this.queue = []; this.active = new Map();
     }
+    // Lets running downloads of these photos finish and starts no others.
+    hold(ids) { this.set([...this.active.keys()].filter(key => ids.some(id => key.startsWith(`${id}:`))).map(key => ({ key }))); }
+    // Hands over a download that is under way.
+    take(key) { const image = this.active.get(key); this.active.delete(key); return image; }
     set(jobs) {
       const wanted = new Set(jobs.map(job => job.key));
       for (const [key, image] of this.active) {
@@ -135,6 +145,8 @@
       this.bindControls(); this.bindNavigator();
     }
     get zoomed() { return this.view.zoomed; }
+    get remote() { return !!this.api.server; }
+    get handheld() { return this.remote && matchMedia('(pointer: coarse)').matches; }
     // The representation kind the inspector should describe.
     kind() { return this.shown && this.shown.kind !== 'thumb' ? this.shown.kind : this.want(); }
 
@@ -171,14 +183,16 @@
         return;
       }
       const want = this.want(), stamp = `${ctx.session.id}:${item.id}:${want}:${ctx.revision}`;
-      if (target.dataset.stamp === stamp && (target.dataset.complete || Number(target.dataset.generation) === this.generation)) { this.renderControls(); this.renderNavigator(); return; }
+      const settled = target.dataset.complete ? !this.handheld || this.choose(item).adequate
+        : Number(target.dataset.generation) === this.generation && (!this.remote || this.underWay(item.id) || !this.el.retry.hidden);
+      if (target.dataset.stamp === stamp && settled) { if (this.handheld) this.offer(item); this.renderControls(); this.renderNavigator(); return; }
       const generation = ++this.generation;
       target.dataset.generation = generation; target.dataset.stamp = stamp; delete target.dataset.complete;
-      clearTimeout(this.timer);
+      clearTimeout(this.timer); this.timer = null;
       target.alt = item.name;
       this.el.error.hidden = true; this.el.retry.hidden = true;
       if (changed) this.el.previewSource.textContent = item.raw ? 'Finding RAW preview…' : 'Original image';
-      const choice = chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want());
+      const choice = this.choose(item);
       if (choice.show) this.display(item, choice.show);
       else if (changed) { target.removeAttribute('src'); this.view.setVisible(false); }
       this.renderControls(); this.renderNavigator();
@@ -186,35 +200,62 @@
       this.el.loading.hidden = false;
       this.el.loading.textContent = want === 'full' ? 'Loading full image…' : 'Loading preview…';
       if (!choice.show && !this.has(item.id, 'thumb')) this.load(item, 'thumb');
-      const fetch = () => { if (generation === this.generation && !target.dataset.complete) this.load(item, want); };
+      const fetch = () => {
+        this.timer = null;
+        if (generation !== this.generation || target.dataset.complete) return;
+        this.load(item, this.standsIn('preview') && !this.hasAtLeast(item.id, 'preview') ? 'preview' : want);
+      };
       // Held arrow keys: show what is cached at once, but only start
       // generating this photo's preview once it has stayed for SETTLE_MS.
       if (changed && this.rapid && performance.now() - this.lastChange < RAPID_MS) { this.load(item, want, '&cached=1', true); this.timer = setTimeout(fetch, SETTLE_MS); }
       else fetch();
       this.prepare(ctx, item);
     }
+    // Whether the size this photo needs now, or its stand-in, is on its way.
+    underWay(id) { return this.timer !== null || [...this.inflight].some(job => job.id === id && job.wanted && (job.kind === this.want() || this.standsIn(job.kind))); }
+    // On a slow link the 2560 px preview brings detail long before the full image, so on a phone or tablet it goes first.
+    standsIn(kind) { return this.handheld && kind === 'preview' && KIND_RANK[this.want()] > KIND_RANK.preview; }
     refresh() { if (this.item && this.context().mode === 'review') { this.show(this.item); this.offer(this.item); } }
+    // Across a network, a look-ahead or cached-only download already under way is kept; if it fails, the photo is asked for again.
     load(item, kind, extra = '', probe = false) {
-      const key = `${item.id}:${kind}${probe ? ':probe' : ''}`;
-      for (const job of this.inflight) if (job.key === key) return;
+      const key = `${item.id}:${kind}${probe && !this.remote ? ':probe' : ''}`;
+      for (const job of this.inflight) if (job.key === key) { job.wanted ||= !probe; return; }
       const revision=this.context().revision, session=this.context().session?.id;
-      const image = this.createImage(), job = { key, id: item.id, image };
-      const url = this.imageUrl(item, kind, extra);
+      const ahead = this.remote && this.prefetcher.take(key), image = ahead || this.createImage();
+      const job = { key, id: item.id, kind, image, tentative: probe || !!ahead, wanted: !probe };
+      const url = ahead ? ahead.getAttribute('src') : this.imageUrl(item, kind, extra);
+      const settle = () => { this.inflight.delete(job); clearTimeout(job.timer); };
+      const awaited = () => this.item?.id === item.id && !this.el.image.dataset.complete && (this.want() === kind || this.standsIn(kind));
       this.inflight.add(job);
       image.onload = async () => {
-        this.inflight.delete(job);
+        settle();
         // Decode before swapping so a large image never flashes blank.
-        if (!probe && this.item?.id === item.id && image.decode) { try { await image.decode(); } catch { /* Shown undecoded. */ } }
+        if (job.wanted && this.item?.id === item.id && image.decode) { try { await image.decode(); } catch { /* Shown undecoded. */ } }
         if(this.context().revision!==revision || this.context().session?.id!==session)return;
         this.store(item.id, { kind, url, width: image.naturalWidth, height: image.naturalHeight });
         this.offer(item);
+        // The full image follows its stand-in, and a thumbnail can reveal a shape that needs another size.
+        if (this.handheld && this.item?.id === item.id && !this.el.image.dataset.complete) this.refresh();
       };
       image.onerror = () => {
-        this.inflight.delete(job);
-        if (probe || kind === 'thumb' || this.item?.id !== item.id || this.el.image.dataset.complete || this.want() !== kind) return;
-        this.failed(item);
+        settle();
+        if (kind === 'thumb' || !awaited()) return;
+        // Leaving Review ends the request; show() starts again.
+        if (this.remote && this.context().mode !== 'review') return;
+        if (job.tentative) { if (job.wanted) this.load(item, kind); }
+        else if (this.standsIn(kind)) this.load(item, this.want());
+        else this.failed(item);
       };
-      image.src = url;
+      // A connection can die without an error. Larger images may just be slow, and a preview stands in for them.
+      if (this.remote && kind !== 'thumb' && KIND_RANK[kind] <= KIND_RANK.preview) job.timer = setTimeout(() => {
+        if (!this.inflight.has(job) || !job.wanted || !awaited()) return;
+        const review = this.context().mode === 'review';
+        if (review && this.standsIn(kind)) { this.load(item, this.want()); return; }
+        if (!job.tentative) return;
+        this.inflight.delete(job); image.onload = image.onerror = null; image.removeAttribute?.('src');
+        if (review) this.load(item, kind);
+      }, STALL_MS);
+      if (!ahead) image.src = url;
     }
     // Stops loading photos that are no longer shown (prefetching continues separately).
     abandon(id) {
@@ -280,10 +321,11 @@
     showsDeveloped(id) { return this.item?.id === id && this.shown?.info?.type === 'developed'; }
     hasAtLeast(id, kind) { return this.repList(id).some(rep => KIND_RANK[rep.kind] >= KIND_RANK[kind]); }
     repList(id) { return [...(this.reps.get(id)?.values() ?? [])]; }
+    choose(item) { return chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want()); }
     offer(item) {
       if (this.item?.id !== item.id || this.speedFrame) return;
       this.updateSource();
-      const choice = chooseRepresentation(this.repList(item.id), this.neededEdge(), this.sourceEdge(item), this.shown, this.want());
+      const choice = this.choose(item);
       if (choice.show && choice.show !== this.shown) this.display(item, choice.show);
       if (choice.adequate && !this.el.image.dataset.complete) this.complete(item);
     }
@@ -301,7 +343,7 @@
     complete(item) {
       this.el.image.dataset.complete = 'yes';
       this.el.loading.hidden = true; this.el.previewStatus.textContent = '';
-      clearTimeout(this.timer);
+      clearTimeout(this.timer); this.timer = null;
       this.onLoaded(item);
       void this.status(item, this.kind());
       this.prepare(this.context(), item);
@@ -311,6 +353,7 @@
       if (this.shown) this.el.previewStatus.textContent = 'Larger preview unavailable';
       else { this.el.error.hidden = false; this.el.error.textContent = 'Preview unavailable'; }
       void this.status(item, this.want(), true);
+      if (this.handheld) this.prepare(this.context(), item);
     }
     // Reuses the backend's description of a representation for the source
     // chip, the inspector and the "Camera preview" badge.
@@ -346,16 +389,18 @@
     // Real photo size from the backend (preview-status reports it), for this
     // photo and the next one, unless a loaded full-size image is larger (some
     // RAW renders include a few extra edge pixels).
-    requestDims(ctx, item) {
+    requestDims(ctx, item, ids = [item.id, this.ahead[0]]) {
       const session = ctx.session.id;
-      for (const id of [item.id, this.ahead[0]]) {
+      for (const id of ids) {
         if (!id || this.dims.has(id) || this.dimRequests.has(id)) continue;
+        if (this.handheld && id !== item.id && this.dimRequests.size >= PREFETCH_LIMIT) break;
         this.dimRequests.add(id);
         this.api.previewStatus(session, id, 'preview', !!ctx.original).then(status => {
           this.dimRequests.delete(id);
           if (this.context().session?.id !== session || this.context().revision !== ctx.revision) return;
           this.dims.set(id, status?.size?.width && status.size.height ? status.size : null);
           if (this.item?.id === id) this.refresh();
+          else if (this.handheld && this.item) this.prepare(this.context(), this.item);
         }, () => this.dimRequests.delete(id));
       }
     }
@@ -371,18 +416,32 @@
     sourceEdge(item) { const source = this.sourceFor(item); return source?.exact ? longEdge(source.size) : 0; }
     updateSource() { const source = this.item && this.sourceFor(this.item); this.view.setSource(source?.size ?? null, source?.exact ?? false); }
     neededEdge() { return longEdge(this.view.box()) * this.view.dpr(); }
-    want() { return !this.view.source && this.view.zoomed ? 'full' : neededKind(this.neededEdge(), this.item, this.view.zoom.mode); }
+    want() {
+      if (!this.view.source && this.view.zoomed) return 'full';
+      if (!this.view.source && this.handheld) return this.fitKind(this.item);
+      return neededKind(this.neededEdge(), this.item, this.view.zoom.mode, this.handheld);
+    }
+    // The preview for a photo that is not drawn yet, at Fit.
+    fitKind(item) {
+      if (!this.handheld) return 'preview';
+      const known = this.dims.get(item?.id), size = known || TYPICAL_PHOTO, dpr = this.view.dpr();
+      const edge = longEdge(size) * View.fitScale(size, this.view.size(), dpr, !!known) * dpr;
+      return neededKind(Math.min(edge, PREVIEW_EDGE), item, 'fit', true);
+    }
 
     // Prepares fit-size previews ahead in the direction of travel, at low priority.
     prepare(ctx, item) {
       const items = ctx.items || [], index = items.findIndex(i => i.id === item.id);
       if (index < 0 || ctx.mode !== 'review') { this.prefetcher.set([]); return; }
       const order = prepareAhead(items.length, index, this.direction).map(i => items[i]);
+      // Zoom carries over to the next photo, but larger neighbors must not slow down the image being zoomed.
+      if (this.handheld && this.zoomed && !this.el.image.dataset.complete && this.el.retry.hidden) { this.prefetcher.hold(order.map(i => i.id)); return; }
       const jobs = [];
-      if (this.want() !== 'preview' && this.el.image.dataset.complete && order[0]) {
+      if (KIND_RANK[this.want()] > KIND_RANK.preview && this.el.image.dataset.complete && order[0]) {
         jobs.push({ item: order[0], kind: order[0].raw ? 'large' : 'full' });
       }
-      for (const neighbor of order) jobs.push({ item: neighbor, kind: 'preview' });
+      if (this.handheld) this.requestDims(ctx, item, order.map(i => i.id));
+      for (const neighbor of order) jobs.push({ item: neighbor, kind: this.zoomed ? 'preview' : this.fitKind(neighbor) });
       this.prefetcher.set(jobs.filter(job => !this.hasAtLeast(job.item.id, job.kind))
         .map((job, rank) => ({ ...job, key: `${job.item.id}:${job.kind}`, url: this.imageUrl(job.item, job.kind, `&prefetch=${rank + 1}`) })));
       const keep = new Set([item.id, ...order.map(i => i.id)]);
@@ -538,7 +597,7 @@
     clear() { this.generation++; this.el.image.dataset.stamp = ''; this.renderNavigator(); }
   }
 
-  const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, PREVIEW_EDGE, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
+  const api = { AHEAD, BEHIND, RAPID_MS, SETTLE_MS, STALL_MS, PREVIEW_EDGE, SCREEN_SIZES, prepareAhead, travel, isRapid, neededKind, chooseRepresentation, cameraPixels, cameraTooltip,
     formatPercent, keyAction, Prefetcher, Loupe, create: options => new Loupe(options) };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoCullLoupe = api;

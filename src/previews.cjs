@@ -10,13 +10,14 @@ const { atomicWrite } = require('./xmp.cjs');
 const { RawRenderCache } = require('./raw-cache.cjs');
 const { DECODER_ID } = require('./raw-decoder.cjs');
 const { normalizeFocus, captureTime } = require('./renderer/culling.js');
+const { SCREEN_SIZES } = require('./renderer/loupe.js');
 const displayPreview = require('./display-preview.cjs');
 const { orient } = displayPreview;
 
 sharp.concurrency(1);
 sharp.cache({ memory: 48, files: 24, items: 64 });
 // Both unscaled sizes can use a camera JPEG. Only explicit zoom upgrades a small one by default.
-const SIZES = { thumb: 400, preview: 2560, large: null, full: null };
+const SIZES = { thumb: 400, ...SCREEN_SIZES, preview: 2560, large: null, full: null };
 const POLICIES = ['missing', 'small', 'off'];
 const TAGS = ['JpgFromRaw', 'PreviewImage', 'OtherImage', 'ThumbnailTIFF', 'ThumbnailImage'];
 const RANGES = { JpgFromRaw: ['JpgFromRawStart','JpgFromRawLength'], PreviewImage: ['PreviewImageStart','PreviewImageLength'], ThumbnailImage: ['ThumbnailOffset','ThumbnailLength'] };
@@ -90,8 +91,10 @@ class PreviewService {
     if (value === 'off') this.renders.queue.cancelWhere(() => true);
   }
   focus(items) {
-    this.focusIds = new Set(items.map(i => i.id));
+    this.focusIds = new Set(items.map(i => i.id)); this.onScreen = items[0]?.id;
     const keep = new Set([...this.presenting.keys(), ...this.focusIds]);
+    // A browser keeps the look-ahead request of a photo it has reached, so nothing else says that it is urgent now.
+    this.queue.raise(job => job.key.split(':')[1] === this.onScreen, 100);
     this.queue.cancelWhere(job => !job.key.startsWith('thumb:') && !keep.has(job.key.split(':')[1]));
     this.renders.cancelObsolete(new Set([...keep, ...this.visibleIds]));
   }
@@ -287,12 +290,16 @@ class PreviewService {
     if (shared) touch(shared.info);
     return { data, info };
   }
-  // Returns an already generated representation from memory or disk without
-  // doing any work, or null. Lets the loupe show cached previews at once while
-  // arrow keys are held.
+  // Returns a representation without reading the original, or null. Lets the
+  // loupe show cached previews at once while arrow keys are held.
   async peek(item, kind) {
     item = await this.displayItem(item);
     if (this.closed || !(kind in SIZES)) return null;
+    const stored = await this.stored(item, kind);
+    if (stored || !(kind in SCREEN_SIZES) || !await this.stored(item, 'preview')) return stored;
+    return this.scaled(item, kind, 100);
+  }
+  async stored(item, kind) {
     const key = this.key(item, kind), revision = this.revision, cached = this.memory.get(key);
     if (cached) {
       this.stats.memoryHits++; this.memory.delete(key); this.memory.set(key, cached);
@@ -327,10 +334,30 @@ class PreviewService {
       }
     }
   }
+  // Screen sizes come from the finished 2560 px preview, which settles color, orientation, the RAW source and errors.
+  async scaled(item, kind, priority) {
+    const stored = await this.stored(item, kind); if (stored && await sharp(stored).metadata().catch(() => null)) return stored;
+    const key = this.key(item, kind), revision = this.revision, itemRevision = this.itemRevisions.get(item.id) || 0;
+    const current = () => revision === this.revision && itemRevision === (this.itemRevisions.get(item.id) || 0);
+    // Waiting inside a queue job could fill every slot with jobs that wait for each other.
+    const preview = await this.get(item, 'preview', priority), info = this.memory.get(this.key(item, 'preview'))?.info;
+    return this.queue.add(`${kind}:${item.schedulingId || item.id}:${key}`, item.id === this.onScreen ? 100 : priority, async () => {
+      const { width, height } = await sharp(preview).metadata();
+      if (Math.max(width, height) <= SIZES[kind]) return preview;
+      const data = await displayPreview.encodeDisplayPreview(preview, { edge: SIZES[kind], quality: 80 });
+      if (current() && info) {
+        const file = path.join(this.cacheDir, key + '.jpg');
+        try { await atomicWrite(file, data); await atomicWrite(file + '.json', JSON.stringify(info)); } catch { /* Not kept, but still shown. */ }
+        this.remember(key, data, info); this.setInfo(item, kind, info);
+      }
+      this.stats.generated++; void this.prune().catch(() => {}); return data;
+    });
+  }
   async get(item, kind = 'thumb', priority = 1) {
     item = await this.displayItem(item);
     if (this.closed) throw new Error('Preview service is closing.');
     if (!(kind in SIZES)) throw new Error('Unknown preview size.');
+    if (kind in SCREEN_SIZES) return this.scaled(item, kind, priority);
     // Slideshow and zoom must share a queue job when they write the same cache entry.
     if (kind === 'large' && this.policyFor(item, 'full') === this.policy) kind = 'full';
     const policy = this.policyFor(item, kind), key = this.key(item, kind, policy);
