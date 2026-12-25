@@ -2675,15 +2675,21 @@ function setPauseLabel(text) {$('analysis-pause').textContent=text;$('analysis-p
 function setAnalysis(text,phase) {$('analysis-status').textContent=text;$('analysis-status').dataset.phase=phase;$('analysis-status').closest('.analysis').title=text;}
 function cancelCulling() {culling.epoch++;culling.running=false;void api.cancelSharpness().catch(()=>{});}
 const analysisRefreshMs = 200, photosPerRequest = 200;
-// Each reply covers the photos that were ready. A lost connection is no answer about any photo, so it asks again after a growing pause.
+// Each reply covers the photos that were ready. A lost connection is no answer about any photo, so it asks until the folder closes.
 async function indexPhotos({ ids, size = photosPerRequest, request, current, receive, refresh }) {
   let refreshAt = 0, attempt = 0;
   while (ids.length && current()) {
     let rows;
-    try { rows = await request(ids.slice(0, size)); size = photosPerRequest; attempt = 0; }
-    catch (error) {
-      if (error.disconnected && attempt < 12) {
-        size = 1;
+    try {
+      // On a busy slow link the request itself can queue behind photos, so each retry waits longer for its reply.
+      rows = await request(ids.slice(0, size), Math.min(60000, 20000 * 2 ** attempt));
+      // Naming far more photos than a reply covers would only add upload.
+      size = Math.min(photosPerRequest, 10 * Math.max(1, rows.length)); attempt = 0;
+    } catch (error) {
+      if (error.disconnected) {
+        if (!current()) return;
+        if (culling.running) setAnalysis('Connection lost. Retrying…', 'warn');
+        size = 1; refreshAt = 0;
         await new Promise(resolve => setTimeout(resolve, Math.min(5000, 500 * 2 ** attempt++)));
         continue;
       }
@@ -2708,11 +2714,12 @@ function indexSessionMetadata(session, items) {
   run.job = (async () => {
     if (!ids.length) refresh();
     // The first photo goes alone, so the first result does not wait for others.
-    await indexPhotos({ ids, size: 1, refresh, request: some => api.metadataMany(session.id, some), current: () => state.session === session && metadataIndex === run,
+    await indexPhotos({ ids, size: 1, refresh, request: (some, patience) => api.metadataMany(session.id, some, patience), current: () => state.session === session && metadataIndex === run,
       receive: row => {
         run.processed++;
+        if (culling.metadata.has(row.id)) return;
         if ('error' in row) run.failures++;
-        else if (!culling.metadata.has(row.id)) { culling.metadata.set(row.id, row.value); if (state.selected === row.id) applyFocus(); }
+        else { culling.metadata.set(row.id, row.value); if (state.selected === row.id) applyFocus(); }
       } });
     run.done = true;
     if (metadataIndex === run) renderIndexStatus();
@@ -2730,7 +2737,7 @@ async function analyzeCulling() {
     if(api.canAnalyze) {
       const remaining = items.filter(item => !culling.scores.has(item.id));
       const order = [...remaining.filter(item => culling.byId.has(item.id)), ...remaining.filter(item => !culling.byId.has(item.id))];
-      await indexPhotos({ ids: order.map(item => item.id), current, request: some => api.sharpnessMany(session, some),
+      await indexPhotos({ ids: order.map(item => item.id), current, request: (some, patience) => api.sharpnessMany(session, some, patience),
         receive: row => { if ('error' in row) failures++; else if (Number.isFinite(row.value)) culling.scores.set(row.id, row.value); },
         refresh: () => { setAnalysis(`Focus ${culling.scores.size}/${items.length}`, 'running'); render(); } });
     }

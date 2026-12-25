@@ -41,12 +41,12 @@ async function main() {
     await page.screenshot({ path: path.join(screenshots, 'photocull-empty.png') });
     let releaseMetadata;
     const hold = new Promise(resolve => { releaseMetadata = resolve; });
-    let indexRequests = 0, dropped = false;
+    let indexRequests = 0, outage = 0;
     await page.route('**/rpc*', async route => {
       const method = route.request().postDataJSON()?.method;
       if (method?.startsWith('metadata')) await hold;
       if (method === 'metadata-many') indexRequests++;
-      if (!dropped && method === 'metadata-many') { dropped = true; await route.abort('connectionreset'); }
+      if (method === 'metadata-many' && outage < 2) await (outage++ ? route.fulfill({ status: 502, json: { message: 'Bad gateway' } }) : route.abort('connectionreset'));
       else await route.continue();
     });
     await page.evaluate(folder => window.loadTestFolder(folder), photos);
@@ -64,7 +64,7 @@ async function main() {
       return status.hidden || status.textContent.startsWith('Metadata unavailable');
     });
     assert.equal(await page.locator('#view-count').textContent(), String(totalPhotos - 4));
-    assert.equal(await page.locator('#metadata-index-status').textContent(), 'Metadata unavailable for 3 photos', 'indexing resumes after a dropped connection');
+    assert.equal(await page.locator('#metadata-index-status').textContent(), 'Metadata unavailable for 3 photos', 'indexing resumes after a dropped connection and a proxy error');
     assert.equal(await page.locator('#analysis-pause').textContent(), 'Resume analysis');
     await page.locator('#search').fill('');
     await page.locator('#metadata-filter-toggle').click();

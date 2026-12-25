@@ -179,7 +179,10 @@ test('one request answers for many photos, names each failure and leaves the res
     return replies;
   };
   assert.ok((await askAll('metadata-many'))[0].length < 13, 'the first reply does not wait for all the photos it could hold');
-  assert.equal((await post('metadata-many', session.id, ids)).headers.get('content-encoding'), 'gzip', 'index replies leave a slow link to the photos');
+  // Preparation adds each photo's preview type to its metadata.
+  while ((await call('prepare-status')).value[0].state !== 'done') await new Promise(resolve => setTimeout(resolve, 50));
+  const long = session.items.filter(item => item.name.startsWith('long-')).map(item => item.id);
+  assert.equal((await post('metadata-many', session.id, long)).headers.get('content-encoding'), 'gzip', 'index replies leave a slow link to the photos');
   const indexed = await askAll('metadata-many');
   for (const reply of indexed) assert.ok(JSON.stringify(reply).length < 110 * 1024, 'long captions are spread over replies');
   for (const [many, single] of [[indexed, 'metadata'], [await askAll('sharpness-many'), 'sharpness']]) {

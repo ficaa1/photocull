@@ -33,7 +33,8 @@
     platform = info.platform;
     imageBase = { prefix: `http://127.0.0.1:${info.port}/image`, query: `t=${info.token}` };
     const invoke = async (command, args) => { try { return await tauri.core.invoke(command, args); } catch (error) { throw invokeError(error); } };
-    askMany = backend = (method, ...params) => invoke('backend', { method, params });
+    backend = (method, ...params) => invoke('backend', { method, params });
+    askMany = (method, session, ids) => backend(method, session, ids);
     for (const name of EVENTS) void tauri.event.listen(name, event => dispatch(name, event.payload));
     // Develop and export run in the Rust shell (src-tauri/src/develop.rs), so they need the desktop app.
     shell = (command, args) => invoke(command, args);
@@ -53,20 +54,22 @@
     imageBase = { prefix: `${location.origin}/image`, query: `t=${token}` };
     if (server) imageBase.query = '';
     const post = async (method, params, signal) => {
-      let response, reply;
+      let reply;
       try {
-        response = await fetch(server ? '/rpc' : `/rpc?t=${token}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(server ? { 'X-PhotoCull': '1' } : {}) }, body: JSON.stringify({ method, params }), signal });
+        const response = await fetch(server ? '/rpc' : `/rpc?t=${token}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(server ? { 'X-PhotoCull': '1' } : {}) }, body: JSON.stringify({ method, params }), signal });
         // Signed out (password changed or cookie cleared): back to the sign-in page.
-        if (server && response.status === 403) location.reload(); else reply = await response.json();
+        if (server && response.status === 403) { location.reload(); reply = { ok: false, error: 'Signed out.' }; }
+        else reply = await response.json();
+        // A proxy can answer in JSON too while the server is away.
+        if (typeof reply?.ok !== 'boolean') throw new Error('PhotoCull did not answer.');
       } catch (error) { error.disconnected = true; throw error; }
-      if (!reply) throw new Error('Signed out.');
       if (!reply.ok) throw Object.assign(new Error(reply.error), reply.errorDetail ? { detail: reply.errorDetail } : {});
       return reply.value;
     };
     backend = (method, ...params) => post(method, params);
-    askMany = async (method, session, ids) => {
+    askMany = async (method, session, ids, patience) => {
       // The backend always answers within seconds, so a long silence means a dead connection.
-      const silence = new AbortController(), timer = setTimeout(() => silence.abort(), 20000);
+      const silence = new AbortController(), timer = setTimeout(() => silence.abort(), patience);
       try { return await post(method, [session, ids], silence.signal); } finally { clearTimeout(timer); }
     };
     const events = new EventSource(server ? '/events' : `/events?t=${token}`);
@@ -173,9 +176,9 @@
     onBackupProgress: callback => subscribe('backup-progress',callback),
     canDevelop: !!tauri,
     canAnalyze: !!tauri || !!server,
-    sharpness: (session,id) => server ? backend('sharpness',session,id) : shell('sharpness_score',{session,id}),
+    sharpness: (session,id) => shell('sharpness_score',{session,id}),
     // Replies hold { id, value } or { id, error } for some of the photos; ask again for the rest. The native scorer takes one at a time.
-    sharpnessMany: (session, ids) => server ? askMany('sharpness-many', session, ids)
+    sharpnessMany: (session, ids, patience) => server ? askMany('sharpness-many', session, ids, patience)
       : api.sharpness(session, ids[0]).then(value => [{ id: ids[0], value }], error => [{ id: ids[0], error: error.message }]),
     cancelSharpness: () => tauri ? shell('sharpness_cancel',{}) : Promise.resolve(),
     keepSharpest: (session,ids) => backend('keep-sharpest',session,ids),
@@ -327,7 +330,7 @@
     decideMany: (session, ids, patch, operation) => backend('decide-many', session, ids, patch, operation),
     history: (session, direction, fields, expectedMove = null) => backend('history', session, direction, fields, expectedMove),
     metadata: (session, id, kind) => backend('metadata', session, id, kind),
-    metadataMany: (session, ids) => askMany('metadata-many', session, ids),
+    metadataMany: (session, ids, patience) => askMany('metadata-many', session, ids, patience),
     previewStatus: (session, id, kind, original = false) => backend('preview-status', session, id, kind, original),
     previewSettings: value => backend('preview-settings', value),
     retryPreview: (session, id) => backend('retry-preview', session, id),
