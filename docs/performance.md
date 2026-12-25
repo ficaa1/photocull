@@ -32,7 +32,7 @@ This creates generated entries and state in a temporary directory and only reads
 
 ## Navigating and searching a shoot
 
-The renderer reuses the visible photo order for navigation and adjacent previews. It runs command availability checks only for matching keys. Metadata and focus analysis still process one photo at a time. They refresh the view on the first result, at most every 200 ms during a run, and at completion.
+The renderer reuses the visible photo order for navigation and adjacent previews. It runs command availability checks only for matching keys. Metadata and focus analysis process one photo at a time, and one request can cover many photos. They refresh the view on the first result, at most every 200 ms during a run, and at completion.
 
 | Action in a 5,000-photo folder | Before | After |
 | --- | ---: | ---: |

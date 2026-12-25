@@ -11,7 +11,7 @@ PhotoCull can run as a self-hosted web app on a home server, next to the photos,
 
 Settings that decide what is written to the photos (burst gap, XMP mapping, colors, creator and copyright) are shared by every browser. How each device behaves is kept in that browser: auto-advance, click zoom, the focus overlay, keyboard shortcuts and the remembered delete mode, which always starts at the server trash. Settings only the desktop app uses are not shown.
 
-A reloaded page returns to the last opened folder. The server keeps up to eight folders open, so several browsers can use it. Each browser sees the others' decisions after reopening the folder.
+A reloaded page returns to the last opened folder. If the connection drops while the page reads metadata and focus scores, it shows **Connection lost. Retrying…** and continues where it stopped once the server answers again. The server keeps up to eight folders open, so several browsers can use it. Each browser sees the others' decisions after reopening the folder.
 
 Measured on a home server (6-core i7-8700K; photos on a NAS over gigabit NFS; Sony A7 III RAW + JPEG pairs): a 414-photo folder was fully prepared in 161 s, with thumbnails done after 27 s. Afterwards the first photo appeared 0.2 s after opening the folder, moving to the next photo took 10–50 ms, and the full-resolution 100% view took 0.3 s.
 

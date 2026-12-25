@@ -40,7 +40,7 @@ const render = async (s, id, settings = {}) => {
   x.putImageData(img, 0, 0);
   return { blob: await c.convertToBlob({ type: 'image/jpeg', quality: .92 }), width: b.width, height: b.height, renderMs: 0, loadMs: 0, histogram: hist };
 };
-window.photocull = Object.freeze({ ...real, desktop: true, canAnalyze: true, canDevelop: true, sharpness: (s, id) => sharpness(s, id),
+window.photocull = Object.freeze({ ...real, desktop: true, canAnalyze: true, canDevelop: true, sharpnessMany: async (s, [id]) => [{ id, value: await sharpness(s, id) }],
   developInfo: async () => ({ base: { profile: { id: 'lc.neutral' }, wb: { mode: 'asShot', temp: 5200, tint: 2 }, light: { exposure: 0 }, optics: { lens_profile: true, vignetting_midpoint: 50 }, detail: { sharpen_amount: 0, nr_luminance: 0, nr_color: 0 } }, asShot: { temp: 5200, tint: 2 }, camera: 'Sony ILCE-7CM2', lensProfile: null, lensCorrection: false, lensDatabase: false }),
   developRender: (s, id, settings) => render(s, id, settings), developResult: (s, id) => render(s, id, {}),
   installedExportProfiles: async () => [], lensDatabase: async () => ({ installed: false, megabytes: 3 }) });
