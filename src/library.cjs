@@ -236,7 +236,7 @@ class Library {
     if (!(await fs.stat(folder)).isDirectory()) throw new Error('Choose a folder of images.');
     const files = [], warnings = [], xmpEntries = new Map();
     let protectedRoots = [];
-    try { protectedRoots = await this.cardRoots(); }
+    try { protectedRoots = await this.cardRoots([folder]); }
     catch { warnings.push('Camera card detection unavailable. Source XMP autosave waits for card detection.'); }
     removable ||= protectedRoots.some(root => inside(root, folder));
     const visit = async dir => {
@@ -581,7 +581,7 @@ class Library {
     this.sidecarWrites = this.sidecarWrites.catch(() => {}).then(async () => {
       if (!pending.length || !shouldWriteSidecars(this.settings(), false)) return;
       let protectedRoots;
-      try { protectedRoots = await this.cardRoots(); }
+      try { protectedRoots = await this.cardRoots([...new Set(pending.map(job => job.s.folder))]); }
       catch {
         for (const s of new Set(pending.map(job => job.s))) this.onWarning({ session: s.id, message: 'Could not check camera cards. Source XMP autosave skipped.' });
         return;
