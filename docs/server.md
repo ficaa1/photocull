@@ -13,6 +13,8 @@ Settings that decide what is written to the photos (burst gap, XMP mapping, colo
 
 A reloaded page returns to the last opened folder. If the connection drops while the page reads metadata and focus scores, it shows **Connection lost. Retrying…** and continues where it stopped once the server answers again. The server keeps up to eight folders open, so several browsers can use it. Each browser sees the others' decisions after reopening the folder.
 
+The server compresses the page and its replies, and browsers keep the page's files until the next version. After updating and restarting the server, reload the page to use the new version. A reverse proxy must not cache `/`: it is sent with `Cache-Control: no-store`.
+
 Measured on a home server (6-core i7-8700K; photos on a NAS over gigabit NFS; Sony A7 III RAW + JPEG pairs): a 414-photo folder was fully prepared in 161 s, with thumbnails done after 27 s. Afterwards the first photo appeared 0.2 s after opening the folder, moving to the next photo took 10–50 ms, and the full-resolution 100% view took 0.3 s.
 
 ## Docker Compose

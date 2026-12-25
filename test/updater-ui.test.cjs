@@ -78,7 +78,7 @@ test('desktop bridge wraps Tauri string and structured rejections in Error insta
 test('browser bridge reports updates as unsupported', async () => {
   const window = {};
   vm.runInNewContext(bridge, { window, location: { search: '', origin: 'http://localhost' }, URLSearchParams,
-    EventSource: class { addEventListener() {} }, document: { addEventListener() {} } });
+    EventSource: class { addEventListener() {} }, document: { addEventListener() {}, querySelector: () => null } });
   assert.equal(window.photocull.desktop, false);
   assert.equal((await window.photocull.checkForUpdates()).status, 'unsupported');
   await assert.rejects(window.photocull.installUpdate(), /only available in the desktop app/);
