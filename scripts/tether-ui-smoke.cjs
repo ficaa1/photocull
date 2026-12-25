@@ -204,6 +204,7 @@ function simulateCamera() {
     lensDatabase: async () => ({ installed: false }),
     onTetherConnection: on('tether-connection'), onTetherProperties: on('tether-properties'), onTetherConfig: on('tether-config-changed'), onTetherTransfer: on('tether-transfer'),
     onTetherLibrary: on('tether-library-delta'), onTetherLive: on('tether-live-state'), onTetherIssue: on('tether-issue'), onTetherComposition: on('tether-composition'),
+    onPreviewState: callback => { on('preview-state')(callback); return real.onPreviewState(callback); },
     onTetherBackfill: on('tether-backfill'), onTetherBackup: on('tether-backup-changed'), onTetherHotFolder: on('tether-hot-folder-status'),
   });
 }
@@ -1307,8 +1308,13 @@ async function main() {
     assert.equal(await page.locator('#camera-preview').isHidden(), true, 'and does not raise the Camera preview badge');
     check('RAW+JPEG: a JPEG-first capture shows its developed RAW once the RAW lands, with accurate stage badges and Primary kept');
 
+    // The backend announces a capture's previews just before the delta that adds it.
+    const beforeCapture = await page.evaluate(() => document.querySelector('.film-card.current img').src);
+    await page.evaluate(id => __camera.emit('preview-state', { id, state: 'invalidated' }), ids[2]);
     await emitDelta({ firstArrival: false, upserts: [jpegFirst] });
     await page.waitForFunction(id => state.session.items.some(i => i.id === id), ids[2]);
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => document.querySelector('.film-card.current img').src), beforeCapture, 'a new capture leaves the photos on screen loaded');
     await page.evaluate(() => {
       const create = URL.createObjectURL; window.__created = [];
       window.__urlOf = new Map();

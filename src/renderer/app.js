@@ -640,7 +640,7 @@ function renderDecision(item) {
 }
 
 api.onPreviewState(status => {
-  if(status.state==='invalidated' && state.session?.items.some(i=>i.id===status.id)){refreshPreviews();return;}
+  if (status.state === 'invalidated') { queuePreviewRefresh(status.id); return; }
   if (status.id !== state.selected || !photoStage() || $('review-image').dataset.complete) return;
   if (status.state === 'queued' || status.state === 'rendering') {
     $('image-loading').hidden = false;
@@ -648,7 +648,18 @@ api.onPreviewState(status => {
   }
 });
 
+const stalePreviews = new Set();
+let staleTimer = 0;
+function queuePreviewRefresh(id) {
+  stalePreviews.add(id);
+  // Not an animation frame: hidden windows get none, and a grid cleared inside one paints empty until the next.
+  staleTimer ||= setTimeout(() => {
+    if (state.session?.items.some(item => stalePreviews.has(item.id))) refreshPreviews(); else clearStalePreviews();
+  }, 16);
+}
+function clearStalePreviews() { clearTimeout(staleTimer); staleTimer = 0; stalePreviews.clear(); }
 function refreshPreviews() {
+  clearStalePreviews();
   state.previewRevision++; state.generation++;
   gridNodes.clear(); $('grid-content').replaceChildren();
   loupe.invalidate();
@@ -1807,7 +1818,8 @@ function applyTetherDelta(delta) {
   const items = state.session.items.filter(i => !removed.has(i.id) && !remap.has(i.id) || upserted.has(i.id)), byId = new Map(items.map(i => [i.id, i]));
   for (const patch of delta.upserts || []) {
     const item = byId.get(patch.id);
-    if (!item) { items.push({ ...patch }); continue; }
+    // A photo new to the session has no earlier pixels to replace.
+    if (!item) { items.push({ ...patch }); stalePreviews.delete(patch.id); continue; }
     if ((item.contentRev || 0) !== (patch.contentRev || 0)) { refresh = true; gridNodes.get(item.id)?.remove(); gridNodes.delete(item.id); filmNodes.delete(item.id); }
     Object.assign(item, patch);
   }
