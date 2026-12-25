@@ -9,63 +9,70 @@ const { SUPPORTED } = require('./library.cjs');
 const RUN = { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 };
 // Win32_LogicalDisk.DriveType
 const REMOVABLE = 2, FIXED = 3, NETWORK = 4, OPTICAL = 5;
-const PATIENCE_MS = 1000;
-const WINDOWS_QUERY = `$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,VolumeSerialNumber,DriveType) | ConvertTo-Json -Compress`;
+const PATIENCE_MS = 1000, POLL_MAX_AGE_MS = 60_000, MAX_AGE_MS = 120_000;
+// Console code pages can break the JSON around a label, so only drives that can be cards carry theirs.
+const WINDOWS_QUERY = `$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,@{n='VolumeName';e={if($_.DriveType -in @(2,3)){$_.VolumeName}else{$null}}},VolumeSerialNumber,DriveType) | ConvertTo-Json -Compress`;
 async function queryWindows(powershell = 'powershell.exe') {
   const { stdout } = await execute(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_QUERY], RUN);
   return JSON.parse(stdout.replace(/^\uFEFF/, '') || '[]');
 }
+const typeOf = drive => Number(drive?.DriveType);
 const lettered = value => (Array.isArray(value) ? value : value ? [value] : []).filter(d => /^[A-Za-z]:$/.test(d.DeviceID));
 function windowsRoots(value, wsl = false) {
-  return lettered(value).filter(d => [REMOVABLE, FIXED].includes(Number(d.DriveType))).map(d => ({
+  return lettered(value).filter(d => [REMOVABLE, FIXED].includes(typeOf(d))).map(d => ({
     root: wsl ? `/mnt/${d.DeviceID[0].toLowerCase()}` : d.DeviceID + '\\',
-    label: d.VolumeName || d.DeviceID, removable: Number(d.DriveType) === REMOVABLE, identity: d.VolumeSerialNumber || d.DeviceID,
+    label: d.VolumeName || d.DeviceID, removable: typeOf(d) === REMOVABLE, identity: d.VolumeSerialNumber || d.DeviceID,
   }));
 }
-// Node may report a wider volume serial number than Win32_LogicalDisk, which has its low 32 bits. Zero identifies nothing.
-function describes(serial, volume) {
-  if (!volume) return volume === '' && !serial;
-  return !!serial && !/^0*$/.test(serial) && volume.split(':')[0].padStart(8, '0').slice(-8) === serial.toLowerCase().padStart(8, '0');
+// Node may report a wider serial number than Win32_LogicalDisk, which has its low 32 bits. Zero identifies nothing, but some
+// cameras format every card with it, and a removable drive counts as a card whichever volume it holds.
+function describes(drive, volume) {
+  if (!volume) return volume === '' && !drive?.VolumeSerialNumber;
+  const serial = (drive?.VolumeSerialNumber || '').toLowerCase().padStart(8, '0');
+  return volume.dev.toString(16).padStart(8, '0').slice(-8) === serial && (typeOf(drive) === REMOVABLE || serial !== '00000000');
 }
+const sameVolume = (drive, before, now) => before && now ? before.dev === now.dev && (typeOf(drive) === REMOVABLE || before.ino === now.ino) : before === now;
 // Reuses PowerShell's answer only while every drive letter still holds the volume that answer described.
 class WindowsDrives {
   constructor({ query = queryWindows, stat = fs.stat } = {}) {
     this.query = query; this.stat = stat;
-    this.known = null; this.latest = null; this.order = 0; this.hung = new Set();
+    this.known = null; this.latest = null; this.order = 0; this.reads = new Map();
   }
-  async list({ folders = [], maxAgeMs = Infinity } = {}) {
+  async list({ folders = [], maxAgeMs = MAX_AGE_MS } = {}) {
     const asked = ++this.order, known = this.known;
     if (known && performance.now() - known.at < maxAgeMs && await this.unchanged(known, folders)) return known.drives;
     // A query that began before this caller asked may have missed the newest card.
     if (!(this.latest?.started > asked)) this.latest = this.ask();
     return this.latest.answer;
   }
-  async unchanged({ volumes }, folders) {
+  async unchanged({ found, volumes }, folders) {
     // A folder on a letter that was a network or optical drive has nothing to compare with.
     const letters = folders.map(folder => /^[a-z](?=:)/i.exec(folder)?.[0].toUpperCase()).filter(Boolean);
     if (letters.some(letter => !volumes.has(letter))) return false;
-    return (await Promise.all([...volumes].map(async ([letter, volume]) => await this.volume(letter) === volume))).every(Boolean);
+    return (await Promise.all([...volumes].map(async ([letter, volume]) => sameVolume(found.get(letter), volume, await this.volume(letter))))).every(Boolean);
   }
   ask() {
-    const request = { started: ++this.order };
+    const request = { started: ++this.order }, at = performance.now();
     request.answer = (async () => {
       const drives = lettered(await this.query()), found = new Map(drives.map(d => [d.DeviceID[0].toUpperCase(), d]));
       // A disconnected network drive can hold one of Node's four file threads for many seconds.
-      const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].filter(letter => ![NETWORK, OPTICAL].includes(Number(found.get(letter)?.DriveType)));
+      const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].filter(letter => ![NETWORK, OPTICAL].includes(typeOf(found.get(letter))));
       const volumes = new Map(await Promise.all(letters.map(async letter => [letter, await this.volume(letter)])));
-      const described = [...volumes].every(([letter, volume]) => describes(found.get(letter)?.VolumeSerialNumber, volume));
-      if (this.latest === request) this.known = described ? { drives, volumes, at: performance.now() } : null;
+      const described = [...volumes].every(([letter, volume]) => describes(found.get(letter), volume));
+      if (this.latest === request) this.known = described ? { drives, found, volumes, at } : null;
       return drives;
     })();
     return request;
   }
-  // '' is a letter without a readable volume, null one that did not answer in time.
+  // '' is a letter without a readable volume, null one that did not answer in time. Each letter holds at most one file thread.
   async volume(letter) {
-    if (this.hung.has(letter)) return null;
-    let timer;
-    const read = this.stat(`${letter}:\\`, { bigint: true }).then(s => `${s.dev.toString(16)}:${s.ino}`, () => '')
-      .finally(() => { clearTimeout(timer); this.hung.delete(letter); });
-    return Promise.race([read, new Promise(resolve => { timer = setTimeout(() => { this.hung.add(letter); resolve(null); }, PATIENCE_MS); })]);
+    for (let running; (running = this.reads.get(letter)); await running.done) if (running.late) return null;
+    const read = { late: false }; let timer;
+    this.reads.set(letter, read);
+    const finished = this.stat(`${letter}:\\`, { bigint: true }).then(({ dev, ino }) => ({ dev, ino }), () => '')
+      .finally(() => { clearTimeout(timer); this.reads.delete(letter); });
+    read.done = Promise.race([finished, new Promise(resolve => { timer = setTimeout(() => { read.late = true; resolve(null); }, PATIENCE_MS); })]);
+    return read.done;
   }
 }
 const windowsDrives = new WindowsDrives();
@@ -110,7 +117,7 @@ async function macRoots({ execute: run = execute, volumeRoot = '/Volumes', readD
   }
   return result;
 }
-// folders: where the caller is about to read or write; maxAgeMs: when to ask Windows again even if no drive changed.
+// folders: where the caller is about to read or write; maxAgeMs: when to ask Windows again even if no drive changed, 0 for always.
 async function discoverDevices(config = {}, { folders, maxAgeMs } = {}) {
   let roots = [];
   if (process.platform === 'win32') {
@@ -159,23 +166,27 @@ class DeviceMonitor {
     this.discover = discover; this.onChange = onChange; this.intervalMs = intervalMs;
     this.devices = []; this.error = ''; this.busy = null; this.stopped = false;
   }
-  async refresh() {
-    if (this.busy) return this.busy;
-    this.busy = (async () => {
+  // Only the timer accepts a remembered answer. A caller who needs the current one waits out the timer's check.
+  async refresh({ maxAgeMs = 0 } = {}) {
+    if (this.busy && (maxAgeMs || !this.busy.remembered)) return this.busy.done;
+    const before = this.busy, work = { remembered: maxAgeMs > 0 };
+    this.busy = work;
+    work.done = (async () => {
+      if (before) await before.done;
       try {
-        const devices = await this.discover();
+        const devices = await this.discover({ maxAgeMs });
         if (this.stopped) return this.snapshot();
         const changed = JSON.stringify(devices) !== JSON.stringify(this.devices) || this.error;
         this.devices = devices; this.error = '';
         if (changed) this.onChange(this.snapshot());
       } catch { if (!this.stopped) { this.error = 'Card detection unavailable. You can still open a folder.'; this.onChange(this.snapshot()); } }
-      finally { this.busy = null; }
+      finally { if (this.busy === work) this.busy = null; }
       return this.snapshot();
     })();
-    return this.busy;
+    return work.done;
   }
   snapshot() { return { devices: this.devices, error: this.error }; }
-  start() { void this.refresh(); this.timer = setInterval(() => void this.refresh(), this.intervalMs); this.timer.unref(); }
-  async close() { this.stopped = true; clearInterval(this.timer); await this.busy; }
+  start() { const poll = () => void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS }); poll(); this.timer = setInterval(poll, this.intervalMs); this.timer.unref(); }
+  async close() { this.stopped = true; clearInterval(this.timer); await this.busy?.done; }
 }
 module.exports = { discoverDevices, inspectRoots, WindowsDrives, windowsRoots, linuxRoots, DeviceMonitor, macRoots, parseDiskInfo };

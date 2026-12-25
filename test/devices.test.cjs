@@ -3,7 +3,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { windowsRoots, linuxRoots, inspectRoots, WindowsDrives, DeviceMonitor } = require('../src/devices.cjs');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const readline = require('node:readline');
+const { discoverDevices, windowsRoots, linuxRoots, inspectRoots, WindowsDrives, DeviceMonitor } = require('../src/devices.cjs');
 test('Windows volumes and nested Linux removable partitions map to card roots', () => {
   assert.deepEqual(windowsRoots({ DeviceID: 'F:', VolumeName: 'SONY', VolumeSerialNumber: 'ABC', DriveType: 2 }), [{ root: 'F:\\', label: 'SONY', removable: true, identity: 'ABC' }]);
   assert.equal(windowsRoots([{ DeviceID: 'F:', DriveType: 2 }], true)[0].root, '/mnt/f');
@@ -17,15 +20,15 @@ function pc(drives) {
   own.query = async () => { own.queries++; return own.describe(); };
   own.stat = async root => {
     const letter = root[0], drive = own.drives[letter]; own.stats.push(letter);
-    if (own.hang.has(letter)) return new Promise(() => {});
+    if (own.hang.has(letter)) await new Promise(resolve => { own.release = resolve; });
     if (!drive?.serial) throw Object.assign(new Error('no volume'), { code: 'ENOENT' });
-    return { dev: BigInt('0x' + (drive.wide || '') + drive.serial), ino: BigInt(drive.ino ?? 5) };
+    return { dev: drive.dev ?? BigInt('0x' + (drive.wide || '') + drive.serial), ino: BigInt(drive.ino ?? 5) };
   };
   own.windows = new WindowsDrives(own);
   own.types = async use => Object.fromEntries((await own.windows.list(use)).map(d => [d.DeviceID[0], d.DriveType]));
   return own;
 }
-const C = { type: 3, serial: '1A2B3C4D' }, CARD = { type: 2, serial: 'A0B1C2D3' }, DISK = { type: 3, serial: '0B1C2D3E' };
+const C = { type: 3, serial: '1A2B3C4D' }, CARD = { type: 2, serial: 'A0B1C2D3' }, DISK = { type: 3, serial: '0B1C2D3E' }, ZERO = { type: 2, serial: '00000000' };
 
 test('Windows is asked again for exactly the drive changes that can hide a card', async () => {
   for (const [name, before, after, asks, use] of [
@@ -38,7 +41,11 @@ test('Windows is asked again for exactly the drive changes that can hide a card'
     ['a card in place of a disk', { C, E: DISK }, { C, E: CARD }, 1],
     ['another card on the letter', { C, E: CARD }, { C, E: { ...CARD, serial: '11111111' } }, 1],
     ['a card with the serial number of the disk before it', { C, E: DISK }, { C, E: { ...DISK, type: 2, ino: 1 } }, 1],
-    ['a volume without a serial number', { C, E: { ...DISK, serial: '00000000' } }, { C, E: { type: 2, serial: '00000000' } }, 1],
+    ['a disk without a serial number', { C, E: { ...ZERO, type: 3 } }, { C, E: ZERO }, 1],
+    ['a card without a serial number', { C, E: ZERO }, { C, E: ZERO }, 0],
+    ['a card whose root ID changes', { C, E: CARD }, { C, E: { ...CARD, ino: 6 } }, 0],
+    ['a disk whose root ID changes', { C, E: DISK }, { C, E: { ...DISK, ino: 6 } }, 1],
+    ['volume IDs this Node cannot read', { C, E: { ...CARD, dev: 0n } }, { C, E: { ...CARD, serial: '11111111', dev: 0n } }, 1],
     ['a card on a former network letter, seen by its folder', { C, Z: { type: 4, serial: '22222222' } }, { C, Z: CARD }, 1, { folders: ['Z:\\DCIM'] }],
     ['an old answer', { C }, { C }, 1, { maxAgeMs: 0 }],
   ]) {
@@ -49,10 +56,25 @@ test('Windows is asked again for exactly the drive changes that can hide a card'
   }
 });
 test('a drive that changes while Windows answers is not trusted afterwards', async () => {
-  const own = pc({ C, E: DISK }), describe = own.describe;
-  own.describe = () => { const seen = describe(); own.drives = { C, E: CARD }; own.describe = describe; return seen; };
-  await own.windows.list();
-  assert.equal((await own.types()).E, 2); assert.equal(own.queries, 2);
+  for (const before of [DISK, { type: 2 }, { ...CARD, serial: '11111111' }]) {
+    const own = pc({ C, E: before }), describe = own.describe;
+    own.describe = () => { const seen = describe(); own.drives = { C, E: CARD }; own.describe = describe; return seen; };
+    await own.windows.list();
+    assert.deepEqual((await own.windows.list()).find(d => d.DeviceID === 'E:'), { DeviceID: 'E:', DriveType: 2, VolumeSerialNumber: CARD.serial, VolumeName: null });
+    assert.equal(own.queries, 2);
+  }
+});
+test('two cards without a serial number swap to the new label once the answer is old', async () => {
+  const own = pc({ C, E: { ...ZERO, label: 'FIRST' } }); await own.windows.list();
+  own.drives = { C, E: { ...ZERO, label: 'SECOND' } };
+  const card = async maxAgeMs => (await own.windows.list({ maxAgeMs })).find(d => d.DeviceID === 'E:');
+  assert.equal((await card(60_000)).DriveType, 2); assert.equal((await card(0)).VolumeName, 'SECOND'); assert.equal((await card(60_000)).VolumeName, 'SECOND');
+});
+test('no caller gets an answer older than two minutes, even while Windows cannot be asked', async t => {
+  const own = pc({ C }); let now = performance.now(); t.mock.method(performance, 'now', () => now);
+  await own.windows.list(); own.windows.query = async () => { throw new Error('PowerShell failed'); };
+  now += 110_000; assert.deepEqual(await own.types({ folders: ['C:\\Photos'] }), { C: 3 });
+  now += 20_000; await assert.rejects(own.windows.list({ folders: ['C:\\Photos'] }), /PowerShell failed/);
 });
 test('concurrent checks share a query only when it began after they asked', async () => {
   const own = pc({ C }), answers = [], query = own.query;
@@ -68,13 +90,15 @@ test('concurrent checks share a query only when it began after they asked', asyn
   assert.deepEqual((await Promise.all(together)).map(types => types.E), [3, 3, 3]); assert.equal(own.queries, 2);
   assert.equal((await own.types()).E, 2, 'the older answer must not replace the newer one');
 });
-test('network and optical drives are never read, and a drive that hangs is read once', async () => {
+test('network and optical drives are never read, and a drive that hangs holds one read', async () => {
   const own = pc({ C, D: { type: 5, serial: '33333333' }, Z: { type: 4, serial: '22222222' } });
   await own.windows.list(); await own.windows.list();
   assert.equal(own.queries, 1); assert.ok(own.stats.includes('C')); assert.ok(!own.stats.some(letter => 'DZ'.includes(letter)));
   own.drives = { ...own.drives, E: CARD }; own.hang.add('E'); own.stats = [];
-  for (let i = 0; i < 3; i++) assert.equal((await own.types()).E, 2);
-  assert.equal(own.queries, 4); assert.equal(own.stats.filter(letter => letter === 'E').length, 1);
+  assert.deepEqual((await Promise.all([own.types(), own.types(), own.types()])).map(types => types.E), [2, 2, 2]);
+  assert.equal((await own.types()).E, 2); assert.equal(own.stats.filter(letter => letter === 'E').length, 1);
+  own.hang.clear(); own.release(); await new Promise(setImmediate);
+  await own.windows.list(); own.queries = 0; await own.windows.list(); assert.equal(own.queries, 0, 'a drive that answers again is trusted again');
 });
 test('a failed Windows query reaches the caller unless the drives still match an earlier answer', async () => {
   const own = pc({ C }); own.windows.query = async () => { throw new Error('PowerShell failed'); };
@@ -83,6 +107,54 @@ test('a failed Windows query reaches the caller unless the drives still match an
   own.windows.query = async () => { throw new Error('PowerShell failed'); };
   assert.deepEqual(await own.types(), { C: 3 });
   own.drives = { C, E: CARD }; await assert.rejects(own.windows.list(), /PowerShell failed/);
+});
+test('discovery asks PowerShell only as often as its caller allows', { skip: process.platform === 'win32' && 'a script cannot stand in for powershell.exe' }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-powershell-')), log = path.join(root, 'log'), saved = process.env.PATH, platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(async () => { process.env.PATH = saved; Object.defineProperty(process, 'platform', platform); await fs.rm(root, { recursive: true }); });
+  await fs.writeFile(path.join(root, 'powershell.exe'), `#!/bin/sh\necho x >> '${log}'\necho '[{"DeviceID":"E:","DriveType":2},{"DeviceID":"Z:","DriveType":4}]'\n`, { mode: 0o755 });
+  process.env.PATH = root + path.delimiter + saved; Object.defineProperty(process, 'platform', { value: 'win32' });
+  const asked = async use => { await fs.writeFile(log, ''); await discoverDevices({}, use); return (await fs.readFile(log, 'utf8')).length / 2; };
+  assert.equal(await asked(), 1); assert.equal(await asked(), 0); assert.equal(await asked({ maxAgeMs: 60_000 }), 0);
+  assert.equal(await asked({ maxAgeMs: 0 }), 1); assert.equal(await asked({ folders: ['E:\\DCIM'] }), 0); assert.equal(await asked({ folders: ['Z:\\DCIM'] }), 1);
+});
+test('labels of network and optical drives cannot break the Windows answer', { skip: process.platform !== 'win32' && 'needs PowerShell' }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-labels-')), saved = process.env.PSModulePath; await fs.mkdir(path.join(root, 'Drives'));
+  t.after(async () => { process.env.PSModulePath = saved; await fs.rm(root, { recursive: true }); });
+  const drive = (letter, type, label) => `[pscustomobject]@{DeviceID='${letter}:';VolumeName=${label};VolumeSerialNumber=$null;DriveType=[uint32]${type}}`, quoted = "([char]0x201C+'disc'+[char]0x201D)";
+  await fs.writeFile(path.join(root, 'Drives', 'Drives.psm1'), `function Get-CimInstance { ${drive('Q', 5, quoted)}; ${drive('R', 4, quoted)}; ${drive('S', 2, "'CARD'")} }\nExport-ModuleMember Get-CimInstance`);
+  process.env.PSModulePath = root + path.delimiter + saved;
+  const drives = await new WindowsDrives({ stat: async () => { throw new Error('no volume'); } }).list();
+  assert.deepEqual(drives.map(d => [d.DeviceID, d.VolumeName]), [['Q:', null], ['R:', null], ['S:', 'CARD']]);
+});
+test('every decision in the app asks for its own folder or for a new answer; only the timer accepts a remembered one', { timeout: 20000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'photocull-fresh-'))), card = path.join(root, 'card'), other = path.join(root, 'other'), world = path.join(root, 'inserted'), log = path.join(root, 'log');
+  for (const dir of [card, other]) { await fs.mkdir(dir); await fs.writeFile(path.join(dir, 'photo.ARW'), 'synthetic photo'); }
+  // The remembered answer never knows this card, like a card on a former network letter.
+  await fs.writeFile(path.join(root, 'drives.cjs'), `const fs = require('node:fs'), devices = require(${JSON.stringify(path.resolve(__dirname, '../src/devices.cjs'))}), card = ${JSON.stringify(card)};
+    devices.discoverDevices = async (_, { folders = [], maxAgeMs } = {}) => {
+      fs.appendFileSync(${JSON.stringify(log)}, maxAgeMs + '\\n');
+      const seen = maxAgeMs === 0 || maxAgeMs === undefined && folders.includes(card);
+      return seen && fs.existsSync(${JSON.stringify(world)}) ? [{ id: 'card', root: card, identity: 'SERIAL', label: 'CARD', camera: true, removable: true, photoRoot: card }] : [];
+    };`);
+  const child = spawn(process.execPath, ['-r', path.join(root, 'drives.cjs'), path.resolve(__dirname, '../src/backend.cjs')], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, PHOTOCULL_SMOKE_TEST: '', PHOTOCULL_DATA_DIR: path.join(root, 'data') } });
+  const exited = once(child, 'exit'); t.after(async () => { child.stdin.end(); await exited; await fs.rm(root, { recursive: true, force: true }); });
+  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator](); let seq = 0;
+  const until = async matches => { for (;;) { const entry = JSON.parse((await lines.next()).value); if (matches(entry)) return entry; } };
+  const call = async (method, ...params) => { const id = ++seq; child.stdin.write(JSON.stringify({ id, method, params }) + '\n'); const reply = await until(entry => entry.id === id); if (!reply.ok) throw new Error(reply.error); return reply.value; };
+  const insert = async () => fs.writeFile(world, ''), remove = async () => { await fs.rm(world); assert.deepEqual((await call('devices')).devices, []); };
+  await until(entry => entry.ready);
+  const session = await call('scan', card, false), id = session.items[0].id; assert.equal(session.removable, false);
+  assert.ok(Number((await fs.readFile(log, 'utf8')).split('\n')[0]) > 0, 'the timer may use a remembered answer');
+  await insert();
+  await assert.rejects(call('batch-rename-apply', session.id, [id], { template: '{name}-x' }), /unavailable on camera cards/);
+  await assert.rejects(call('tether-check-destination', card, null), /Camera cards cannot be tether destinations/);
+  await call('decide', session.id, id, { rating: 3 }); await call('scan', other, false);
+  assert.deepEqual(await fs.readdir(card), ['photo.ARW']);
+  assert.equal((await call('scan', card, false)).removable, true);
+  assert.equal((await call('devices')).devices.length, 1); await remove(); await insert();
+  const backup = path.join(root, 'backup'); await fs.mkdir(backup); await call('backup-start', card, backup); await remove();
+  await insert(); assert.equal((await call('backup-status', card)).safe, true);
+  await remove(); assert.equal((await call('backup-status', card)).safe, false);
 });
 test('camera discovery finds DCIM case-insensitively, ignores internal folders and empty readers', async t => {
   const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'photocull-device-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -106,6 +178,14 @@ test('monitor detects insertion, replacement and removal without overlapping dis
   const before = count, first = monitor.refresh(), duplicate = monitor.refresh();
   release([]); await Promise.all([first, duplicate]); assert.equal(count, before + 1);
   await monitor.close();
+});
+test('an explicit refresh waits out the timer check and makes its own', async t => {
+  const checks = [], monitor = new DeviceMonitor({ intervalMs: 1e6, discover: use => new Promise(resolve => checks.push({ ...use, answer: resolve })) }); t.after(() => monitor.close());
+  monitor.start(); assert.ok(checks[0].maxAgeMs > 0);
+  const explicit = monitor.refresh(), joined = monitor.refresh(); checks[0].answer([]);
+  while (checks.length < 2) await new Promise(setImmediate);
+  assert.equal(checks[1].maxAgeMs, 0); checks[1].answer([{ id: 'card' }]);
+  assert.deepEqual((await explicit).devices, [{ id: 'card' }]); assert.deepEqual((await joined).devices, [{ id: 'card' }]); assert.equal(checks.length, 2);
 });
 
 // macRoots builds POSIX paths, so this only runs where path is POSIX.

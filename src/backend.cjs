@@ -105,7 +105,7 @@ async function start() {
   const transfers = new TransferService({ recipeSettings: id => recipes.get(id)?.settings, onProgress: value => send('copy-progress', value), captureDate: item => previews.metadata(item).then(data => data.captured) });
   const backups = new BackupService(dataDir, { onProgress: value => send('backup-progress', value) });
   const cards = smoke ? async () => process.env.PHOTOCULL_TEST_DEVICES ? JSON.parse(await fs.readFile(process.env.PHOTOCULL_TEST_DEVICES, 'utf8')) : [] : use => discoverDevices(settings.value, use);
-  const devices = new DeviceMonitor({ discover: async () => { const found=await cards({ maxAgeMs: 60_000 });if(!smoke)for(const device of found)device.backup=await backups.snapshot(device.root,'volume:'+device.identity).catch(()=>null);return found; }, onChange: value => send('devices-changed', value) });
+  const devices = new DeviceMonitor({ discover: async use => { const found=await cards(use);if(!smoke)for(const device of found)device.backup=await backups.snapshot(device.root,'volume:'+device.identity).catch(()=>null);return found; }, onChange: value => send('devices-changed', value) });
   const GB = 1024 ** 3;
   previews = new PreviewService(path.join(dataDir, 'previews'), { rendering: settings.value.rawRendering, maxDiskBytes: settings.value.previewCacheGB * GB, onState: status => send('preview-state', status) });
   externalEdits = new ExternalEdits(library, previews.exif, () => settings.value); await externalEdits.init();
@@ -153,6 +153,7 @@ async function start() {
     return run;
   };
   const backupSource = async source => { if(typeof source !== 'string' || !path.isAbsolute(source))throw new Error('Choose a card or folder.');const real=await fs.realpath(source);if(!(await fs.stat(real)).isDirectory())throw new Error('Choose a folder.');return real; };
+  const cardAt = async root => { const find=()=>devices.devices.find(d=>d.root===root);if(!find())await devices.refresh();return find(); };
   previews.editorName = id => settings.value.editors.find(e=>e.id===id)?.name;
   let contactSheet = null;
   let importing=false;
@@ -203,11 +204,10 @@ async function start() {
     'log-folder': () => logger.folder,
     'manual-card': async source => { requireIdle();const root=await backupSource(source);await settings.update({manualCards:[...new Set([...settings.value.manualCards,root])]});return devices.refresh(); },
     'backup-start': async (source,destination,options={}) => {
-      requireIdle(); source=await backupSource(source);requireIdle();
-      const device=devices.devices.find(d=>d.root===source);
+      requireIdle(); source=await backupSource(source);const device=await cardAt(source);requireIdle();
       return backups.start(source,destination,{identity:device ? 'volume:'+(device.identity||device.id) : 'folder:'+source,label:device?.label || path.basename(source),template:options.template || settings.value.backupTemplate});
     },
-    'backup-status': async source => { requireIdle();source=await backupSource(source);const device=devices.devices.find(d=>d.root===source);return backups.status(source,device ? 'volume:'+(device.identity||device.id) : 'folder:'+source); },
+    'backup-status': async source => { requireIdle();source=await backupSource(source);const device=await cardAt(source);return backups.status(source,device ? 'volume:'+(device.identity||device.id) : 'folder:'+source); },
     'backup-cancel': () => backups.cancel(),
     // Develop (rendering is in the shell, src-tauri/src/develop.rs).
     'recipes': () => ({ recipes: recipes.list(), defaultRecipe: settings.value.defaultRecipe, warning: recipes.warning }),
