@@ -578,6 +578,15 @@ test('next capture adjustments: default, recipe, last and primary with selective
   // A JPEG-only exposure carries no Develop state.
   const jpeg = await ctx.accept({ roles: ['jpeg'] });
   assert.ok(!ctx.item((await ctx.deliver(jpeg.exposureId, 'DSC00014.JPG')).result.itemId).develop);
+  // Nor is it Last, unless its RAW arrives after all.
+  const lastRaw = ctx.library.get(ctx.session).items.filter(i => i.raw).at(-1);
+  await ctx.library.developSet(ctx.session, [lastRaw.id], { settings: { light: { exposure: -0.75 } } });
+  await configure({ mode: 'last', groups: ['light'] });
+  const plain = await ctx.accept({ roles: ['jpeg'] }); await ctx.deliver(plain.exposureId, 'DSC00015.JPG');
+  assert.deepEqual(settingsOf(await shoot('DSC00016.ARW')).light, { exposure: -0.75 });
+  const surprise = await ctx.accept({ roles: ['jpeg'] }), raw = ctx.item((await ctx.deliver(surprise.exposureId, 'DSC00017.ARW')).result.itemId);
+  await ctx.library.developSet(ctx.session, [raw.id], { settings: { light: { exposure: 0.25 } } });
+  assert.deepEqual(settingsOf(await shoot('DSC00018.ARW')).light, { exposure: 0.25 });
 });
 
 test('next capture metadata snapshots a preset, latches None and honors the XMP policy', async t => {

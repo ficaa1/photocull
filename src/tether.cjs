@@ -874,8 +874,9 @@ class TetherService {
     }
     if (adjustments.mode === 'last') {
       // Ordinals, not arrival order, decide which exposure is Last.
-      const last = Object.values(ledger.exposures).filter(e => e.expectedHostRoles.includes('raw') || Object.values(ledger.members).some(m => m.exposureId === e.exposureId && m.role === 'raw'))
-        .sort((a, b) => b.ordinal - a.ordinal)[0];
+      const withRaw = new Set(Object.values(ledger.members).filter(m => m.role === 'raw').map(m => m.exposureId));
+      const last = Object.values(ledger.exposures).filter(e => e.expectedHostRoles.includes('raw') || withRaw.has(e.exposureId))
+        .reduce((newest, e) => newest?.ordinal >= e.ordinal ? newest : e, null);
       if (!last) return frozen(base, 'Default · first capture');
       const item = this.sessionItem(shoot, last.currentItemId);
       const source = item?.raw ? this.donorSettings(shoot.shootId, item, base) : last.frozenPolicy.adjustments.settings;
