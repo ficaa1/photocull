@@ -122,7 +122,8 @@ test('labels of network and optical drives cannot break the Windows answer', { s
   t.after(async () => { process.env.PSModulePath = saved; await fs.rm(root, { recursive: true }); });
   const drive = (letter, type, label) => `[pscustomobject]@{DeviceID='${letter}:';VolumeName=${label};VolumeSerialNumber=$null;DriveType=[uint32]${type}}`, quoted = "([char]0x201C+'disc'+[char]0x201D)";
   await fs.writeFile(path.join(root, 'Drives', 'Drives.psm1'), `function Get-CimInstance { ${drive('Q', 5, quoted)}; ${drive('R', 4, quoted)}; ${drive('S', 2, "'CARD'")} }\nExport-ModuleMember Get-CimInstance`);
-  process.env.PSModulePath = root + path.delimiter + saved;
+  // Only the system's own modules besides: searching every installed one can take longer than the query may.
+  process.env.PSModulePath = [root, path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules')].join(path.delimiter);
   const drives = await new WindowsDrives({ stat: async () => { throw new Error('no volume'); } }).list();
   assert.deepEqual(drives.map(d => [d.DeviceID, d.VolumeName]), [['Q:', null], ['R:', null], ['S:', 'CARD']]);
 });
