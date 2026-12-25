@@ -114,7 +114,7 @@ async function main() {
     await card('DSC_0010').click(); await page.keyboard.press('x');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1' && !state.pendingSaves);
     await card('DSC_0008').click({ modifiers: ['Control'] }); await card('DSC_0009').click();
-    assert.equal(await card('DSC_0010').count(), 0, 'it leaves with the next drawing');
+    await card('DSC_0010').waitFor({ state: 'detached' }); // It leaves with the next drawing.
     await page.keyboard.press('Control+z');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '0');
     assert.equal(await page.evaluate(() => photo().name), 'DSC_0010.jpg', 'undo goes back to it');
