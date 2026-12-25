@@ -9,7 +9,7 @@ const { SUPPORTED } = require('./library.cjs');
 const RUN = { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 };
 // Win32_LogicalDisk.DriveType
 const REMOVABLE = 2, FIXED = 3, NETWORK = 4, OPTICAL = 5;
-const PATIENCE_MS = 1000, POLL_MAX_AGE_MS = 60_000, MAX_AGE_MS = 120_000;
+const PATIENCE_MS = 1000, POLL_MAX_AGE_MS = 60_000, MAX_AGE_MS = 120_000, STATE_MAX_AGE_MS = 60_000, STATE_LIMIT_MS = 600_000;
 // Console code pages can break the JSON around a label, so only drives that can be cards carry theirs.
 const WINDOWS_QUERY = `$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,@{n='VolumeName';e={if($_.DriveType -in @(2,3)){$_.VolumeName}else{$null}}},VolumeSerialNumber,DriveType) | ConvertTo-Json -Compress`;
 async function queryWindows(powershell = 'powershell.exe') {
@@ -161,33 +161,113 @@ async function inspectRoots(roots, { cardFolders = ['DCIM'] } = {}) {
   }
   return [...unique.values()].sort((a, b) => a.root.localeCompare(b.root));
 }
+// Tells apart two cards that share a drive letter and serial number. File IDs are left out: FAT has none that last.
+const sealOf = async ({ root, photoRoot }) => {
+  const [volume, photos] = await Promise.all([root, photoRoot].map(folder => fs.stat(folder).catch(() => null)));
+  return volume && photos ? [volume.dev, volume.birthtimeMs, photos.birthtimeMs, photos.mtimeMs].join() : null;
+};
+// inspect(device, signal) gives a card's backup state, which can take minutes, so cards are listed with { checking: true } until it is known.
 class DeviceMonitor {
-  constructor({ discover = discoverDevices, onChange = () => {}, intervalMs = 5000 } = {}) {
-    this.discover = discover; this.onChange = onChange; this.intervalMs = intervalMs;
+  constructor({ discover = discoverDevices, inspect = null, onChange = () => {}, intervalMs = 5000 } = {}) {
+    this.discover = discover; this.inspect = inspect; this.onChange = onChange; this.intervalMs = intervalMs;
     this.devices = []; this.error = ''; this.busy = null; this.stopped = false;
+    this.states = new Map(); this.tookMs = new Map(); this.queue = new Map(); this.running = null; this.draining = false; this.ticked = 0;
+    // Replies and events can overtake each other on the way to the page, also across a restart of this process.
+    this.rev = Date.now();
   }
   // Only the timer accepts a remembered answer, which only Windows has. A caller who needs the current one waits out the timer's check.
   async refresh({ maxAgeMs = 0 } = {}) {
-    if (this.busy && (maxAgeMs || !this.busy.remembered)) return this.busy.done;
+    if (this.busy && (maxAgeMs || !this.busy.remembered)) { const joined = await this.busy.done; if (!maxAgeMs) this.check(this.devices); return joined; }
     const before = this.busy, work = { remembered: maxAgeMs > 0 && process.platform === 'win32' };
     this.busy = work;
     work.done = (async () => {
       try {
         if (before) await before.done;
         if (this.stopped) return this.snapshot();
-        const devices = await this.discover({ maxAgeMs });
+        this.noticeSleep();
+        let devices = await this.discover({ maxAgeMs });
+        const seals = this.inspect && new Map(await Promise.all(devices.map(async device => [device.id, await sealOf(device)])));
         if (this.stopped) return this.snapshot();
+        if (seals) devices = this.withStates(devices, seals);
         const changed = JSON.stringify(devices) !== JSON.stringify(this.devices) || this.error;
         this.devices = devices; this.error = '';
-        if (changed) this.onChange(this.snapshot());
-      } catch { if (!this.stopped) { this.error = 'Card detection unavailable. You can still open a folder.'; this.onChange(this.snapshot()); } }
+        if (changed) this.announce();
+        // An explicit request may follow a change on a card whose state is known.
+        this.check(maxAgeMs ? devices.filter(device => device.backup?.checking) : devices);
+      } catch { if (!this.stopped) { this.error = 'Card detection unavailable. You can still open a folder.'; this.states.clear(); this.unknown(this.devices); this.announce(); } }
       finally { if (this.busy === work) this.busy = null; }
       return this.snapshot();
     })();
     return work.done;
   }
-  snapshot() { return { devices: this.devices, error: this.error }; }
-  start() { const poll = () => void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS }); poll(); this.timer = setInterval(poll, this.intervalMs); this.timer.unref(); }
-  async close() { this.stopped = true; clearInterval(this.timer); await this.busy?.done; }
+  announce() { this.rev++; this.onChange(this.snapshot()); }
+  // A backup folder or drive that stopped answering must not leave an old "safe to format" standing. Cards take turns, so a state lasts a few rounds.
+  expired() {
+    const round = [...this.tookMs.values()].reduce((sum, ms) => sum + ms, 0), maxAge = Math.min(Math.max(STATE_MAX_AGE_MS, 3 * round), STATE_LIMIT_MS);
+    return [...this.states].filter(([id, state]) => performance.now() - state.since > this.tookMs.get(id) + maxAge).map(([id]) => ({ id }));
+  }
+  // Cards and backups can change while the computer sleeps, and a set clock looks the same. Either way nothing known counts any more.
+  noticeSleep() {
+    const gap = this.ticked && Date.now() - this.ticked;
+    if (gap >= 0 && gap <= 6 * this.intervalMs) return;
+    this.ticked = Date.now(); this.forget(this.devices); this.announce();
+  }
+  withStates(devices, seals) {
+    for (const { id } of this.expired()) this.states.delete(id);
+    for (const [id, state] of this.states) if (state.seal !== seals.get(id)) this.states.delete(id);
+    for (const id of this.tookMs.keys()) if (!seals.has(id)) this.tookMs.delete(id);
+    if (this.running && (!seals.has(this.running.id) || this.running.seal && this.running.seal !== seals.get(this.running.id))) this.running.controller.abort();
+    return devices.map(device => ({ ...device, backup: this.states.has(device.id) ? this.states.get(device.id).backup : { checking: true } }));
+  }
+  check(devices) {
+    if (!this.inspect || this.stopped || this.error) return;
+    for (const device of devices) if (this.running?.id !== device.id || this.running.controller.signal.aborted) this.queue.set(device.id, device);
+    if (!this.draining) void this.drain();
+  }
+  // One card at a time: a backup folder that never answers then holds one of Node's four file threads, not all of them.
+  async drain() {
+    this.draining = true;
+    for (const [id, device] of this.queue) {
+      this.queue.delete(id);
+      if (this.stopped) break;
+      if (!this.devices.some(d => d.id === id)) continue;
+      const run = this.running = { id, seal: null, controller: new AbortController() }, { signal } = run.controller, since = performance.now();
+      run.seal = await sealOf(device);
+      const backup = await this.inspect(device, signal).catch(() => null), tookMs = performance.now() - since, shown = () => this.devices.find(d => d.id === id)?.backup;
+      // The discovery that confirms this answer can hang, so a card that is not safe stops being called safe now.
+      if (!signal.aborted && !backup?.safe && shown()?.safe) { this.states.delete(id); this.unknown([{ id }]); this.announce(); }
+      // Stored only between discoveries, so the next one starts after this check and compares the card with the one it began on.
+      while (this.busy) await this.busy.done;
+      this.noticeSleep();
+      this.running = null;
+      if (signal.aborted || !run.seal) continue;
+      this.states.set(id, { seal: run.seal, backup, since }); this.tookMs.set(id, tookMs);
+      if (!this.error && JSON.stringify(backup) !== JSON.stringify(shown())) void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS });
+    }
+    this.draining = false;
+  }
+  // What any earlier or running check found about these cards no longer counts.
+  forget(stale) {
+    if (!this.inspect) return;
+    for (const { id } of stale) { this.states.delete(id); if (this.running?.id === id) this.running.controller.abort(); }
+    this.unknown(stale);
+  }
+  unknown(cards) { if (this.inspect) this.devices = this.devices.map(device => cards.some(({ id }) => id === device.id) ? { ...device, backup: { checking: true } } : device); }
+  // The backup record of this card has changed.
+  recheck(identity) {
+    const stale = this.devices.filter(device => device.identity === identity);
+    if (!this.inspect || this.stopped || !stale.length) return;
+    this.forget(stale); this.announce(); void this.refresh({ maxAgeMs: POLL_MAX_AGE_MS });
+  }
+  snapshot() { return { devices: this.devices, error: this.error, rev: this.rev }; }
+  // The clocks are looked at first, because a drive that hangs can hold up every discovery.
+  poll() {
+    this.noticeSleep(); this.ticked = Date.now();
+    const old = this.expired().filter(({ id }) => !this.devices.find(device => device.id === id)?.backup?.checking);
+    if (old.length) { this.unknown(old); this.announce(); }
+    return this.refresh({ maxAgeMs: POLL_MAX_AGE_MS }).then(() => this.check(this.devices));
+  }
+  start() { const poll = () => void this.poll(); poll(); this.timer = setInterval(poll, this.intervalMs); this.timer.unref(); }
+  async close() { this.stopped = true; clearInterval(this.timer); this.running?.controller.abort(); await this.busy?.done; }
 }
 module.exports = { discoverDevices, inspectRoots, WindowsDrives, windowsRoots, linuxRoots, DeviceMonitor, macRoots, parseDiskInfo };

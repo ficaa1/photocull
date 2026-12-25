@@ -405,16 +405,26 @@ function loadSession(session) {
 function renderDevices() {
   const removed = state.session?.deviceId && !state.devices.some(d => d.id === state.session.deviceId);
   $('devices-panel').hidden = !state.devices.length && !state.deviceError && !removed;
-  $('device-list').replaceChildren(...state.devices.map(device => {
-    const button = document.createElement('button'); button.className = 'device-button';
-    const name = document.createElement('span'), where = document.createElement('span');
-    name.className = 'device-name'; name.textContent = device.label; where.className = 'device-path'; where.textContent = device.root;
-    button.append(name, where); button.setAttribute('aria-label', `Open ${device.label} · ${device.root}`);
-    button.title = device.photoRoot;
+  // A backup state can arrive while a row is being used, so rows stay in place and only their contents change.
+  const list = $('device-list');
+  for (const row of [...list.children]) if (!state.devices.some(device => device.id === row.dataset.device)) row.remove();
+  state.devices.forEach((device, i) => {
+    let row = [...list.children].find(row => row.dataset.device === device.id);
+    if (!row) {
+      row = document.createElement('div'); row.dataset.device = device.id;
+      const button = document.createElement('button'), name = document.createElement('span'), where = document.createElement('span');
+      button.className = 'device-button'; name.className = 'device-name'; where.className = 'device-path'; button.append(name, where);
+      button.onclick = () => openDevice(device);
+      const backup = workspaceNode('div', null, { class: 'device-backup' }); const files = workspaceNode('details'); files.append(workspaceNode('summary', 'Files needing backup'), workspaceNode('pre'));
+      backup.append(workspaceButton('Back up card…', () => openBackup(device.root)), workspaceNode('p'), files); row.append(button, backup);
+    }
+    if (list.children[i] !== row) list.insertBefore(row, list.children[i] || null);
+    const button = row.firstElementChild;
+    button.querySelector('.device-name').textContent = device.label; button.querySelector('.device-path').textContent = device.root;
+    button.setAttribute('aria-label', `Open ${device.label} · ${device.root}`); button.title = device.photoRoot;
     button.disabled = state.busy || state.copy.running || state.deleting;
-    button.onclick = () => openDevice(device);
-    const row=document.createElement('div');row.append(button,deviceBackupRow(device));return row;
-  }));
+    renderDeviceBackup(row.lastElementChild, device);
+  });
   $('device-status').textContent = removed ? 'Card disconnected' : state.deviceError || '';
 }
 async function openDevice(device) {
@@ -425,10 +435,12 @@ async function openDevice(device) {
   catch (error) { toast(error.message); setStatus('Could not open card', true); }
   finally { state.busy = false; $('open-folder').disabled = false; $('empty-open').disabled = false; renderDevices(); }
 }
+let devicesRev = 0;
 function receiveDevices(snapshot) {
+  if (snapshot.rev < devicesRev) return;
+  devicesRev = snapshot.rev ?? devicesRev;
   const previous = new Set(state.devices.map(d => d.id));
   for(const device of state.devices)if(!snapshot.devices.some(d=>d.id===device.id))cardStatuses.delete(device.root);
-  for(const device of snapshot.devices)if(Object.hasOwn(device,'backup')){if(device.backup)cardStatuses.set(device.root,device.backup);else cardStatuses.delete(device.root);}
   state.devices = snapshot.devices; state.deviceError = snapshot.error;
   renderDevices();
   const cameras = state.devices.filter(d => d.camera);
@@ -439,7 +451,7 @@ function receiveDevices(snapshot) {
 }
 api.onDevices(receiveDevices);
 api.onSidecarWarning(warning => { if (state.session?.id === warning.session) toast(warning.message); });
-void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
+if (!api.server) void api.devices().then(receiveDevices).catch(error => { state.deviceError = error.message; renderDevices(); });
 
 function renderCounts() {
   const counts = { all: 0, unreviewed: 0, pick: 0, reject: 0, rated: 0, external: 0, trash: 0 };
@@ -2502,11 +2514,19 @@ function showBackupProgress(progress) {$('backup-progress').hidden=false;$('back
 function setBackupBusy(value){backupRunning=value;state.busy=value;for(const id of ['backup-start','backup-check','backup-source-choose','backup-destination-choose','backup-folder-template','backup-close'])$(id).disabled=value;$('backup-cancel').hidden=!value;renderDevices();}
 api.onBackupProgress(progress=>{if(backupRunning)showBackupProgress(progress);});
 $('backup-start').onclick=async()=>{setBackupBusy(true);try{const source=$('backup-source').value,result=await api.backupStart(source,$('backup-destination').value,{template:$('backup-folder-template').value});showBackupProgress(result);if(result.status)cardStatuses.set(source,result.status);else cardStatuses.delete(source);}catch(e){$('backup-status').textContent=e.message;}finally{setBackupBusy(false);}};
-$('backup-check').onclick=async()=>{setBackupBusy(true);$('backup-status').textContent='Checking every source and destination hash…';try{const source=$('backup-source').value,status=await api.backupStatus(source);cardStatuses.set(source,status);$('backup-status').textContent=backupStatusText(status);$('backup-failures').textContent=status.missing.map(f=>`${f.name}: ${f.reason}`).join('\n');}catch(e){$('backup-status').textContent=e.message;cardStatuses.set($('backup-source').value,{safe:false,total:0,verified:0,missing:[{name:'Card',reason:e.message}]});}finally{setBackupBusy(false);}};
+$('backup-check').onclick=async()=>{setBackupBusy(true);$('backup-status').textContent='Checking every source and destination hash…';try{const source=$('backup-source').value,status=await api.backupStatus(source);cardStatuses.set(source,status);$('backup-status').textContent=backupStatusText(status);$('backup-failures').textContent=status.missing.map(f=>`${f.name}: ${f.reason}`).join('\n');}catch(e){$('backup-status').textContent=e.message;if(state.devices.some(d=>d.root===$('backup-source').value))cardStatuses.set($('backup-source').value,{safe:false,total:0,verified:0,missing:[{name:'Card',reason:e.message}]});}finally{setBackupBusy(false);}};
 $('backup-cancel').onclick=()=>api.backupCancel();$('backup-close').onclick=()=>backupDialog.close();backupDialog.addEventListener('cancel',e=>{if(backupRunning)e.preventDefault();});
 function canTreatCard() {return !!state.session&&!state.session.removable;}
 async function treatCard(){if(!state.session)return toast('Open a folder first.');if(!canTreatCard())return toast('This session is already a camera card.');receiveDevices(await api.manualCard(state.session.folder));state.session.removable=true;renderEditorActions();toast('Folder is now treated as a camera card.');}
-function deviceBackupRow(device){const row=workspaceNode('div',null,{class:'device-backup'}),status=cardStatuses.get(device.root) || device.backup;row.append(workspaceButton('Back up card…',()=>openBackup(device.root)));if(status){row.append(workspaceNode('p',backupStatusText(status),{class:status.safe?'backup-safe':'backup-pending'}));if(status.missing.length){const detail=workspaceNode('details');detail.append(workspaceNode('summary','Files needing backup'),workspaceNode('pre',status.missing.map(f=>`${f.name}: ${f.reason}`).join('\n')));row.append(detail);}}return row;}
+// The card list alone decides whether a card may be called safe to format; a finished dialog's answer can be out of date a moment later.
+function renderDeviceBackup(row, device) {
+  const answer = cardStatuses.get(device.root), status = Object.hasOwn(device, 'backup') ? device.backup || !answer?.safe && answer : answer;
+  const text = row.querySelector('p'), files = row.querySelector('details'), missing = status?.missing || [];
+  text.hidden = !status; text.className = status?.checking ? 'backup-checking' : status?.safe ? 'backup-safe' : 'backup-pending';
+  text.textContent = !status ? '' : status.checking ? 'Checking backup…' : backupStatusText(status);
+  const list = files.querySelector('pre'), names = missing.map(f => `${f.name}: ${f.reason}`).join('\n');
+  files.hidden = !missing.length; if (list.textContent !== names) list.textContent = names;
+}
 // Add discoverable entry points alongside the existing folder controls.
 const renameDialog = $('rename-dialog');
 let renameSelection, renameGeneration = 0, renameTimer, renameRunning = false;
