@@ -41,9 +41,13 @@ async function main() {
     await page.screenshot({ path: path.join(screenshots, 'photocull-empty.png') });
     let releaseMetadata;
     const hold = new Promise(resolve => { releaseMetadata = resolve; });
+    let indexRequests = 0, outage = 0;
     await page.route('**/rpc*', async route => {
-      if (route.request().postDataJSON()?.method === 'metadata') await hold;
-      await route.continue();
+      const method = route.request().postDataJSON()?.method;
+      if (method?.startsWith('metadata')) await hold;
+      if (method === 'metadata-many') indexRequests++;
+      if (method === 'metadata-many' && outage < 2) await (outage++ ? route.fulfill({ status: 502, json: { message: 'Bad gateway' } }) : route.abort('connectionreset'));
+      else await route.continue();
     });
     await page.evaluate(folder => window.loadTestFolder(folder), photos);
     await page.waitForFunction(() => document.querySelector('#review-image').dataset.complete === 'yes', { timeout: 60000 });
@@ -60,7 +64,7 @@ async function main() {
       return status.hidden || status.textContent.startsWith('Metadata unavailable');
     });
     assert.equal(await page.locator('#view-count').textContent(), String(totalPhotos - 4));
-    assert.equal(await page.locator('#metadata-index-status').textContent(), 'Metadata unavailable for 3 photos');
+    assert.equal(await page.locator('#metadata-index-status').textContent(), 'Metadata unavailable for 3 photos', 'indexing resumes after a dropped connection and a proxy error');
     assert.equal(await page.locator('#analysis-pause').textContent(), 'Resume analysis');
     await page.locator('#search').fill('');
     await page.locator('#metadata-filter-toggle').click();
@@ -400,8 +404,11 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('#count-trash').textContent === '0');
     await assert.rejects(fs.access(path.join(photos, picked)), 'the trashed file is removed from disk');
     assert.equal(Number(await count('all')), total - 2);
+    indexRequests = 0;
     await page.evaluate(folder => window.loadTestFolder(folder), photos);
     assert.equal(Number(await page.locator('#count-all').textContent()), total - 2, 'deleted photos stay gone after reopening');
+    await page.waitForFunction(() => metadataIndex.done && !culling.running);
+    assert.ok(indexRequests > 0 && indexRequests < 10, `${indexRequests} requests index ${total - 2} known photos`);
     await page.locator('#grid-mode').click();
     await cards.first().click();
     await page.locator('#iptc-editor summary').click();

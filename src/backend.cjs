@@ -25,6 +25,7 @@ const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
 const { randomBytes } = require('node:crypto');
+const { gzipSync } = require('node:zlib');
 const { Library, photoPaths, inside } = require('./library.cjs');
 const { RecipeStore, planExport } = require('./develop.cjs');
 const { planTiffs, writableFolder } = require('./develop-plan.cjs');
@@ -192,6 +193,20 @@ async function start() {
     const selected = action === 'undo' ? [...(library.get(session).renameUndo?.keys() || [])] : ids;
     return relocateFiles(session, selected, run, { kind: 'rename' });
   };
+  // Works through the photos one by one and replies with those finished after a moment; the page asks again for the rest.
+  // A slow photo holds up nothing already answered, and a reply without answers shows that the connection is alive.
+  const answerMany = method => async (session, ids) => {
+    if (!Array.isArray(ids) || ids.length > 1000) throw new Error('Invalid photo selection.');
+    const after = ms => new Promise(resolve => setTimeout(resolve, ms)), moment = after(100), limit = after(5000), answers = [];
+    for (let bytes = 0; answers.length < ids.length && bytes < 64 * 1024;) {
+      library.get(session);
+      const id = ids[answers.length], work = call(method, [session, id]).then(value => ({ id, value }), error => ({ id, error: error.message }));
+      const answer = await Promise.race([work, answers.length ? moment : limit]);
+      if (!answer) break;
+      answers.push(answer); bytes += JSON.stringify(answer).length;
+    }
+    return answers;
+  };
   const methods = {
     'app-info': async () => ({ name: 'PhotoCull', version: require('../package.json').version, license: 'MIT',
       copyright: 'Copyright (C) 2026 Filip Biljic', notices: await fs.readFile(path.join(__dirname, '..', 'THIRD_PARTY_NOTICES.md'), 'utf8') }),
@@ -339,6 +354,7 @@ async function start() {
       return relocateFiles(session, ids, () => tether.movePhotos(action.shootId, session, ids, null, { direction, action }), { allowedRequests: 1 });
     },
     'metadata': (session, id, kind = 'preview') => previews.metadata(previewPhoto(library.item(session, id)), kind),
+    'metadata-many': answerMany('metadata'),
     // size: the photo's real oriented pixel size (or null), for loupe zoom percentages.
     'preview-status': async (session, id, kind = 'preview', original = false) => {
       const photo = library.item(session, id), item = original ? { ...photo, develop: null } : previewPhoto(photo);
@@ -468,6 +484,7 @@ async function start() {
       'prepare-status': () => prepare.list(),
       'prepare-cancel': session => prepare.cancel(session),
       'sharpness': (session, id) => culling.score(session, id),
+      'sharpness-many': answerMany('sharpness'),
       'devices': () => [],
       'open-device': () => { throw new Error('Camera cards are not available on the server.'); },
       'copy-picks': async (session, destination, options) => copyPicks(session, await roots.resolve(destination), options),
@@ -500,8 +517,8 @@ async function start() {
   // What a browser may ask the server for. Everything else names arbitrary
   // files (dialogs, settings bundles, editors) or belongs to the desktop app.
   const SERVER_METHODS = new Set(['app-info', 'workspace-info', 'server-info', 'browse', 'scan', 'last-session', 'prepare-folder', 'prepare-status', 'prepare-cancel',
-    'sharpness', 'analysis-source', 'keep-sharpest', 'devices', 'open-device', 'test-destination', 'copy-picks', 'naming-preview', 'cancel-copy', 'decide', 'decide-many', 'edit-metadata',
-    'history', 'metadata', 'preview-status', 'settings', 'save-preset', 'delete-preset', 'preview-settings', 'preview-cache', 'retry-preview',
+    'sharpness', 'sharpness-many', 'analysis-source', 'keep-sharpest', 'devices', 'open-device', 'test-destination', 'copy-picks', 'naming-preview', 'cancel-copy', 'decide', 'decide-many', 'edit-metadata',
+    'history', 'metadata', 'metadata-many', 'preview-status', 'settings', 'save-preset', 'delete-preset', 'preview-settings', 'preview-cache', 'retry-preview',
     'focus', 'visible', 'export-xmp', 'forget', 'stats', 'delete-photos', 'recipes', 'handoff-usage', 'develop-get']);
   const relocationConflicts = new Set(['scan', 'open-device', 'copy-picks', 'deletion-plan', 'tether-bind', 'manual-card', 'backup-start',
     'export-xmp', 'decide', 'decide-many', 'edit-metadata', 'history', 'keep-sharpest', 'develop-set', 'develop-mark', 'handoff-clean',
@@ -558,7 +575,9 @@ async function start() {
         const { method, params } = JSON.parse(body);
         let reply;
         try { reply = { ok: true, value: await call(method, params) ?? null }; } catch (error) { reply = { ok: false, error: error.message, ...(error.detail ? { errorDetail: error.detail } : {}) }; }
-        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply)); return;
+        // Index replies would compete with photos on a slow link. A larger reply would hold up other requests while it is compressed.
+        const text = JSON.stringify(reply), pack = text.length > 1024 && text.length < 256 * 1024 && /\bgzip\b/.test(req.headers['accept-encoding']);
+        res.writeHead(200, { 'Content-Type': 'application/json', ...(pack ? { 'Content-Encoding': 'gzip' } : {}) }).end(pack ? gzipSync(text, { level: 1 }) : text); return;
       }
       if (web && route === 'events' && authorized) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }); res.write(': ready\n\n');

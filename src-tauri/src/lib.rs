@@ -58,6 +58,7 @@ const RENDERER_METHODS: &[&str] = &[
     "keep-sharpest",
     "history",
     "metadata",
+    "metadata-many",
     "preview-status",
     "settings",
     "save-preset",
