@@ -25,9 +25,11 @@ const path = require('node:path');
 const os = require('node:os');
 const readline = require('node:readline');
 const { randomBytes } = require('node:crypto');
+const { gzipSync } = require('node:zlib');
 const { Library, photoPaths, inside } = require('./library.cjs');
 const { RecipeStore, planExport } = require('./develop.cjs');
 const { planTiffs, writableFolder } = require('./develop-plan.cjs');
+const { mapLimit } = require('./queue.cjs');
 const { PreviewService } = require('./previews.cjs');
 const { CullingService } = require('./culling.cjs');
 const { TransferService } = require('./transfer.cjs');
@@ -38,7 +40,7 @@ const { DeviceMonitor, discoverDevices } = require('./devices.cjs');
 const { renderName, needsCapture } = require('./renderer/naming.js');
 const { normalizeSettings } = require('./preferences.cjs');
 const { SettingsStore } = require('./settings.cjs');
-const { serverConfig, FolderRoots, allowedHost, createAuth, LOGIN_PAGE } = require('./server.cjs');
+const { serverConfig, FolderRoots, allowedHost, createAuth, loadPage, OTHER_VERSION, LOGIN_PAGE } = require('./server.cjs');
 const { ServerTrash } = require('./server-trash.cjs');
 const { exportContactSheet } = require('./contact-sheet.cjs');
 const { PrepareJobs } = require('./prepare.cjs');
@@ -85,6 +87,8 @@ async function start() {
   const trash = config?.trash ? new ServerTrash({ dir: config.trash, roots, days: config.trashDays }) : null;
   if (trash) await trash.init();
   const auth = serverMode ? await createAuth({ password: config.password, dataDir }) : null;
+  const serverInfo = serverMode ? { roots: roots.roots.map(r => ({ name: r.name, path: r.path })), trash: !!trash, trashDays: config.trashDays } : null;
+  const page = serverMode ? await loadPage(rendererDir, RENDERER_FILES, serverInfo) : null;
   const token = randomBytes(24).toString('hex');
   const listeners = new Set();
   const send = (event, payload) => {
@@ -191,6 +195,29 @@ async function start() {
     if (action === 'preview') return run();
     const selected = action === 'undo' ? [...(library.get(session).renameUndo?.keys() || [])] : ids;
     return relocateFiles(session, selected, run, { kind: 'rename' });
+  };
+  // Works through the photos one by one and replies with those finished after a moment; the page asks again for the rest.
+  // A slow photo holds up nothing already answered, and a reply without answers shows that the connection is alive.
+  const answerMany = method => async (session, ids) => {
+    if (!Array.isArray(ids) || ids.length > 1000) throw new Error('Invalid photo selection.');
+    const after = ms => new Promise(resolve => setTimeout(resolve, ms)), moment = after(100), limit = after(5000), answers = [];
+    for (let bytes = 0; answers.length < ids.length && bytes < 64 * 1024;) {
+      library.get(session);
+      const id = ids[answers.length], work = call(method, [session, id]).then(value => ({ id, value }), error => ({ id, error: error.message }));
+      const answer = await Promise.race([work, answers.length ? moment : limit]);
+      if (!answer) break;
+      answers.push(answer); bytes += JSON.stringify(answer).length;
+    }
+    return answers;
+  };
+  const allMetadata = answerMany('metadata');
+  const firstMetadata = async (session, ids) => {
+    if (!Array.isArray(ids) || ids.length > 1000) throw new Error('Invalid photo selection.');
+    if (relocating) await relocating;
+    const items = ids.map(id => { try { return previewPhoto(library.item(session, id)); } catch { return { id }; } });
+    const answers = await previews.firstMetadata(library.get(session), items);
+    // In the same request: a page has few connections, and a thumbnail would take the free one and hold up the photo on the stage.
+    return answers.length ? answers : allMetadata(session, ids);
   };
   const methods = {
     'app-info': async () => ({ name: 'PhotoCull', version: require('../package.json').version, license: 'MIT',
@@ -339,6 +366,7 @@ async function start() {
       return relocateFiles(session, ids, () => tether.movePhotos(action.shootId, session, ids, null, { direction, action }), { allowedRequests: 1 });
     },
     'metadata': (session, id, kind = 'preview') => previews.metadata(previewPhoto(library.item(session, id)), kind),
+    'metadata-many': (session, ids, first) => first ? firstMetadata(session, ids) : allMetadata(session, ids),
     // size: the photo's real oriented pixel size (or null), for loupe zoom percentages.
     'preview-status': async (session, id, kind = 'preview', original = false) => {
       const photo = library.item(session, id), item = original ? { ...photo, develop: null } : previewPhoto(photo);
@@ -365,9 +393,10 @@ async function start() {
       previews.focus(ids.map(id => previewPhoto(library.item(session, id))));
     },
     'visible': (session, ids) => {
-      if (!Array.isArray(ids) || ids.length > 128) throw new Error('Invalid visible image selection.');
+      if (!Array.isArray(ids) || ids.length > 100_000) throw new Error('Invalid visible image selection.');
       const proposed = serverMode ? [] : externalEdits.list(session).map(p => p.itemId);
-      previews.visible([...new Set([...ids, ...proposed])].map(id => previewPhoto(library.item(session, id))));
+      // A page can still name photos that were just deleted or belong to the folder it left.
+      previews.visible([...new Set([...ids, ...proposed])].map(id => library.find(session, id)).filter(Boolean).map(previewPhoto));
     },
     'export-xmp': (session, profile) => library.exportXmp(session, profile ? normalizeSettings(profile) : settings.value),
     // Only the shell calls this, with a path from a native save dialog.
@@ -455,7 +484,7 @@ async function start() {
         if (patch && config.previewCacheGB) { patch = { ...patch }; delete patch.previewCacheGB; }
         return saveSettings(patch);
       },
-      'server-info':() => ({ roots: roots.roots.map(r => ({ name: r.name, path: r.path })), trash: !!trash, trashDays: config.trashDays }),
+      'server-info': () => serverInfo,
       'browse': folder => roots.browse(folder || null),
       'scan': async (folder, recursive) => {
         const session = await open(folder, recursive);
@@ -468,6 +497,7 @@ async function start() {
       'prepare-status': () => prepare.list(),
       'prepare-cancel': session => prepare.cancel(session),
       'sharpness': (session, id) => culling.score(session, id),
+      'sharpness-many': answerMany('sharpness'),
       'devices': () => [],
       'open-device': () => { throw new Error('Camera cards are not available on the server.'); },
       'copy-picks': async (session, destination, options) => copyPicks(session, await roots.resolve(destination), options),
@@ -500,8 +530,8 @@ async function start() {
   // What a browser may ask the server for. Everything else names arbitrary
   // files (dialogs, settings bundles, editors) or belongs to the desktop app.
   const SERVER_METHODS = new Set(['app-info', 'workspace-info', 'server-info', 'browse', 'scan', 'last-session', 'prepare-folder', 'prepare-status', 'prepare-cancel',
-    'sharpness', 'analysis-source', 'keep-sharpest', 'devices', 'open-device', 'test-destination', 'copy-picks', 'naming-preview', 'cancel-copy', 'decide', 'decide-many', 'edit-metadata',
-    'history', 'metadata', 'preview-status', 'settings', 'save-preset', 'delete-preset', 'preview-settings', 'preview-cache', 'retry-preview',
+    'sharpness', 'sharpness-many', 'analysis-source', 'keep-sharpest', 'devices', 'open-device', 'test-destination', 'copy-picks', 'naming-preview', 'cancel-copy', 'decide', 'decide-many', 'edit-metadata',
+    'history', 'metadata', 'metadata-many', 'preview-status', 'settings', 'save-preset', 'delete-preset', 'preview-settings', 'preview-cache', 'retry-preview',
     'focus', 'visible', 'export-xmp', 'forget', 'stats', 'delete-photos', 'recipes', 'handoff-usage', 'develop-get']);
   const relocationConflicts = new Set(['scan', 'open-device', 'copy-picks', 'deletion-plan', 'tether-bind', 'manual-card', 'backup-start',
     'export-xmp', 'decide', 'decide-many', 'edit-metadata', 'history', 'keep-sharpest', 'develop-set', 'develop-mark', 'handoff-clean',
@@ -520,6 +550,7 @@ async function start() {
     finally { if (conflicts) fileRequests--; }
   };
 
+  const takesGzip = req => /\bgzip\b(?!\s*;\s*q=0(\.0*)?\s*(,|$))/i.test(req.headers['accept-encoding']);
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const [, route, ...rest] = url.pathname.split('/');
@@ -558,25 +589,27 @@ async function start() {
         const { method, params } = JSON.parse(body);
         let reply;
         try { reply = { ok: true, value: await call(method, params) ?? null }; } catch (error) { reply = { ok: false, error: error.message, ...(error.detail ? { errorDetail: error.detail } : {}) }; }
-        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply)); return;
+        // Uncompressed, index replies would compete with photos on a slow link and a long folder list would take seconds.
+        const data = Buffer.from(JSON.stringify(reply)), pack = data.length > 1024 && takesGzip(req);
+        // Level 1 takes about as long as writing the JSON did. Off the main thread it would wait behind image work.
+        const ready = pack ? gzipSync(data, { level: 1 }) : data;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...(pack ? { 'Content-Encoding': 'gzip' } : {}) }).end(ready); return;
       }
       if (web && route === 'events' && authorized) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }); res.write(': ready\n\n');
         listeners.add(res); req.on('close', () => listeners.delete(res)); return;
       }
-      if (serverMode && authorized && route === 'server-config.js') {
-        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(`window.__PHOTOCULL_SERVER__=${JSON.stringify(methods['server-info']())};`); return;
-      }
       const name = web && req.method === 'GET' && rest.length === 0 ? route || 'index.html' : null;
-      if (name && RENDERER_FILES.has(name) && (authorized || !serverMode) && (name !== 'server.js' || serverMode)) {
-        let body = await fs.readFile(path.join(rendererDir, name));
-        // The page's CSP allows same-origin scripts only, so the server's settings arrive as one.
-        if (serverMode && name === 'index.html') body = body.toString().replace('<script src="bridge.js"></script>',
-          '<script src="server-config.js"></script><script src="bridge.js"></script><script src="server.js"></script>')
-          // On phones the page itself never zooms: a quick double tap on a button would zoom it with no way back,
-          // because the photo fills the screen and takes every gesture. Tap zooms the photo instead.
-          .replace('content="width=device-width, initial-scale=1"', 'content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"');
+      if (serverMode && authorized && page.files.has(name)) {
+        const asked = url.searchParams.get('v');
+        if (asked && asked !== page.version) { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' }).end(OTHER_VERSION); return; }
+        const { headers, body, gzip } = page.files.get(name), pack = takesGzip(req), data = pack ? gzip : body;
+        if (asked && req.headers['if-none-match']?.includes(page.version)) { res.writeHead(304, headers).end(); return; }
+        // Without a version, for example behind a proxy that drops it, a browser must not keep the file.
+        res.writeHead(200, { ...headers, ...(asked ? {} : { 'Cache-Control': 'no-store' }), ...(pack ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': data.length }).end(data); return;
+      }
+      if (!serverMode && RENDERER_FILES.has(name) && name !== 'server.js') {
+        const body = await fs.readFile(path.join(rendererDir, name));
         res.writeHead(200, { 'Content-Type': RENDERER_FILES.get(name) + '; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(body); return;
       }

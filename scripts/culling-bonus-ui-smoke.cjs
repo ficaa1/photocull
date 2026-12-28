@@ -22,7 +22,8 @@ async function main() {
           const focus=x===null ? null : PhotoCullCulling.normalizeFocus({Make:'SONY',FocusLocation:'3600 2400 '+x+' 1008',FocusFrameSize:'90 60 257'});
           return {cameraKey:'Sony:fixture',camera:'Sony A7C II',captureTime:Date.UTC(2026,0,1)+index*200+(index<3?0:2000),focus};
         },
-        sharpness:async(session,id)=>{await new Promise(r=>setTimeout(r,40));window.__bonusMock.scores++;return [10,30,20,15,12,9][state.session.items.findIndex(i=>i.id===id)];},
+        metadataMany:(session,ids)=>Promise.all(ids.map(async id=>({id,value:await window.photocull.metadata(session,id)}))),
+        sharpnessMany:async(session,[id])=>{await new Promise(r=>setTimeout(r,40));window.__bonusMock.scores++;return [{id,value:[10,30,20,15,12,9][state.session.items.findIndex(i=>i.id===id)]}];},
         keepSharpest:async(session,ids)=>{window.__bonusMock.keeps.push({session,ids});return {best:ids[1],items:ids.map((id,i)=>({id,flag:i===1?'pick':'reject'}))};},
         developInfo:async()=>({base:{profile:{id:'lc.neutral'},wb:{mode:'asShot',temp:5200,tint:2},light:{exposure:0},optics:{lens_profile:false,vignetting_midpoint:50},detail:{sharpen_amount:0,nr_luminance:0,nr_color:0}},asShot:{temp:5200,tint:2},camera:'Sony A7C II',lensDatabase:false}),
         developRender:async(s,id,settings)=>bonusFrame(settings),developResult:async()=>bonusFrame({light:{exposure:2}}),lensDatabase:async()=>({installed:false,megabytes:3})
@@ -65,6 +66,16 @@ async function main() {
     assert.equal(await page.evaluate(()=>state.mode), 'review');
     assert.equal(await page.evaluate(()=>selection().length), 1);
     checks.push('Compare burst opens just the current stack without expanding it or selecting it for batch decisions');
+    assert.deepEqual(await page.evaluate(() => {
+      const items = state.session.items, saved = new Map(culling.metadata), opened = () => items.map(item => culling.expanded.has(culling.byId.get(item.id).id));
+      toggleBurst(culling.byId.get(items[0].id));
+      for (const { id } of items.slice(3)) culling.metadata.set(id, { ...saved.get(id), cameraKey: 'Sony:other' });
+      regroupBursts();
+      const result = { bursts: culling.bursts.map(burst => burst.ids.length), opened: opened() };
+      for (const [id, metadata] of saved) culling.metadata.set(id, metadata);
+      culling.expanded.clear(); regroupBursts(); render();
+      return result;
+    }), { bursts: [3, 3], opened: Array(6).fill(true) }, 'an opened burst stays open when it divides');
     await page.evaluate(async () => {syncSettings(await api.settings({burstGap:1})); render();});
     await page.locator('#search').fill('frame-2 OR frame-3 OR frame-4');
     await page.locator('#burst-context').click();

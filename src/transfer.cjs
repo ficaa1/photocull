@@ -6,6 +6,7 @@ const { normalizeSettings } = require('./preferences.cjs');
 const { renderName, needsCapture } = require('./renderer/naming.js');
 const { MetadataWriter } = require('./metadata-writer.cjs');
 const { updateXmp, captureSettings } = require('./xmp.cjs');
+const { mapLimit } = require('./queue.cjs');
 
 const canceled = () => Object.assign(new Error('Copy canceled. Completed images are kept.'), { code: 'CANCELED' });
 const inside = (parent, file) => { const relative = path.relative(parent, file); return relative === '' || !relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative); };
@@ -62,11 +63,12 @@ class TransferService {
     const progress = { id: operation.id, destination: options.folders.mode === 'named' ? path.join(root, options.folders.name) : root, state: 'planning', total: picks.length, completed: 0, copied: 0,
       copiedFiles: 0, skipped: [], failures: [], bytesCopied: 0, totalBytes: 0, file: '' };
     let lastEvent = 0;
-    const emit = force => { const now = Date.now(); if (force || now - lastEvent >= 120) { lastEvent = now; this.onProgress({ ...progress, skipped: [...progress.skipped], failures: [...progress.failures] }); } };
+    const emit = force => { const now = Date.now(); if (force || now - lastEvent >= 120) { lastEvent = now; const { skipped, failures, ...event } = progress; this.onProgress(event); } };
     emit(true);
     const groups = [], targets = new Map(), now = new Date();
-    for (const [index, item] of picks.entries()) {
-      if (signal.aborted) break;
+    // Three checks leave one of Node's four file threads for images; a capture date may start ExifTool, so those run singly.
+    const checks = await mapLimit(picks, needsCapture(options.naming.template) ? 1 : 3, async (item, index) => {
+      if (signal.aborted) return null;
       try {
         const stat = await sourceStat(item.path), sourcePath = await fs.realpath(item.path);
         const originalRelative = path.relative(sourceRoot, sourcePath);
@@ -95,8 +97,16 @@ class TransferService {
           const darktable = item.sidecar === item.path + '.xmp';
           files.push({ bytes, relative: path.join(directory, renamed.stem + (darktable ? renamed.extension : '') + '.xmp') });
         }
-        const group = { item, files };
-        for (const file of files) {
+        return { files };
+      } catch (error) { return { error }; }
+    });
+    for (const [index, check] of checks.entries()) {
+      if (!check) break;
+      const item = picks[index];
+      try {
+        if (check.error) throw check.error;
+        const group = { item, files: check.files };
+        for (const file of group.files) {
           if (!inside(root, path.resolve(root, file.relative))) throw new Error('Invalid destination path.');
           const key = process.platform === 'win32' ? file.relative.toLowerCase() : file.relative;
           if (targets.has(key)) { group.conflict = true; targets.get(key).conflict = true; }

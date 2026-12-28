@@ -8,8 +8,8 @@ function orient(image, orientation) {
 
 // Pixel encoding only: selection, scheduling, pass-through and cache publication
 // belong to PreviewService. A replacement must return an upright, tagged sRGB JPEG.
-async function encodeDisplayPreview(file, { edge, quality, orientation }) {
-  let image = sharp(file, { failOn: 'error', limitInputPixels: 160_000_000 });
+async function encodeDisplayPreview(file, { edge, quality, orientation, failOn = 'error' }) {
+  let image = sharp(file, { failOn, limitInputPixels: 160_000_000 });
   image = orientation ? orient(image, orientation) : image.autoOrient();
   if (edge) image = image.resize(edge, edge, { fit: 'inside', withoutEnlargement: true, fastShrinkOnLoad: true });
   const metadata = await image.metadata();

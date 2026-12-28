@@ -59,13 +59,13 @@
     }
     sync(active) {
       this.root.hidden = !active;
-      if (!active) return;
+      if (!active) { for (const pane of this.panes) this.stop(pane); return; }
       if (this.pin) return this.syncPinned();
       this.pageNav.hidden = this.shortlist.length <= 4;
       this.hint.hidden = !this.pageNav.hidden;
       if (this.shortlist.length) return this.syncPage();
       const items=this.host.items(), available=new Set(items.map(item=>item.id));
-      if (!items.length) { this.root.hidden=true; return; }
+      if (!items.length) return this.sync(false);
       this.state.ids=this.state.ids.filter(id=>available.has(id));
       if(this.state.ids.length<2)this.state.ids=C.compareState(this.state.ids.length?this.state.ids:[items[0].id],items).ids;
       this.state.active=Math.min(this.state.active,Math.max(0,this.state.ids.length-1));
@@ -75,7 +75,7 @@
     syncPage() {
       const available = new Set(this.host.library().map(item => item.id));
       const ids = this.shortlist.filter(id => available.has(id));
-      if (!ids.length) { this.root.hidden = true; return; }
+      if (!ids.length) return this.sync(false);
       this.page = Math.min(this.page, Math.floor((ids.length - 1) / 4));
       const start = this.page * 4;
       this.state.ids = ids.slice(start, start + 4);
@@ -123,7 +123,7 @@
     build(count) {
       const previous = this.shape && (this.panes[this.state.active] || this.panes[0])?.view;
       const zoom=previous && {...previous.zoom},center=previous && {...previous.center};
-      for(const p of this.panes)p.view.destroy();this.panes=[];this.container.replaceChildren();
+      for(const p of this.panes){this.stop(p);p.view.destroy();}this.panes=[];this.container.replaceChildren();
       this.container.style.gridTemplateRows=count>2?'repeat(2,minmax(0,1fr))':'minmax(0,1fr)';
       this.root.classList.toggle('pinned',!!this.pin);
       this.hint.textContent = this.pin ? 'Reference stays fixed · the right pane shows the latest capture · P / X / 0–5 apply to the active pane'
@@ -134,7 +134,7 @@
         const viewport=el('div','compare-photo'),image=el('img');image.draggable=false;viewport.append(image);
         const waiting=el('p','compare-waiting','Waiting for next capture…');waiting.hidden=true;viewport.append(waiting);
         const caption=el('div','compare-caption'),name=el('span');caption.append(name);
-        const record={id:null,key:null,pane,viewport,image,view:null,name,rating:null,kind:'preview',request:0,waiting,reference:!!this.pin && index===0};
+        const record={id:null,key:null,pane,viewport,image,view:null,name,rating:null,kind:'preview',request:0,probe:null,waiting,reference:!!this.pin && index===0};
         if(record.reference) {
           const badge=el('span','reference-badge','Reference');pane.append(badge);
           const replace=el('button','button quiet','Replace reference');replace.title='Use the active photo as the reference';replace.onclick=()=>this.host.replaceReference?.();
@@ -161,8 +161,15 @@
         view.zoom=zoom || {mode:'fit',percent:100};view.center=center || {x:.5,y:.5};
       });
     }
+    // Ends a pane's unfinished downloads. Without a key, the same photo loads again when the pane is next shown.
+    stop(pane) {
+      if (pane.image.complete && !pane.probe) return;
+      for (const image of [pane.image, pane.probe]) if (image) PhotoCullLoupe.stopLoading(image);
+      pane.probe = pane.key = null; pane.request++;
+    }
     // Loads `id` into an existing pane; the view keeps its zoom and center, so linked panes stay aligned.
     show(record,id) {
+      this.stop(record);
       const item=id && this.host.item(id),request=++record.request;record.previewUnavailable=false;record.id=item ? id : null;record.key=this.key(id);record.kind='preview';
       record.waiting.hidden=!!item;record.pane.classList.toggle('waiting',!item);
       record.pane.setAttribute('aria-label',item ? `${record.reference?'Reference':this.pin?'Incoming':'Compare '+(this.panes.indexOf(record)+1)}: ${item.name}` : 'Incoming: waiting for next capture');
@@ -238,9 +245,11 @@
       const kind = PhotoCullLoupe.neededKind(Math.max(box.width, box.height) * pane.view.dpr(), item, pane.view.zoom.mode);
       if (kind === 'preview' || kind === pane.kind) return;
       pane.kind = kind;
-      const request = pane.request, probe = new Image(), url = this.host.url(item, kind);
+      if (pane.probe) PhotoCullLoupe.stopLoading(pane.probe);
+      const request = pane.request, probe = pane.probe = new Image(), url = this.host.url(item, kind);
       probe.onload = () => {
         if (!this.panes.includes(pane) || request !== pane.request || pane.kind !== kind) return;
+        pane.probe = null;
         const source = pane.view.source;
         if (!pane.view.exact || Math.max(probe.naturalWidth, probe.naturalHeight) > Math.max(source.width, source.height)) {
           pane.view.setSource({width: probe.naturalWidth, height: probe.naturalHeight}, kind === 'full' || pane.view.exact);
