@@ -41,3 +41,11 @@ test('SHA-256 streams a temporary file and copy-picks can verify originals and g
   assert.equal(result.copied,1);assert.equal(result.verified,2);assert.equal(result.failures.length,0);
   assert.equal(await fs.readFile(path.join(dest,'DCIM','photo.raw'),'utf8'),'raw-bytes');assert.equal(await fs.readFile(file,'utf8'),'raw-bytes');assert.equal(await fs.stat(file+'.xmp').then(()=>true,()=>false),false);
 });
+test('a check of the saved state stops at the next file when it is canceled',async t=>{
+  const {root,source,dest}=await fixture(t),backup=new BackupService(path.join(root,'data'));await backup.start(source,dest,options);
+  for(const [name,within] of [['card',await fs.realpath(source)],['copies',await fs.realpath(dest)]]) {
+    const controller=new AbortController(),real=fs.lstat;let reads=0;
+    const mocked=t.mock.method(fs,'lstat',file=>{if(String(file).startsWith(within)){reads++;controller.abort();}return real(file);});
+    await assert.rejects(backup.snapshot(source,options.identity,controller.signal),{code:'ABORT_ERR'},name);assert.equal(reads,1,name);mocked.mock.restore();
+  }
+});

@@ -60,9 +60,9 @@ class BackupService {
   async save(record){await fs.mkdir(this.folder,{recursive:true});await atomicWrite(this.recordPath(record.identity),JSON.stringify(record));}
   cancel(){this.active?.controller.abort();}
   async close(){this.cancel();await this.active?.work.catch(()=>{});}
-  async snapshot(source,identity) {
-    source=await fs.realpath(source);const record=await this.read(identity);if(!Object.keys(record.files).length)return null;const {files,issues}=await inventory(source),missing=[...issues];
-    for(const file of files){const saved=record.files[file.relative];let valid=!!saved&&saved.size===file.size&&saved.mtimeMs===file.mtimeMs;
+  async snapshot(source,identity,signal) {
+    source=await fs.realpath(source);const record=await this.read(identity);if(!Object.keys(record.files).length)return null;const {files,issues}=await inventory(source,signal),missing=[...issues];
+    for(const file of files){canceled(signal);const saved=record.files[file.relative];let valid=!!saved&&saved.size===file.size&&saved.mtimeMs===file.mtimeMs;
       if(valid){const target=await fs.lstat(saved.destination).catch(()=>null);valid=target?.isFile()&&!target.isSymbolicLink()&&target.size===saved.size&&target.mtimeMs===saved.destinationMtimeMs;}
       if(!valid||record.invalid?.includes(file.relative))missing.push({name:file.relative,reason:'New, changed, missing or unverified backup.'});
     }
