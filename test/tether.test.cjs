@@ -652,7 +652,8 @@ test('tether decisions survive reopen with card autosave excluded for every stor
     await ctx.library.decide(ctx.session, shot.result.itemId, { rating: 4 });
     await ctx.library.flushSidecars();
     assert.equal(await fs.stat(path.join(ctx.root, 'Ceramics-0001.xmp')).then(() => true, () => false), false, policy + ' removable');
-    const reopened = await new Library(ctx.dataDir, { settings: () => ctx.store.value }).scan(ctx.root);
+    const library = new Library(ctx.dataDir, { settings: () => ctx.store.value }), reopened = await library.scan(ctx.root);
+    await library.close();
     assert.deepEqual([reopened.items[0].rating, reopened.items[0].exposureId, reopened.items[0].captureMetadata.presetId], [4, e.exposureId, null], policy);
   }
 });
