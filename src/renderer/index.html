@@ -190,10 +190,11 @@
         <section id="metadata-filters" aria-labelledby="metadata-filter-title" hidden>
           <header><h2 id="metadata-filter-title">Metadata Filters</h2><button type="button" class="text-button" data-palette-action="clear-metadata" id="clear-metadata-filters">Clear metadata filters</button><button type="button" class="icon-button" id="close-metadata-filters" aria-label="Close filters">×</button></header>
           <div class="filter-fields">
+            <label>Star rating<select name="rating"><option value="">Any</option><option value="1+">★ or more</option><option value="2+">★★ or more</option><option value="3+">★★★ or more</option><option value="4+">★★★★ or more</option><option value="5">★★★★★</option><option value="0">No stars</option><option value="1">★ only</option><option value="2">★★ only</option><option value="3">★★★ only</option><option value="4">★★★★ only</option></select></label>
+            <label>Color label<select id="color-filter" aria-label="Filter color"><option value="">All colors</option></select></label>
             <label>Camera model<select name="camera"></select></label><label>Lens<select name="lens"></select></label>
             <label>Orientation<select name="orient"><option value="">Any</option><option value="landscape">Landscape</option><option value="portrait">Portrait</option><option value="square">Square</option></select></label>
-            <label>Color label<select id="color-filter" aria-label="Filter color"><option value="">All colors</option></select></label>
-            <label>Keyword<select name="keyword"></select></label><label>Capture day<select name="date"></select></label>
+            <label>Keyword<select name="keyword"></select></label><label class="wide">Capture day<select name="date"></select></label>
             <label>From date<input name="dateFrom" type="date"></label><label>Through date<input name="dateTo" type="date"></label>
           </div>
           <div class="filter-ranges">

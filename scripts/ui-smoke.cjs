@@ -387,6 +387,21 @@ async function main() {
     await page.getByRole('button', { name: 'Remove keyword dancers' }).waitFor({ timeout: 5000 });
     await page.locator('#iptc-editor summary').click();
     await page.locator('#search').fill('');
+    await page.locator('#metadata-filter-toggle').click();
+    const matching = async stars => { await panel.locator('[name=rating]').selectOption({ label: stars }); return page.locator('#view-count').textContent(); };
+    assert.deepEqual([await matching('★★★ or more'), await matching('★★★ only'), await matching('No stars'), await matching('★★★★★')],
+      ['1', '0', String(Number(await page.locator('#count-all').textContent()) - 1), '1']);
+    await page.locator('#metadata').getByText('Studio A7').waitFor();
+    assert.equal(await matching('★★★★ or more'), '1');
+    await page.locator('#close-metadata-filters').click();
+    assert.equal(await page.locator('#photo-name').textContent(), 'DSC_0003.jpg');
+    assert.equal(await page.locator('#metadata-index-status').isVisible(), false, 'stars need no metadata, so photos without it are not mentioned');
+    await page.locator('#view-title').click(); await page.keyboard.press('2');
+    await page.locator('#no-matches:not([hidden])').waitFor();
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(() => document.querySelector('#view-count').textContent === '1');
+    await page.getByRole('button', { name: 'Remove ★★★★ or more filter' }).click();
+    assert.equal(await page.locator('#view-count').textContent(), await page.locator('#count-all').textContent());
     await page.locator('#view-title').click();
     await page.keyboard.press('Space');
     await page.waitForFunction(() => document.querySelector('#image-viewport').classList.contains('zoomed'));

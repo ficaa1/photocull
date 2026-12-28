@@ -95,6 +95,10 @@
     if (query.trim()) matches.push(parseQuery(query));
     for (const key of ['camera', 'lens', 'orient', 'date']) if (filters[key]) matches.push(row => row[key] === filters[key]);
     if (filters.keyword) matches.push(row => row.keywords.includes(filters.keyword));
+    if (filters.rating) {
+      const stars = parseInt(filters.rating, 10);
+      matches.push(filters.rating.endsWith('+') ? row => row.rating >= stars : row => row.rating === stars);
+    }
     if (filters.dateFrom) matches.push(row => row.date && row.date >= filters.dateFrom);
     if (filters.dateTo) matches.push(row => row.date && row.date <= filters.dateTo);
     for (const key of numericFields) {

@@ -8,6 +8,10 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 This release is about waiting less. The times below were measured with synthetic photos and simulated slow drives and connections.
 
+### Filters
+
+- Filter photos by stars. Open **Filters** and choose a minimum such as **★★★ or more**, an exact rating or **No stars**. The star filter works together with search, colors, flags and the other filters.
+
 ### Opening and browsing
 
 - Search, filters and burst stacks work right after you open a folder. PhotoCull reads the headers of JPEG and Sony ARW files itself, then ExifTool checks every photo in the background. For 1,000 full-size JPEGs the wait drops from 9 s to 0.5 s. Nikon NEF, DNG and most other RAW files still wait for ExifTool.

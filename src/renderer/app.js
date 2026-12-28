@@ -296,12 +296,13 @@ const indexedRows = new WeakMap();
 function metadataRow(item, index = culling.metadata.get(item.id)?.index) {
   const preset = state.settings.metadata;
   const cached = indexedRows.get(item);
-  if (cached && cached.index === index && cached.preset === preset && cached.overrides === item.metadataOverrides &&
+  if (cached && cached.index === index && cached.row.rating === item.rating && cached.preset === preset && cached.overrides === item.metadataOverrides &&
     cached.reverts === item.metadataReverts && cached.sidecar === item.sidecarMetadata && cached.capture === item.captureMetadata) return cached.row;
-  const row = { name: item.name, metadataPending: !index, ...index, ...PhotoCullMetadata.descriptive(item, index?.embedded, preset) };
+  const row = { name: item.name, rating: item.rating, metadataPending: !index, ...index, ...PhotoCullMetadata.descriptive(item, index?.embedded, preset) };
   indexedRows.set(item, { index, preset, overrides: item.metadataOverrides, reverts: item.metadataReverts, sidecar: item.sidecarMetadata, capture: item.captureMetadata, row });
   return row;
 }
+function readsMetadata() { return !!state.query || Object.keys(state.metadataFilters).some(name => name !== 'rating'); }
 let compiledQuery, compiledFilters, matchMetadata;
 function matchesMetadata(item, keeps = onScreen) {
   if (compiledQuery !== state.query || compiledFilters !== state.metadataFilters) {
@@ -711,7 +712,7 @@ async function loadMetadata(item) {
     if (state.session?.id === sessionId) {
       const reindexed = JSON.stringify(culling.metadata.get(imageId)?.index) !== JSON.stringify(metadata.index);
       culling.metadata.set(imageId, metadata);
-      if (reindexed && (state.query || Object.keys(state.metadataFilters).length || !filterPanel.hidden)) render();
+      if (reindexed && (readsMetadata() || !filterPanel.hidden)) render();
       if (state.selected === imageId) renderIptc();
     }
     if (state.selected !== imageId || state.session.id !== sessionId || state.generation !== generation) return;
@@ -1339,7 +1340,7 @@ function closeMetadataFilters() {
 function renderIndexStatus() {
   const status = $('metadata-index-status');
   const run = metadataIndex;
-  const active = !filterPanel.hidden || state.query || Object.keys(state.metadataFilters).length;
+  const active = !filterPanel.hidden || readsMetadata();
   status.hidden = !active || !run || run.session !== state.session || run.done && !run.failures;
   if (!status.hidden) status.textContent = run.done ? `Metadata unavailable for ${quantity(run.failures, 'photo')}` : run.checked === run.total || run.processed < run.total ? `Indexing metadata (${formatCount(run.processed)}/${formatCount(run.total)})…` : `Checking metadata (${formatCount(run.checked)}/${formatCount(run.total)})…`;
 }
@@ -1390,7 +1391,7 @@ function renderMetadataFilters() {
 $('metadata-filter-toggle').onclick = () => {
   if (!filterPanel.hidden) return closeMetadataFilters();
   filterPanel.hidden = false; $('metadata-filter-toggle').setAttribute('aria-expanded', 'true');
-  renderMetadataFilters(); filterPanel.querySelector('[name=camera]').focus();
+  renderMetadataFilters(); filterPanel.querySelector('[name=rating]').focus();
 };
 $('close-metadata-filters').onclick = () => { closeMetadataFilters(); $('metadata-filter-toggle').focus(); };
 filterPanel.addEventListener('keydown', event => {

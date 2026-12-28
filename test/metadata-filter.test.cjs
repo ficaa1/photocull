@@ -41,6 +41,14 @@ test('facet filters intersect the query, enforce inclusive bounds and reject unk
   assert.deepEqual(matches('', { dateTo: '2027' }), ['frame-1.jpg', 'frame-2.jpg']);
 });
 
+test('a star filter matches at least or exactly that many stars, also while metadata is being read', () => {
+  const rows = [0, 1, 2, 3, 4, 5].map(rating => ({ name: `${rating}.jpg`, rating, keywords: [], metadataPending: true }));
+  const rated = (filters, query = '') => rows.filter(compile(query, filters)).map(row => row.rating);
+  for (const [rating, expected] of [['1+', [1, 2, 3, 4, 5]], ['3+', [3, 4, 5]], ['5', [5]], ['0', [0]], ['2', [2]]])
+    assert.deepEqual(rated({ rating }), expected, rating);
+  assert.deepEqual(rated({ rating: '3+' }, '4.jpg OR 1.jpg'), [4]);
+});
+
 test('the EXIF index uses capture-local dates, oriented source dimensions and descriptive fallbacks', () => {
   const tags = { Model: 'A7', LensModel: 'Prime', FocalLength: 85, ISO: '800', FNumber: '2.8', ExposureTime: '1/250',
     DateTimeOriginal: '2026:11:03 23:50:00-06:00', ImageWidth: 6000, ImageHeight: 4000, Orientation: 6,

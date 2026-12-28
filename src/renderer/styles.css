@@ -1380,6 +1380,7 @@ body:not(.tether-active) #tether-dock, body:not(.tether-active) #tether-stage-ba
 #filter-count { color: var(--accent); font-variant-numeric: tabular-nums; }
 .filter-fields, .filter-ranges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); }
 .filter-fields label, #iptc-editor label { display: grid; gap: 3px; color: var(--text-2); font-size: var(--fs-s); }
+.filter-fields .wide { grid-column: 1 / -1; }
 .filter-ranges { margin-top: var(--s3); grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr)); align-items: center; font-size: var(--fs-s); }
 #metadata-filters :is(input, select), #iptc-editor :is(input, textarea) { min-width: 0; width: 100%; }
 #iptc-editor summary { cursor: pointer; color: var(--text); }
