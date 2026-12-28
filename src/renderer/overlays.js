@@ -243,6 +243,8 @@
   const api = { RATIOS, parseHex, imageBox, crisp, computeFocusPeaking, computeFocusMask, suppressSpeckles, computeExposureWarning, computeHistogram, computeOverlayRect, computeAspectRect, computeGridLines, computeGoldenSpiral, aspectValue, validWarning };
 
   if (typeof document === 'object' && typeof window === 'object') {
+    // The server names its page files by version (?v=…); the desktop app has no query here.
+    const version = new URL(document.currentScript.src).search;
     // Draws, back to front: analysis (mask/peaking), exposure warnings, the reference image,
     // the aspect matte and grids. Guide hit targets leave the rest of the viewer interactive.
     class OverlayLayer {
@@ -331,7 +333,7 @@
       async reviewMask({ data, width, height, key }, options) {
         if (this.maskWorker !== null) {
           try {
-            const worker = this.maskWorker ??= new Worker('focus-mask-worker.js');
+            const worker = this.maskWorker ??= new Worker('focus-mask-worker.js' + version);
             // Only one job is in flight. The histogram still needs the cached source pixels.
             const result = await new Promise((resolve, reject) => {
               worker.onmessage = event => resolve(event.data);
