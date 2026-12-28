@@ -273,6 +273,18 @@ test('card default avoids source XMP and copies portable decisions automatically
   assert.throws(() => normalizeSettings({ writeSidecars: 'sometimes' }));
 });
 
+test('card detection is asked about the folder being opened or written, and autosave waits when it fails', async t => {
+  const { root, photos } = await setup(t); let card = null, fails = false; const warnings = [];
+  const library = new Library(path.join(root, 'card-state'), { settings: () => normalizeSettings({}), onWarning: warning => warnings.push(warning.message),
+    cardRoots: async folders => { if (fails) throw new Error('no answer'); return folders.filter(folder => folder === card); } });
+  t.after(() => library.close());
+  const rate = async rating => { await library.decide(s.id, s.items[0].id, { rating }); await library.flushSidecars(); };
+  let s = await library.scan(photos); card = photos; await rate(1); assert.deepEqual(await fs.readdir(photos), ['photo.ARW']);
+  card = null; fails = true; await rate(2); assert.deepEqual(await fs.readdir(photos), ['photo.ARW']); assert.match(warnings.at(-1), /autosave skipped/);
+  fails = false; await rate(3); assert.deepEqual((await fs.readdir(photos)).sort(), ['photo.ARW', 'photo.xmp']);
+  card = photos; assert.equal((await library.scan(photos)).removable, true);
+});
+
 test('read-only locations, malformed XML and symlinks are left intact without temporary files', async t => {
   const { root, photos } = await setup(t), file = path.join(photos, 'photo.xmp');
   await fs.writeFile(file, 'malformed'); await assert.rejects(writeXmp(file, { flag: 'pick', rating: 2 }));
