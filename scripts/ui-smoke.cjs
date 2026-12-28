@@ -382,6 +382,10 @@ async function main() {
     await page.keyboard.press('x');
     await page.waitForFunction(() => document.querySelector('#count-reject').textContent === '1');
     assert.equal(await page.locator('#photo-name').textContent(), 'DSC_0004.jpg', 'flagging the last match stays on it');
+    await page.locator('#search').fill('DSC_0003');
+    await page.locator('#iptc-editor summary').click();
+    await page.getByRole('button', { name: 'Remove keyword dancers' }).waitFor({ timeout: 5000 });
+    await page.locator('#iptc-editor summary').click();
     await page.locator('#search').fill('');
     await page.locator('#view-title').click();
     await page.keyboard.press('Space');

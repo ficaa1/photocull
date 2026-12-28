@@ -1420,7 +1420,7 @@ function renderIptc() {
   if (key !== editorSelection) {
     dirtyFields.clear(); $('iptc-keyword').value = ''; editorSelection = key;
   }
-  const rows = targets.map(metadataRow);
+  const rows = targets.map(item => metadataRow(item));
   for (const field of PhotoCullMetadata.textFields) {
     if (dirtyFields.has(field)) continue;
     const control = iptc.elements[field], value = rows[0]?.[field] || '', mixed = rows.some(row => row[field] !== value);
