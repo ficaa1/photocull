@@ -89,8 +89,11 @@ test('subfolders retain duplicate filenames; existing destination files are neve
   for (const sub of ['100SONY', '101SONY']) { await fs.mkdir(path.join(photos, sub)); await fs.writeFile(path.join(photos, sub, 'a.ARW'), sub); }
   const session = await pickAll(library, photos, true);
   await fs.mkdir(path.join(destination, '100SONY')); await fs.writeFile(path.join(destination, '100SONY', 'a.ARW'), 'keep existing');
-  const result = await new TransferService().copy(session, destination, { folders: {mode:'preserve',name:''} });
+  const events = [], copies = new TransferService({ onProgress: p => events.push(p) });
+  const result = await copies.copy(session, destination, { folders: {mode:'preserve',name:''} });
   assert.equal(result.copied, 1); assert.equal(result.skipped.length, 1);
+  assert.equal(events.at(-1).completed, 2);
+  assert.ok(events.every(event => !Object.values(event).some(Array.isArray)), 'Progress stays the same size however many photos are skipped');
   assert.equal(await fs.readFile(path.join(destination, '100SONY', 'a.ARW'), 'utf8'), 'keep existing');
   assert.equal(await fs.readFile(path.join(destination, '101SONY', 'a.ARW'), 'utf8'), '101SONY');
 });
@@ -168,5 +171,44 @@ test('an altered companion is refused and concurrent copies cannot overlap', asy
   await assert.rejects(copies.copy(session, destination), /already running/);
   const result = await first;
   assert.equal(result.failures.length, 1); assert.match(result.failures[0].reason, /Companion JPEG changed/);
+  assert.deepEqual(await fs.readdir(destination), []);
+});
+
+test('originals are checked three at a time and reported, numbered and matched in photo order', async t => {
+  const { photos, destination, library } = await setup(t);
+  for (let i = 0; i < 9; i++) await fs.writeFile(path.join(photos, `${i}.ARW`), `raw ${i}`);
+  await fs.writeFile(path.join(photos, '0.JPG'), 'jpeg');
+  const session = await pickAll(library, photos);
+  // The first photo fails on its last check, the second on its first.
+  await fs.appendFile(path.join(photos, '0.JPG'), 'changed'); await fs.rm(path.join(photos, '1.ARW'));
+  await fs.writeFile(path.join(destination, '014.ARW'), 'keep'); await fs.writeFile(path.join(destination, '016.ARW'), 'keep');
+  let checking = 0, most = 0; const { lstat } = fs;
+  const watched = t.mock.method(fs, 'lstat', async file => { most = Math.max(most, ++checking); try { return await lstat(file); } finally { checking--; } });
+  const copies = new TransferService(), naming = { template: '{seq:3}', text: '', start: 10 };
+  const result = await copies.copy(session, destination, { includeJpeg: true, naming });
+  watched.mock.restore();
+  assert.equal(most, 3);
+  assert.deepEqual(result.failures.map(f => f.name), ['0.ARW', '1.ARW']);
+  assert.deepEqual(result.skipped, [{ name: '4.ARW', reason: 'Already exists: 014.ARW' }, { name: '6.ARW', reason: 'Already exists: 016.ARW' }]);
+  assert.equal(result.completed, 9); assert.equal(result.totalBytes, 7 * 5);
+  for (const i of [2, 3, 5, 7, 8]) assert.equal(await fs.readFile(path.join(destination, `01${i}.ARW`), 'utf8'), `raw ${i}`);
+  let reading = 0, mostDates = 0;
+  const dated = new TransferService({ captureDate: async () => { mostDates = Math.max(mostDates, ++reading); await new Promise(setImmediate); reading--; return '2026:09:26'; } });
+  assert.equal((await dated.copy(session, destination, { naming: { ...naming, template: '{capturedate}_{seq:3}' } })).copied, 8);
+  assert.equal(mostDates, 1, 'Capture dates load one at a time');
+});
+test('cancel while originals are checked starts no more checks and leaves none running', async t => {
+  const { photos, destination, library } = await setup(t);
+  for (let i = 0; i < 9; i++) await fs.writeFile(path.join(photos, `${i}.ARW`), 'raw');
+  const session = await pickAll(library, photos), copies = new TransferService();
+  let started = 0, running = 0; const { lstat } = fs;
+  t.mock.method(fs, 'lstat', async file => {
+    started++; running++;
+    if (started === 4) copies.cancel();
+    try { return await lstat(file); } finally { await new Promise(setImmediate); running--; }
+  });
+  const result = await copies.copy(session, destination);
+  assert.equal(running, 0); assert.equal(started, 4);
+  assert.equal(result.state, 'canceled'); assert.equal(result.copied, 0);
   assert.deepEqual(await fs.readdir(destination), []);
 });
