@@ -34,7 +34,7 @@
     imageBase = { prefix: `http://127.0.0.1:${info.port}/image`, query: `t=${info.token}` };
     const invoke = async (command, args) => { try { return await tauri.core.invoke(command, args); } catch (error) { throw invokeError(error); } };
     backend = (method, ...params) => invoke('backend', { method, params });
-    askMany = (method, session, ids) => backend(method, session, ids);
+    askMany = (method, session, ids, patience, ...options) => backend(method, session, ids, ...options);
     for (const name of EVENTS) void tauri.event.listen(name, event => dispatch(name, event.payload));
     // Develop and export run in the Rust shell (src-tauri/src/develop.rs), so they need the desktop app.
     shell = (command, args) => invoke(command, args);
@@ -67,10 +67,10 @@
       return reply.value;
     };
     backend = (method, ...params) => post(method, params);
-    askMany = async (method, session, ids, patience) => {
+    askMany = async (method, session, ids, patience, ...options) => {
       // The backend always answers within seconds, so a long silence means a dead connection.
       const silence = new AbortController(), timer = setTimeout(() => silence.abort(), patience);
-      try { return await post(method, [session, ids], silence.signal); } finally { clearTimeout(timer); }
+      try { return await post(method, [session, ids, ...options], silence.signal); } finally { clearTimeout(timer); }
     };
     const events = new EventSource(server ? '/events' : `/events?t=${token}`);
     for (const name of EVENTS) events.addEventListener(name, event => dispatch(name, JSON.parse(event.data)));
@@ -330,7 +330,7 @@
     decideMany: (session, ids, patch, operation) => backend('decide-many', session, ids, patch, operation),
     history: (session, direction, fields, expectedMove = null) => backend('history', session, direction, fields, expectedMove),
     metadata: (session, id, kind) => backend('metadata', session, id, kind),
-    metadataMany: (session, ids, patience) => askMany('metadata-many', session, ids, patience),
+    metadataMany: (session, ids, patience, first = false) => askMany('metadata-many', session, ids, patience, first),
     previewStatus: (session, id, kind, original = false) => backend('preview-status', session, id, kind, original),
     previewSettings: value => backend('preview-settings', value),
     retryPreview: (session, id) => backend('retry-preview', session, id),

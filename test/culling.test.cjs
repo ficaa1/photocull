@@ -24,6 +24,10 @@ test('bursts use subsecond capture time, camera identity and consecutive order',
   const items=[0,200,1100,2300,2400,2500,2600].map((t,i)=>({id:String(i),captureTime:time+t,cameraKey:i>=4?'Sony:B':'Sony:A'}));
   assert.deepEqual(C.groupBursts(items).map(b=>b.ids),[['0','1','2'],['4','5','6']]);
   assert.deepEqual(C.groupBursts(items,.1).map(b=>b.ids),[['4','5','6']]);
+  const cameras=(...list)=>C.groupBursts(list.map(([cameraKey,provisional],i)=>({id:String(i),captureTime:time+i,cameraKey,provisional}))).map(b=>b.ids);
+  assert.deepEqual(cameras(['Sony:A7',true],['Sony:A7:123'],['Sony:A7',true]),[['0','1','2']],'a serial number that is not known yet does not split a burst');
+  assert.deepEqual(cameras(['Sony:A7',true],['Sony:A7C:123'],['Sony:A7C:456']),[],'other models and other serial numbers do');
+  assert.deepEqual(cameras(['Sony:A7'],['Sony:A7:123']),[],'a photo known to lack the serial number is another camera');
   assert.deepEqual(C.groupBursts([{id:'a',captureTime:null,cameraKey:'a'},{id:'b',captureTime:null,cameraKey:'a'}]),[]);
   assert.equal(C.sharpest(['a','b'],new Map([['a',2]])),null);
   assert.equal(C.sharpest(['a','b'],new Map([['a',2],['b',3]])),'b');
