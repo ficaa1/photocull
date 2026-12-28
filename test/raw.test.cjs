@@ -210,9 +210,12 @@ test('failed upgrade preserves embedded preview and retry invalidates its derive
   const { cache, item } = await setup(t);
   const p = service(t, cache, { rendering: 'small', exif: extractor({ ThumbnailImage: await picture(640, 480) }),
     render: async () => { throw Object.assign(new Error('decode failure'), { code: 'RAW_DECODE_FAILED' }); } });
-  await p.get(item, 'preview'); assert.equal(p.info(item).type, 'embedded'); assert.ok(p.info(item).renderError);
+  await p.get(item, 'preview'); await p.get(item, 'preview1440');
+  for (const kind of ['preview', 'preview1440']) { assert.equal(p.info(item, kind).type, 'embedded'); assert.ok(p.info(item, kind).renderError); }
   await p.retry(item); p.renders.render = fakeRender({ count: 0 });
   await p.get(item, 'preview'); assert.equal(p.info(item).type, 'rendered');
+  const { width } = await sharp(await p.get(item, 'preview1440')).metadata();
+  assert.deepEqual([width, p.info(item, 'preview1440').type], [1440, 'rendered']);
 });
 
 test('close aborts active heavy work and cancels pending renders without blacklisting', async t => {
