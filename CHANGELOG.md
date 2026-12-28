@@ -4,6 +4,33 @@ All notable changes to PhotoCull are documented here. This file follows [Keep a 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
+This release is about waiting less. The times below were measured with synthetic photos and simulated slow drives and connections.
+
+### Opening and browsing
+
+- Search, filters and burst stacks work right after you open a folder. PhotoCull reads the headers of JPEG and Sony ARW files itself, then ExifTool checks every photo in the background. For 1,000 full-size JPEGs the wait drops from 9 s to 0.5 s. Nikon NEF, DNG and most other RAW files still wait for ExifTool.
+- Grid thumbnails of JPEGs use the full HD preview that many cameras store in the file. After a fast scroll through 100 photos on a slow card, the thumbnails appear after 0.6 s instead of 23 s. A photo with damaged image data can still show a clean thumbnail; the damage shows in Review.
+- Photos you have scrolled past stop loading, so the ones on screen come first. The Linux app gets no faster from this.
+
+### Server mode
+
+- Reopening a folder from another device finishes much sooner, because the page asks for many photos at once. Over a connection with a 30 ms round trip, 300 photos take 0.6 s instead of 22 s.
+- If the connection drops while a folder is being read, the page shows **Connection lost. Retrying…** and continues where it stopped.
+- The server compresses the page, and browsers keep its files until the next version. On slow 4G a reload is usable after 0.4 s instead of 9 s. Restart the server after updating its files, and don't let a reverse proxy cache `/`.
+- Phones and tablets load previews that fit their screen. When you zoom in, a sharper preview loads first and the full image after it.
+
+### Rename, copy and Tether
+
+- Batch Rename and its Undo refresh the photos once instead of twice per photo. Renaming 100 photos in Review takes 0.2 s instead of 2.4 s.
+- Copying picks again into a folder that already has most of them is faster and no longer runs out of memory with thousands of photos.
+- In long tethered shoots without RAW files on the computer, the camera fires sooner after you press the on-screen shutter. With 5,000 photos it takes 0.3 s instead of 5.8 s.
+
+### Fixed
+
+- Good photos no longer show "Preview unavailable" after you switch views, page through the Copy dialog or use a window with more than 128 photos on screen.
+
 ## [0.10.0] - 2026-12-13
 
 ### Review and Grid
@@ -169,7 +196,8 @@ Select photos in the grid and open **Copy picks** to see their thumbnails and fi
 
 0.7.0 is reconstructed from the versioned Tauri migration commits; it has no release tag. 0.6.0 and 0.8.0 correspond to the repository tags and 0.8.0 release notes.
 
-[Unreleased]: https://github.com/ficaa1/photocull/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/ficaa1/photocull/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/ficaa1/photocull/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ficaa1/photocull/compare/v0.9.9...v0.10.0
 [0.9.9]: https://github.com/ficaa1/photocull/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/ficaa1/photocull/compare/v0.9.7...v0.9.8
